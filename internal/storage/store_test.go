@@ -1,0 +1,118 @@
+package storage
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func TestOpenCreatesRequiredSchema(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "nested", "penta.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	defer store.Close()
+
+	rows, err := store.db.Query(`SELECT name FROM sqlite_master WHERE type='table'`)
+	if err != nil {
+		t.Fatalf("list tables: %v", err)
+	}
+	defer rows.Close()
+	got := make(map[string]bool)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			t.Fatalf("scan table name: %v", err)
+		}
+		got[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate table names: %v", err)
+	}
+	required := []string{
+		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "relationships", "graph_snapshots",
+	}
+	for _, name := range required {
+		if !got[name] {
+			t.Errorf("required table %q is missing", name)
+		}
+	}
+	var version int
+	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("read schema version: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("schema version = %d, want 1", version)
+	}
+}
+
+func TestOpenIsIdempotent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "penta.db")
+	first, err := Open(path)
+	if err != nil {
+		t.Fatalf("first Open() error = %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("first Close() error = %v", err)
+	}
+	second, err := Open(path)
+	if err != nil {
+		t.Fatalf("second Open() error = %v", err)
+	}
+	defer second.Close()
+	var version int
+	if err := second.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
+		t.Fatalf("read schema version: %v", err)
+	}
+	if version != 1 {
+		t.Fatalf("schema version = %d, want 1", version)
+	}
+}
+
+func TestOpenCreatesPrivateDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "private.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("Stat() error = %v", err)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("database permissions = %04o, want no group/other access", info.Mode().Perm())
+	}
+}
+
+func TestFailedMigrationRollsBack(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open() error = %v", err)
+	}
+	defer db.Close()
+
+	err = applyMigrations(db, []migration{{
+		version: 1,
+		statements: []string{
+			`CREATE TABLE transient_marker (id INTEGER PRIMARY KEY)`,
+			`THIS IS NOT VALID SQL`,
+		},
+	}})
+	if err == nil {
+		t.Fatal("applyMigrations() error = nil, want failed statement error")
+	}
+	var count int
+	if queryErr := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='transient_marker'`).Scan(&count); queryErr != nil {
+		t.Fatalf("check rollback: %v", queryErr)
+	}
+	if count != 0 {
+		t.Fatal("failed migration left a partially-created table")
+	}
+}

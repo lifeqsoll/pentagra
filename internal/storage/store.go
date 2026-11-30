@@ -1,0 +1,95 @@
+package storage
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type Store struct {
+	db *sql.DB
+}
+
+func Open(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, errors.New("database path must not be empty")
+	}
+	dsn, localPath, err := makeDSN(path)
+	if err != nil {
+		return nil, err
+	}
+	if localPath != "" {
+		if err := os.MkdirAll(filepath.Dir(localPath), 0o700); err != nil {
+			return nil, fmt.Errorf("create database directory: %w", err)
+		}
+		if info, err := os.Lstat(localPath); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("database path %q must not be a symlink", localPath)
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("inspect database path: %w", err)
+		}
+	}
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open SQLite database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("connect to SQLite database: %w", err)
+	}
+	if err := applyMigrations(db, schemaMigrations); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate SQLite database: %w", err)
+	}
+	if localPath != "" {
+		if err := os.Chmod(localPath, 0o600); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("secure database file permissions: %w", err)
+		}
+	}
+	return &Store{db: db}, nil
+}
+
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func makeDSN(path string) (dsn string, localPath string, err error) {
+	if path == ":memory:" {
+		query := pragmaQuery()
+		return "file::memory:?" + query.Encode(), "", nil
+	}
+	if strings.HasPrefix(path, "file:") {
+		return "", "", fmt.Errorf("SQLite URI paths are not accepted; provide a filesystem path")
+	}
+	localPath, err = filepath.Abs(path)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve database path: %w", err)
+	}
+	fileURL := url.URL{Scheme: "file", Path: localPath, RawQuery: pragmaQuery().Encode()}
+	return fileURL.String(), localPath, nil
+}
+
+func pragmaQuery() url.Values {
+	query := make(url.Values)
+	query.Add("_pragma", "foreign_keys(1)")
+	query.Add("_pragma", "busy_timeout(5000)")
+	query.Add("_pragma", "journal_mode(WAL)")
+	query.Add("_pragma", "synchronous(FULL)")
+	query.Add("_pragma", "secure_delete(ON)")
+	return query
+}
