@@ -1,0 +1,39 @@
+engagement:
+  name: infrastructure-audit
+  authorized: true
+  expires_at: 2027-01-01T00:00:00Z
+
+targets:
+  domains:
+    - example.org
+  ips:
+    - 192.0.2.10
+  cidrs:
+    - 192.0.2.0/24
+
+exclusions:
+  ips:
+    - 192.0.2.254
+
+policy:
+  passive: true
+  active_scanning: true
+  authenticated_audit: false
+  exploitation: false
+  dos: false
+  credential_attacks: false
+  max_rate: 5
+  max_concurrency: 3
+  max_hosts: 256
+  allowed_ports:
+    - 443
+  allowed_methods:
+    - GET
+    - HEAD
+    - TCP_CONNECT
+  allowed_categories:
+    - dns
+    - tls
+    - web
+    - network
+  time_windows: []
