@@ -1,0 +1,40 @@
+package app
+
+import (
+	"bytes"
+	"strings"
+	"testing"
+)
+
+func TestRootCommandShowsHelp(t *testing.T) {
+	cmd := NewRootCommand("test-version")
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"--help"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if !strings.Contains(output.String(), "PENTA") {
+		t.Fatalf("help output does not identify PENTA: %q", output.String())
+	}
+	if !strings.Contains(output.String(), "version") {
+		t.Fatalf("help output does not list version: %q", output.String())
+	}
+}
+
+func TestVersionCommandPrintsVersion(t *testing.T) {
+	cmd := NewRootCommand("1.2.3-test")
+	var output bytes.Buffer
+	cmd.SetOut(&output)
+	cmd.SetErr(&output)
+	cmd.SetArgs([]string{"version"})
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if got := strings.TrimSpace(output.String()); got != "1.2.3-test" {
+		t.Fatalf("version output = %q, want %q", got, "1.2.3-test")
+	}
+}

@@ -1,0 +1,10 @@
+.cache/
+.data/
+bin/
+*.db
+*.db-shm
+*.db-wal
+frontend/node_modules/
+*.log
+coverage.out
+
