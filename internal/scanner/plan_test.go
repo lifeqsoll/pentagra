@@ -78,6 +78,32 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	}
 }
 
+func TestBuildPlanWithPortsRestrictsTasksAndStillAppliesScope(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	selected, err := BuildPlanWithPorts("https-landing", []string{"http-analysis"}, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), registry, []int{443, 8443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var active int
+	for _, task := range selected.Tasks {
+		if task.Action == scope.ActionActive {
+			active++
+			if task.Port != 443 && task.Port != 8443 {
+				t.Errorf("active task port = %d, not explicitly selected", task.Port)
+			}
+			if task.Port == 8443 && task.InitialStatus != report.ExecutionDeniedScope {
+				t.Errorf("out-of-scope selected port status = %q, want denied", task.InitialStatus)
+			}
+		}
+	}
+	if active == 0 {
+		t.Fatal("port selection did not create active tasks")
+	}
+}
+
 func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 	for _, test := range []struct {
 		id, category, method string

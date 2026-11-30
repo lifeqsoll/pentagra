@@ -25,6 +25,13 @@ var profileIdentifier = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 // CIDR host counts before scheduling, and marks each action denied when it
 // does not fit the supplied authorization scope.
 func BuildPlan(profileID string, include, exclude []string, preset string, targets []target.Target, authorized scope.Scope, registry *modules.Registry) (Plan, error) {
+	return BuildPlanWithPorts(profileID, include, exclude, preset, targets, authorized, registry, nil)
+}
+
+// BuildPlanWithPorts optionally narrows active task ports to an explicit user
+// selection. The authorization scope remains authoritative and denied ports
+// retain a task-level scope denial.
+func BuildPlanWithPorts(profileID string, include, exclude []string, preset string, targets []target.Target, authorized scope.Scope, registry *modules.Registry, requestedPorts []int) (Plan, error) {
 	profileID = strings.TrimSpace(profileID)
 	if !profileIdentifier.MatchString(profileID) {
 		return Plan{}, fmt.Errorf("invalid profile ID")
@@ -45,6 +52,10 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 	}
 	if preset != "passive" && preset != "standard" && preset != "deep" {
 		return Plan{}, fmt.Errorf("unknown preset %q", preset)
+	}
+	selectedPorts, err := normalizeRequestedPorts(requestedPorts)
+	if err != nil {
+		return Plan{}, err
 	}
 	excluded, err := moduleIDSet(exclude, registry)
 	if err != nil {
@@ -109,6 +120,7 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 	plan := Plan{
 		ProfileID: profileID, Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
 		MaxRate: authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
+		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
 	}
 	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
 	for _, module := range moduleList {
@@ -119,6 +131,9 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 		category, method := categoryAndMethod(module)
 		for _, endpoint := range selectedTargets {
 			ports := portsFor(action, endpoint, authorized.Policy.AllowedPorts)
+			if (action == scope.ActionActive || action == scope.ActionAuthenticated) && len(selectedPorts) > 0 {
+				ports = selectedPorts
+			}
 			for _, port := range ports {
 				task := Task{
 					ModuleID: module.ID, Target: endpoint, Port: port, Action: action,
@@ -150,6 +165,26 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 	}
 	attachTaskDependencies(plan.Tasks, moduleList)
 	return plan, nil
+}
+
+func normalizeRequestedPorts(ports []int) ([]int, error) {
+	if len(ports) == 0 {
+		return nil, nil
+	}
+	seen := make(map[int]struct{}, len(ports))
+	result := make([]int, 0, len(ports))
+	for _, port := range ports {
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("requested port must be between 1 and 65535")
+		}
+		if _, exists := seen[port]; exists {
+			continue
+		}
+		seen[port] = struct{}{}
+		result = append(result, port)
+	}
+	sort.Ints(result)
+	return result, nil
 }
 
 func discoveredHostBudgets(targets []target.Target, budget int) map[string]int {

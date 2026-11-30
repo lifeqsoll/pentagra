@@ -10,33 +10,36 @@ import (
 )
 
 type Plan struct {
-	ProfileID      string
-	Preset         string
-	Targets        []target.Target
-	Tasks          []Task
-	TotalHosts     int
-	MaxRate        int
-	MaxConcurrency int
+	ProfileID      string          `json:"profile_id"`
+	Preset         string          `json:"preset"`
+	Targets        []target.Target `json:"targets"`
+	Tasks          []Task          `json:"tasks"`
+	TotalHosts     int             `json:"total_hosts"`
+	MaxRate        int             `json:"max_rate"`
+	MaxConcurrency int             `json:"max_concurrency"`
+	IncludeModules []string        `json:"include_modules,omitempty"`
+	ExcludeModules []string        `json:"exclude_modules,omitempty"`
+	Ports          []int           `json:"ports,omitempty"`
 }
 
 type Task struct {
-	ID                 string
-	ModuleID           string
-	Target             target.Target
-	Port               int
-	Action             scope.Action
-	Method             string
-	Category           string
-	Rate               int
-	Concurrency        int
-	HostsRequested     int
-	MaxDiscoveredHosts int
-	Preset             string
-	Timeout            time.Duration
-	Dependencies       []string
-	InitialStatus      report.ExecutionStatus
-	InitialReason      string
-	AuthorizedScope    scope.Scope `json:"-"`
+	ID                 string                 `json:"id"`
+	ModuleID           string                 `json:"module_id"`
+	Target             target.Target          `json:"target"`
+	Port               int                    `json:"port,omitempty"`
+	Action             scope.Action           `json:"action"`
+	Method             string                 `json:"method"`
+	Category           string                 `json:"category"`
+	Rate               int                    `json:"rate"`
+	Concurrency        int                    `json:"concurrency"`
+	HostsRequested     int                    `json:"hosts_requested"`
+	MaxDiscoveredHosts int                    `json:"max_discovered_hosts,omitempty"`
+	Preset             string                 `json:"preset"`
+	Timeout            time.Duration          `json:"timeout"`
+	Dependencies       []string               `json:"dependencies,omitempty"`
+	InitialStatus      report.ExecutionStatus `json:"initial_status,omitempty"`
+	InitialReason      string                 `json:"initial_reason,omitempty"`
+	AuthorizedScope    scope.Scope            `json:"-"`
 }
 
 type SchedulerLimits struct {

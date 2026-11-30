@@ -24,6 +24,8 @@ import (
 
 	"penta/internal/audit"
 	"penta/internal/report"
+	"penta/internal/scanner"
+	"penta/internal/storage"
 	toolmanager "penta/internal/tools"
 	"testing/fstest"
 )
@@ -320,6 +322,258 @@ func TestScanRequiresScopeAndAcknowledgmentBeforeCollection(t *testing.T) {
 	if output, err := runCommand(t, "scan", "-p", "https-landing", "-t", "127.0.0.1", "--scope", "missing.yaml"); err == nil || !strings.Contains(err.Error(), "--ack-authorized") {
 		t.Fatalf("scan without acknowledgment should fail before reading scope or collecting, output=%q err=%v", output, err)
 	}
+}
+
+func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--threads", "1", "--rate", "1", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("dry-run scan: %v; output=%s", err, output.String())
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatalf("decode dry-run plan: %v; output=%s", err, output.String())
+	}
+	if plan.ProfileID != "dns-server" || plan.MaxRate != 1 || plan.MaxConcurrency != 1 || len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "dns-inventory" || plan.Tasks[0].Rate > 1 || plan.Tasks[0].Concurrency > 1 {
+		t.Fatalf("dry-run should show the resolved module plan: %s", output.String())
+	}
+	if _, err := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run must not create a database, stat error=%v", err)
+	}
+}
+
+func TestScanDatabaseCannotEscapeWorkspaceThroughSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, ".local")); err != nil {
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) {
+			t.Skipf("symlinks are unsupported on this filesystem: %v", err)
+		}
+		t.Fatalf("create workspace symlink fixture: %v", err)
+	}
+	if _, err := openScanStore(scanDependencies{}, root); err == nil {
+		t.Fatal("scan database accepted a workspace symlink to an outside directory")
+	}
+	if _, err := os.Stat(filepath.Join(outside, "share", "penta", "penta.db")); !os.IsNotExist(err) {
+		t.Fatalf("database was created outside the workspace, stat error=%v", err)
+	}
+}
+
+func TestOrchestratedScanTargetFileKeepsOutOfScopeTargetsDenied(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	targetFile := filepath.Join(t.TempDir(), "targets.txt")
+	if err := os.WriteFile(targetFile, []byte("127.0.0.1\nexample.org\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "dns-server", "--target-file", targetFile, "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("dry-run scan: %v; output=%s", err, output.String())
+	}
+	if !strings.Contains(output.String(), "example.org") || !strings.Contains(output.String(), "denied_scope") {
+		t.Fatalf("out-of-scope target should remain visible with a denial: %s", output.String())
+	}
+}
+
+func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	var calls atomic.Int32
+	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			if calls.Add(1) == 1 {
+				return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "test tool is not available"}
+			}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{{ID: "ev-dns", Kind: "dns_answer", SourceTool: "dnsx", Content: "127.0.0.1"}}, Assets: []report.Asset{{ID: "asset-host", Type: "host", Name: "localhost", Address: "127.0.0.1", Source: "dns-inventory", Confidence: 1, EvidenceIDs: []string{"ev-dns"}}}}
+		})}, nil
+	}}
+	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	var firstOutput bytes.Buffer
+	command.SetOut(&firstOutput)
+	command.SetErr(&firstOutput)
+	command.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("scan: %v; output=%s", err, firstOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(firstOutput.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial report: %v; output=%s", err, firstOutput.String())
+	}
+	if initial.ID == "" || len(initial.ModuleExecutions) != 1 || initial.ModuleExecutions[0].Status != report.ExecutionFailedStart {
+		t.Fatalf("initial scan should persist an explicit failed task state: %#v", initial)
+	}
+	resume := newResumeCommandWithDependencies(deps)
+	var resumedOutput bytes.Buffer
+	resume.SetOut(&resumedOutput)
+	resume.SetErr(&resumedOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume: %v; output=%s", err, resumedOutput.String())
+	}
+	var resumed report.Report
+	if err := json.Unmarshal(resumedOutput.Bytes(), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v; output=%s", err, resumedOutput.String())
+	}
+	if calls.Load() != 2 || len(resumed.Assets) != 1 || len(resumed.Evidence) != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionCompleted {
+		t.Fatalf("resume should retry only the incomplete task and persist one deduplicated report: calls=%d report=%#v", calls.Load(), resumed)
+	}
+	store, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	saved, err := store.GetScanReport(context.Background(), initial.ID)
+	if err != nil || len(saved.Assets) != 1 || len(saved.Evidence) != 1 {
+		t.Fatalf("saved report after resume = %#v, err=%v", saved, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	resumeAgain := newResumeCommandWithDependencies(deps)
+	var repeatedOutput bytes.Buffer
+	resumeAgain.SetOut(&repeatedOutput)
+	resumeAgain.SetErr(&repeatedOutput)
+	resumeAgain.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resumeAgain.Execute(); err != nil {
+		t.Fatalf("repeat completed resume: %v; output=%s", err, repeatedOutput.String())
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("completed task was rescheduled on a repeated resume: calls=%d", calls.Load())
+	}
+}
+
+func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	savedScopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	currentScopePath := writePassiveScope(t, []string{"127.0.0.2"})
+	var calls atomic.Int32
+	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			calls.Add(1)
+			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "retry me"}
+		})}, nil
+	}}
+	scanCommand := newScanCommandWithDependencies(audit.Runner{}, deps)
+	var scanOutput bytes.Buffer
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", savedScopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
+		t.Fatal(err)
+	}
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", currentScopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume with changed scope: %v; output=%s", err, resumeOutput.String())
+	}
+	var resumed report.Report
+	if err := json.Unmarshal(resumeOutput.Bytes(), &resumed); err != nil {
+		t.Fatal(err)
+	}
+	if calls.Load() != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope {
+		t.Fatalf("resume must retain scope denial and avoid invoking the adapter: calls=%d executions=%#v", calls.Load(), resumed.ModuleExecutions)
+	}
+}
+
+func TestOrchestratedScanPersistsCancellation(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	started := make(chan struct{})
+	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(ctx context.Context, _ scanner.Task) scanner.ModuleResult {
+			close(started)
+			<-ctx.Done()
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		})}, nil
+	}}
+	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	ctx, cancel := context.WithCancel(context.Background())
+	command.SetContext(ctx)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--json"})
+	done := make(chan error, 1)
+	go func() { done <- command.Execute() }()
+	<-started
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("cancelled scan should persist partial state: %v; output=%s", err, output.String())
+	}
+	var saved report.Report
+	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
+		t.Fatalf("decode cancellation report: %v; output=%s", err, output.String())
+	}
+	if len(saved.ModuleExecutions) != 1 || saved.ModuleExecutions[0].Status != report.ExecutionCancelled || !strings.Contains(saved.ModuleExecutions[0].Reason, "cancelled") {
+		t.Fatalf("cancelled task must retain its cancellation status and reason: %#v", saved.ModuleExecutions)
+	}
+}
+
+func TestOrchestratedScanPersistsToolSkipReason(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			return scanner.ModuleResult{Status: report.ExecutionSkippedMissingTool, Reason: "dnsx is not installed"}
+		})}, nil
+	}}
+	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("scan with missing tool: %v; output=%s", err, output.String())
+	}
+	var saved report.Report
+	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
+		t.Fatalf("decode missing-tool report: %v; output=%s", err, output.String())
+	}
+	if len(saved.ModuleExecutions) != 1 || saved.ModuleExecutions[0].Status != report.ExecutionSkippedMissingTool || !strings.Contains(saved.ModuleExecutions[0].Reason, "not installed") {
+		t.Fatalf("missing-tool result should retain explicit status and reason: %#v", saved.ModuleExecutions)
+	}
+}
+
+type scannerAdapterFunc func(context.Context, scanner.Task) scanner.ModuleResult
+
+func (fn scannerAdapterFunc) Run(ctx context.Context, task scanner.Task) scanner.ModuleResult {
+	return fn(ctx, task)
+}
+
+func writePassiveScope(t *testing.T, ips []string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	var targets strings.Builder
+	for _, ip := range ips {
+		fmt.Fprintf(&targets, "    - %s\n", ip)
+	}
+	contents := fmt.Sprintf("engagement:\n  name: orchestration integration\n  authorized: true\ntargets:\n  ips:\n%spolicy:\n  passive: true\n  max_rate: 2\n  max_concurrency: 2\n  max_hosts: 4\n", targets.String())
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestScanRunsBoundedWebProfileOnLoopback(t *testing.T) {
@@ -721,11 +975,15 @@ func TestRootDetectIsNoLongerPlaceholder(t *testing.T) {
 }
 
 func TestUnavailableCommandsRemainExplicit(t *testing.T) {
+	output, err := runCommand(t, "resume")
+	if err == nil || !strings.Contains(err.Error(), "accepts 1 arg") || strings.Contains(err.Error(), "not available yet") {
+		t.Fatalf("resume should be a real command requiring a scan ID, output=%q err=%v", output, err)
+	}
 	for _, item := range []struct {
 		name  string
 		phase string
 	}{
-		{"resume", "Phase 6"}, {"graph", "Phase 7"}, {"notes", "Phase 7"},
+		{"graph", "Phase 7"}, {"notes", "Phase 7"},
 		{"ui", "Phase 7"}, {"compare", "Phase 9"}, {"update", "Phase 9"},
 	} {
 		output, err := runCommand(t, item.name)

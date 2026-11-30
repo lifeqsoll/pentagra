@@ -40,11 +40,11 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newReportCommand())
 	root.AddCommand(newDetectCommand())
 	root.AddCommand(newScanCommand())
+	root.AddCommand(newResumeCommand())
 	for _, item := range []struct {
 		name  string
 		phase int
 	}{
-		{name: "resume", phase: 6},
 		{name: "graph", phase: 7},
 		{name: "notes", phase: 7},
 		{name: "ui", phase: 7},
@@ -59,7 +59,7 @@ func newScanCommand() *cobra.Command {
 	runner := audit.NewRunner()
 	runner.Local = audit.LinuxCollector{}
 	runner.ToolStatus = scanToolStatusProvider{factory: defaultToolManagerFactory}
-	return newScanCommandWithRunner(runner)
+	return newScanCommandWithDependencies(runner, scanDependencies{})
 }
 
 type scanToolStatusProvider struct {

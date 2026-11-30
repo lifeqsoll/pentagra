@@ -240,6 +240,20 @@ var schemaMigrations = []migration{{
 			graph_json TEXT NOT NULL
 		)`,
 	},
+}, {
+	version: 2,
+	statements: []string{
+		`ALTER TABLE scans ADD COLUMN scope_id TEXT REFERENCES scopes(id)`,
+		`ALTER TABLE scans ADD COLUMN targets_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE scans ADD COLUMN modules_json TEXT NOT NULL DEFAULT '[]'`,
+		`ALTER TABLE scans ADD COLUMN plan_json TEXT NOT NULL DEFAULT '{}'`,
+		`CREATE INDEX idx_tasks_scan_status ON tasks(scan_id, status)`,
+		`CREATE TABLE scan_reports (
+			scan_id TEXT PRIMARY KEY NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+			report_json TEXT NOT NULL,
+			updated_at TEXT NOT NULL
+		)`,
+	},
 }}
 
 func applyMigrations(db *sql.DB, migrations []migration) error {

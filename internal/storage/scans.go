@@ -1,0 +1,481 @@
+package storage
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"penta/internal/report"
+	"penta/internal/security"
+)
+
+type ScanRecord struct {
+	ID             string
+	EngagementID   string
+	EngagementName string
+	ProfileID      string
+	Preset         string
+	Status         string
+	ScopeYAML      string
+	Targets        []string
+	Modules        []string
+	PlanJSON       []byte
+	StartedAt      time.Time
+	CompletedAt    time.Time
+}
+
+type TaskRecord struct {
+	ID          string
+	ModuleID    string
+	Status      string
+	Target      string
+	Port        int
+	Reason      string
+	ResultJSON  json.RawMessage
+	StartedAt   time.Time
+	CompletedAt time.Time
+}
+
+type StoredScanTask struct {
+	TaskRecord
+	ScanID string
+}
+
+func (store *Store) CreateScan(ctx context.Context, scan ScanRecord) error {
+	if !stableIDPattern.MatchString(scan.ID) || !stableIDPattern.MatchString(scan.EngagementID) {
+		return fmt.Errorf("scan and engagement IDs must be stable identifiers")
+	}
+	if strings.TrimSpace(scan.EngagementName) == "" || strings.TrimSpace(scan.ProfileID) == "" || scan.ScopeYAML == "" {
+		return fmt.Errorf("scan engagement name, profile, and saved scope are required")
+	}
+	if len(scan.ScopeYAML) > 1<<20 || len(scan.PlanJSON) > 16<<20 {
+		return fmt.Errorf("saved scan scope or plan exceeds the size limit")
+	}
+	if scan.Status == "" {
+		scan.Status = "running"
+	}
+	if !validScanStatus(scan.Status) {
+		return fmt.Errorf("unsupported scan status %q", scan.Status)
+	}
+	if scan.StartedAt.IsZero() {
+		scan.StartedAt = time.Now().UTC()
+	}
+	if scan.CompletedAt.Before(scan.StartedAt) && !scan.CompletedAt.IsZero() {
+		return fmt.Errorf("scan completed_at cannot precede started_at")
+	}
+	targetsJSON, err := json.Marshal(scan.Targets)
+	if err != nil {
+		return fmt.Errorf("encode scan targets")
+	}
+	modulesJSON, err := json.Marshal(scan.Modules)
+	if err != nil {
+		return fmt.Errorf("encode scan modules")
+	}
+	planJSON := bytes.TrimSpace(scan.PlanJSON)
+	if len(planJSON) == 0 {
+		planJSON = []byte("{}")
+	}
+	if !json.Valid(planJSON) {
+		return fmt.Errorf("scan plan must be valid JSON")
+	}
+	scopeID := "scope-" + scan.ID
+	metadata := []byte("{}")
+	created := formatTime(scan.StartedAt)
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin scan transaction: %w", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO engagements(id, name, authorized, created_at, metadata) VALUES (?, ?, 1, ?, ?)`, scan.EngagementID, security.Redact(scan.EngagementName), created, string(metadata)); err != nil {
+		return fmt.Errorf("create scan engagement: %w", err)
+	}
+	var authorized int
+	if err := tx.QueryRowContext(ctx, `SELECT authorized FROM engagements WHERE id=?`, scan.EngagementID).Scan(&authorized); err != nil || authorized != 1 {
+		return fmt.Errorf("scan engagement is not authorized")
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO scopes(id, engagement_id, scope_yaml, created_at) VALUES (?, ?, ?, ?)`, scopeID, scan.EngagementID, scan.ScopeYAML, created); err != nil {
+		return fmt.Errorf("save scan scope: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO scans(id, engagement_id, profile_id, status, preset, started_at, completed_at, summary, scope_id, targets_json, modules_json, plan_json) VALUES (?, ?, ?, ?, ?, ?, ?, '{}', ?, ?, ?, ?)`,
+		scan.ID, scan.EngagementID, security.Redact(scan.ProfileID), security.Redact(scan.Status), security.Redact(scan.Preset), created, nullableTime(scan.CompletedAt), scopeID, string(targetsJSON), string(modulesJSON), security.Redact(string(planJSON))); err != nil {
+		return fmt.Errorf("create scan row: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit scan transaction: %w", err)
+	}
+	return nil
+}
+
+func (store *Store) UpdateScanPlan(ctx context.Context, scanID string, planJSON []byte) error {
+	if !stableIDPattern.MatchString(scanID) || len(planJSON) > 16<<20 || !json.Valid(planJSON) {
+		return fmt.Errorf("scan ID or plan JSON is invalid")
+	}
+	result, err := store.db.ExecContext(ctx, `UPDATE scans SET plan_json=? WHERE id=?`, security.Redact(string(planJSON)), scanID)
+	if err != nil {
+		return fmt.Errorf("update scan plan: %w", err)
+	}
+	if count, _ := result.RowsAffected(); count != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (store *Store) GetScan(ctx context.Context, id string) (ScanRecord, error) {
+	var record ScanRecord
+	var status, startedAt string
+	var completedAt sql.NullString
+	var targetsJSON, modulesJSON string
+	err := store.db.QueryRowContext(ctx, `SELECT s.id, s.engagement_id, e.name, s.profile_id, s.preset, s.status, sc.scope_yaml, s.targets_json, s.modules_json, s.plan_json, s.started_at, s.completed_at FROM scans s JOIN engagements e ON e.id=s.engagement_id JOIN scopes sc ON sc.id=s.scope_id WHERE s.id=?`, id).
+		Scan(&record.ID, &record.EngagementID, &record.EngagementName, &record.ProfileID, &record.Preset, &status, &record.ScopeYAML, &targetsJSON, &modulesJSON, &record.PlanJSON, &startedAt, &completedAt)
+	if err != nil {
+		return ScanRecord{}, err
+	}
+	record.Status = status
+	if err := json.Unmarshal([]byte(targetsJSON), &record.Targets); err != nil {
+		return ScanRecord{}, fmt.Errorf("decode saved scan targets")
+	}
+	if err := json.Unmarshal([]byte(modulesJSON), &record.Modules); err != nil {
+		return ScanRecord{}, fmt.Errorf("decode saved scan modules")
+	}
+	if record.StartedAt, err = parseTime(startedAt); err != nil {
+		return ScanRecord{}, fmt.Errorf("parse scan started_at: %w", err)
+	}
+	if completedAt.Valid {
+		if record.CompletedAt, err = parseTime(completedAt.String); err != nil {
+			return ScanRecord{}, fmt.Errorf("parse scan completed_at: %w", err)
+		}
+	}
+	return record, nil
+}
+
+func (store *Store) UpsertTask(ctx context.Context, scanID string, task TaskRecord) error {
+	if !stableIDPattern.MatchString(scanID) || !stableIDPattern.MatchString(task.ID) || strings.TrimSpace(task.ModuleID) == "" || strings.TrimSpace(task.Status) == "" {
+		return fmt.Errorf("scan task identifiers and status are required")
+	}
+	if len(task.ResultJSON) > 8<<20 {
+		return fmt.Errorf("scan task result exceeds the size limit")
+	}
+	resultJSON := bytes.TrimSpace(task.ResultJSON)
+	if len(resultJSON) == 0 {
+		resultJSON = []byte("{}")
+	}
+	if !json.Valid(resultJSON) {
+		return fmt.Errorf("scan task result must be valid JSON")
+	}
+	content, err := json.Marshal(struct {
+		Target string          `json:"target,omitempty"`
+		Port   int             `json:"port,omitempty"`
+		Result json.RawMessage `json:"result"`
+	}{security.Redact(task.Target), task.Port, json.RawMessage(security.Redact(string(resultJSON)))})
+	if err != nil {
+		return fmt.Errorf("encode scan task result")
+	}
+	startedAt, completedAt := nullableTime(task.StartedAt), nullableTime(task.CompletedAt)
+	if !task.CompletedAt.IsZero() && !task.StartedAt.IsZero() && task.CompletedAt.Before(task.StartedAt) {
+		return fmt.Errorf("task completed_at cannot precede started_at")
+	}
+	result, err := store.db.ExecContext(ctx, `INSERT INTO tasks(id, scan_id, module_id, status, started_at, completed_at, error, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET module_id=excluded.module_id, status=excluded.status, started_at=COALESCE(excluded.started_at, tasks.started_at), completed_at=excluded.completed_at, error=excluded.error, result=excluded.result WHERE tasks.scan_id=excluded.scan_id`,
+		task.ID, scanID, security.Redact(task.ModuleID), security.Redact(task.Status), startedAt, completedAt, nullableString(security.Redact(task.Reason)), security.Redact(string(content)))
+	if err != nil {
+		return fmt.Errorf("upsert scan task: %w", err)
+	}
+	if count, _ := result.RowsAffected(); count == 0 {
+		return fmt.Errorf("task ID already belongs to another scan")
+	}
+	return nil
+}
+
+func (store *Store) GetScanTasks(ctx context.Context, scanID string) ([]StoredScanTask, error) {
+	rows, err := store.db.QueryContext(ctx, `SELECT id, scan_id, module_id, status, started_at, completed_at, error, result FROM tasks WHERE scan_id=? ORDER BY id`, scanID)
+	if err != nil {
+		return nil, fmt.Errorf("list scan tasks: %w", err)
+	}
+	defer rows.Close()
+	result := make([]StoredScanTask, 0)
+	for rows.Next() {
+		var item StoredScanTask
+		var startedAt, completedAt, reason sql.NullString
+		var resultJSON string
+		if err := rows.Scan(&item.ID, &item.ScanID, &item.ModuleID, &item.Status, &startedAt, &completedAt, &reason, &resultJSON); err != nil {
+			return nil, fmt.Errorf("read scan task: %w", err)
+		}
+		item.Reason = reason.String
+		if startedAt.Valid {
+			item.StartedAt, err = parseTime(startedAt.String)
+			if err != nil {
+				return nil, fmt.Errorf("parse task started_at: %w", err)
+			}
+		}
+		if completedAt.Valid {
+			item.CompletedAt, err = parseTime(completedAt.String)
+			if err != nil {
+				return nil, fmt.Errorf("parse task completed_at: %w", err)
+			}
+		}
+		var payload struct {
+			Target string          `json:"target"`
+			Port   int             `json:"port"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(resultJSON), &payload); err == nil {
+			item.Target, item.Port, item.ResultJSON = payload.Target, payload.Port, payload.Result
+		}
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate scan tasks: %w", err)
+	}
+	return result, nil
+}
+
+func (store *Store) UpdateScanStatus(ctx context.Context, scanID, status string, completedAt time.Time, summaryJSON []byte) error {
+	if !stableIDPattern.MatchString(scanID) || !validScanStatus(status) || len(summaryJSON) > 16<<20 || len(summaryJSON) > 0 && !json.Valid(summaryJSON) {
+		return fmt.Errorf("scan status update is invalid")
+	}
+	if len(summaryJSON) == 0 {
+		summaryJSON = []byte("{}")
+	}
+	result, err := store.db.ExecContext(ctx, `UPDATE scans SET status=?, completed_at=?, summary=? WHERE id=?`, status, nullableTime(completedAt), security.Redact(string(summaryJSON)), scanID)
+	if err != nil {
+		return fmt.Errorf("update scan status: %w", err)
+	}
+	if count, _ := result.RowsAffected(); count != 1 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+func (store *Store) GetScanReport(ctx context.Context, scanID string) (report.Report, error) {
+	var content string
+	if err := store.db.QueryRowContext(ctx, `SELECT report_json FROM scan_reports WHERE scan_id=?`, scanID).Scan(&content); err != nil {
+		return report.Report{}, err
+	}
+	var result report.Report
+	if err := json.Unmarshal([]byte(content), &result); err != nil {
+		return report.Report{}, fmt.Errorf("decode saved scan report")
+	}
+	return result, nil
+}
+
+func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID string, input report.Report) error {
+	if !stableIDPattern.MatchString(scanID) || !stableIDPattern.MatchString(engagementID) {
+		return fmt.Errorf("scan and engagement IDs must be stable identifiers")
+	}
+	var encoded bytes.Buffer
+	if err := report.WriteJSON(&encoded, input); err != nil {
+		return fmt.Errorf("validate scan report: %w", err)
+	}
+	var clean report.Report
+	if err := json.Unmarshal(encoded.Bytes(), &clean); err != nil {
+		return fmt.Errorf("decode sanitized scan report")
+	}
+	encodedBytes := encoded.Bytes()
+	now := clean.GeneratedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin report transaction: %w", err)
+	}
+	defer tx.Rollback()
+	var actualEngagement string
+	if err := tx.QueryRowContext(ctx, `SELECT engagement_id FROM scans WHERE id=?`, scanID).Scan(&actualEngagement); err != nil || actualEngagement != engagementID {
+		return fmt.Errorf("scan engagement does not match report engagement")
+	}
+	entityIDs := make(map[string]string)
+	evidenceIDs := make(map[string]string)
+	hostIDs := make(map[string]string)
+	for _, evidence := range clean.Evidence {
+		evidenceIDs[evidence.ID] = scanScopedID(scanID, "evidence:"+evidence.ID)
+	}
+	for _, asset := range clean.Assets {
+		originalID := asset.ID
+		if originalID == "" {
+			originalID = localEntityKey(asset.Type, asset.Name, asset.Address)
+		}
+		entityIDs[originalID] = scanScopedID(scanID, "asset:"+originalID)
+		if asset.Type == "host" {
+			hostIDs[originalID] = engagementScopedID(engagementID, "host:"+originalID)
+		}
+		for _, service := range asset.Services {
+			serviceID := service.ID
+			if serviceID == "" {
+				serviceID = localEntityKey("service", originalID, service.Protocol, fmt.Sprint(service.Port))
+			}
+			entityIDs[serviceID] = scanScopedID(scanID, "asset:"+serviceID)
+		}
+	}
+	for _, finding := range clean.Findings {
+		entityIDs[finding.ID] = scanScopedID(scanID, "finding:"+finding.ID)
+	}
+	for _, evidence := range clean.Evidence {
+		id := evidenceIDs[evidence.ID]
+		if _, err := tx.ExecContext(ctx, `INSERT INTO evidence(id, scan_id, kind, source_tool, content, sha256, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, source_tool=excluded.source_tool, content=excluded.content, sha256=excluded.sha256, created_at=excluded.created_at WHERE evidence.scan_id=excluded.scan_id`,
+			id, scanID, evidence.Kind, nullableString(evidence.SourceTool), nullableString(evidence.Content), nullableString(evidence.SHA256), formatTime(now)); err != nil {
+			return fmt.Errorf("upsert report evidence: %w", err)
+		}
+	}
+	for _, asset := range clean.Assets {
+		originalID := asset.ID
+		if originalID == "" {
+			originalID = localEntityKey(asset.Type, asset.Name, asset.Address)
+		}
+		nodeID := entityIDs[originalID]
+		metadata := jsonString(asset.Metadata)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET type=excluded.type, label=excluded.label, confidence=excluded.confidence, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,
+			nodeID, scanID, asset.Type, firstNonempty(asset.Name, asset.Address, asset.Type), nullableFloat(asset.Confidence), metadata, formatTime(now), formatTime(now)); err != nil {
+			return fmt.Errorf("upsert report asset node: %w", err)
+		}
+		if asset.Type == "host" {
+			hostID := hostIDs[originalID]
+			address := firstNonempty(asset.Address, asset.Name, "unknown")
+			if _, err := tx.ExecContext(ctx, `INSERT INTO hosts(id, engagement_id, address, hostname, first_seen, last_seen, metadata) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(engagement_id, address) DO UPDATE SET hostname=excluded.hostname, last_seen=excluded.last_seen, metadata=excluded.metadata`,
+				hostID, engagementID, address, nullableString(asset.Name), formatTime(now), formatTime(now), metadata); err != nil {
+				return fmt.Errorf("upsert report host: %w", err)
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT id FROM hosts WHERE engagement_id=? AND address=?`, engagementID, address).Scan(&hostID); err != nil {
+				return fmt.Errorf("resolve persisted report host: %w", err)
+			}
+			for _, service := range asset.Services {
+				serviceOriginalID := service.ID
+				if serviceOriginalID == "" {
+					serviceOriginalID = localEntityKey("service", originalID, service.Protocol, fmt.Sprint(service.Port))
+				}
+				serviceNodeID := entityIDs[serviceOriginalID]
+				serviceMetadata := jsonString(map[string]any{"state": service.State, "source": service.Source, "confidence": service.Confidence, "evidence_ids": scopedEvidenceIDs(scanID, service.EvidenceIDs)})
+				if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, 'service', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET label=excluded.label, confidence=excluded.confidence, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,
+					serviceNodeID, scanID, firstNonempty(service.Name, fmt.Sprintf("%s/%d", service.Protocol, service.Port)), nullableFloat(service.Confidence), serviceMetadata, formatTime(now), formatTime(now)); err != nil {
+					return fmt.Errorf("upsert report service node: %w", err)
+				}
+				serviceID := engagementScopedID(engagementID, "service:"+originalID+":"+service.Protocol+":"+fmt.Sprint(service.Port))
+				if _, err := tx.ExecContext(ctx, `INSERT INTO services(id, host_id, port, protocol, name, version, first_seen, last_seen, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host_id, port, protocol) DO UPDATE SET name=excluded.name, version=excluded.version, last_seen=excluded.last_seen, metadata=excluded.metadata`,
+					serviceID, hostID, service.Port, service.Protocol, nullableString(service.Name), nullableString(service.Version), formatTime(now), formatTime(now), serviceMetadata); err != nil {
+					return fmt.Errorf("upsert report service: %w", err)
+				}
+			}
+		}
+	}
+	for _, finding := range clean.Findings {
+		findingID := entityIDs[finding.ID]
+		metadata := jsonString(map[string]any{"rationale": finding.Rationale, "category": finding.Category, "evidence_ids": scopedEvidenceIDs(scanID, finding.EvidenceIDs)})
+		firstSeen := parseOptionalReportTime(finding.FirstSeen, now)
+		lastSeen := parseOptionalReportTime(finding.LastSeen, now)
+		status := finding.Status
+		if status == "" {
+			status = "open"
+		}
+		var cvss any
+		if finding.CVSS != nil {
+			cvss = *finding.CVSS
+		}
+		var evidenceID any
+		if finding.EvidenceID != "" {
+			evidenceID = evidenceIDs[finding.EvidenceID]
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, 'finding', ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET label=excluded.label, confidence=excluded.confidence, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,
+			findingID, scanID, finding.Title, nullableFloat(finding.Confidence), metadata, firstSeen, lastSeen); err != nil {
+			return fmt.Errorf("upsert finding graph node: %w", err)
+		}
+		references := jsonString(finding.References)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO findings(id, scan_id, title, description, severity, cvss, cwe, cve, affected_asset, affected_service, evidence_id, source_tool, confidence, reproducibility, impact, remediation, references_json, first_seen, last_seen, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, severity=excluded.severity, cvss=excluded.cvss, cwe=excluded.cwe, cve=excluded.cve, affected_asset=excluded.affected_asset, affected_service=excluded.affected_service, evidence_id=excluded.evidence_id, source_tool=excluded.source_tool, confidence=excluded.confidence, reproducibility=excluded.reproducibility, impact=excluded.impact, remediation=excluded.remediation, references_json=excluded.references_json, last_seen=excluded.last_seen, status=excluded.status WHERE findings.scan_id=excluded.scan_id`,
+			findingID, scanID, finding.Title, firstNonempty(finding.Description, finding.Title), finding.Severity, cvss, nullableString(finding.CWE), nullableString(finding.CVE), nullableString(entityIDs[finding.Asset]), nullableString(entityIDs[finding.Service]), evidenceID, nullableString(finding.SourceTool), nullableFloat(finding.Confidence), nullableString(finding.Reproducibility), nullableString(finding.Impact), nullableString(finding.Remediation), references, firstSeen, lastSeen, status); err != nil {
+			return fmt.Errorf("upsert report finding: %w", err)
+		}
+	}
+	for _, relation := range clean.Relations {
+		relationID := scanScopedID(scanID, "relation:"+relation.ID)
+		var primaryEvidence any
+		if len(relation.EvidenceIDs) > 0 {
+			primaryEvidence = evidenceIDs[relation.EvidenceIDs[0]]
+		}
+		metadata := jsonString(map[string]any{"source": relation.Source, "evidence_ids": scopedEvidenceIDs(scanID, relation.EvidenceIDs)})
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type, evidence_id, confidence, first_seen, last_seen, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, target_id=excluded.target_id, type=excluded.type, evidence_id=excluded.evidence_id, confidence=excluded.confidence, last_seen=excluded.last_seen, metadata=excluded.metadata`,
+			relationID, entityIDs[relation.FromID], entityIDs[relation.ToID], string(relation.Type), primaryEvidence, relation.Confidence, formatTime(now), formatTime(now), metadata); err != nil {
+			return fmt.Errorf("upsert report relation: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO scan_reports(scan_id, report_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(scan_id) DO UPDATE SET report_json=excluded.report_json, updated_at=excluded.updated_at`, scanID, string(encodedBytes), formatTime(now)); err != nil {
+		return fmt.Errorf("save scan report: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit report transaction: %w", err)
+	}
+	return nil
+}
+
+func validScanStatus(status string) bool {
+	switch status {
+	case "running", "paused", "completed", "cancelled", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func nullableTime(value time.Time) any {
+	if value.IsZero() {
+		return nil
+	}
+	return formatTime(value)
+}
+
+func nullableFloat(value float64) any {
+	if value == 0 {
+		return nil
+	}
+	return value
+}
+
+func jsonString(value any) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	return security.Redact(string(encoded))
+}
+
+func firstNonempty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
+func scanScopedID(scanID, value string) string {
+	return scanID + "-" + scopedDigest(value)
+}
+
+func engagementScopedID(engagementID, value string) string {
+	return engagementID + "-" + scopedDigest(value)
+}
+
+func scopedDigest(value string) string {
+	hash := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(hash[:12])
+}
+
+func localEntityKey(values ...string) string { return strings.Join(values, "|") }
+
+func scopedEvidenceIDs(scanID string, ids []string) []string {
+	result := make([]string, 0, len(ids))
+	for _, id := range ids {
+		result = append(result, scanScopedID(scanID, "evidence:"+id))
+	}
+	return result
+}
+
+func parseOptionalReportTime(value string, fallback time.Time) string {
+	if parsed, err := time.Parse(time.RFC3339Nano, value); err == nil {
+		return formatTime(parsed)
+	}
+	return formatTime(fallback)
+}
