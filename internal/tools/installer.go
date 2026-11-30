@@ -42,6 +42,9 @@ var toolchainVersionPattern = regexp.MustCompile(`\bgo([0-9]+)\.([0-9]+)(?:\.([0
 
 func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, error) {
 	result := InstallResult{ToolID: id, Status: StatusFailed}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if manager == nil || manager.Registry == nil {
 		return result, fmt.Errorf("tool registry is unavailable")
 	}
@@ -73,9 +76,14 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return result, fmt.Errorf("refusing to install over a non-regular managed path")
 		}
-		output, versionErr := manager.runner().Run(ctx, finalPath, tool.VersionArgs, nil, "")
-		if versionErr == nil {
-			if version, matched := versionFromOutput(string(output), tool.VersionMarker); matched && sameVersion(version, tool.GoSource.Version) {
+		runDir, versionEnv, cleanup, envErr := newVersionCheckWorkspace(root, tool)
+		if envErr != nil {
+			return result, fmt.Errorf("prepare isolated version-check environment: %w", envErr)
+		}
+		output, versionErr := manager.runner().Run(ctx, finalPath, tool.VersionArgs, versionEnv, runDir)
+		cleanup()
+		if version, matched := versionFromOutput(string(output), tool.VersionMarker); matched && (versionErr == nil || isExitStatus(versionErr)) {
+			if sameVersion(version, tool.GoSource.Version) {
 				hash, hashErr := fileSHA256(finalPath)
 				if hashErr != nil {
 					return result, fmt.Errorf("hash existing managed binary: %w", hashErr)
@@ -164,9 +172,10 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	if err := os.Chmod(stagedBinary, managedDirectoryMode); err != nil {
 		return result, fmt.Errorf("secure installed binary: %w", err)
 	}
-	versionOutput, err := runWithTimeout(ctx, manager.runner(), stagedBinary, tool.VersionArgs, goEnv, root, DefaultCommandTimeout)
-	if err != nil {
-		return result, fmt.Errorf("verify installed binary version: %w", err)
+	versionEnv := mergeEnvironment(nil, goEnv, versionEnvironment(stageDir))
+	versionOutput, versionErr := runWithTimeout(ctx, manager.runner(), stagedBinary, tool.VersionArgs, versionEnv, stageDir, DefaultCommandTimeout)
+	if versionErr != nil && !isExitStatus(versionErr) {
+		return result, fmt.Errorf("verify installed binary version: %w", versionErr)
 	}
 	version, ok := versionFromOutput(string(versionOutput), tool.VersionMarker)
 	if !ok {
@@ -182,6 +191,9 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	if err := inspectWorkspacePath(root, managedDir); err != nil {
 		return result, fmt.Errorf("managed directory changed during installation: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return result, err
+	}
 	if err := promoteBinary(stagedBinary, finalPath); err != nil {
 		return result, err
 	}
@@ -192,6 +204,46 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	result.SHA256 = hash
 	result.InstalledAt = time.Now().UTC()
 	return result, nil
+}
+
+func (manager *Manager) ToolchainVersion(ctx context.Context) (string, error) {
+	if manager == nil {
+		return "", fmt.Errorf("tool manager is unavailable")
+	}
+	goExecutable, err := manager.goExecutable()
+	if err != nil {
+		return "", err
+	}
+	output, err := runWithTimeout(ctx, manager.runner(), goExecutable, []string{"version"}, nil, "", DefaultCommandTimeout)
+	if err != nil {
+		return "", err
+	}
+	version, ok := parseGoVersion(string(output))
+	if !ok {
+		return "", fmt.Errorf("unable to parse Go toolchain version")
+	}
+	return version, nil
+}
+
+func (manager *Manager) ManagedDirectoryReadiness() (string, bool, error) {
+	if manager == nil {
+		return "", false, fmt.Errorf("tool manager is unavailable")
+	}
+	_, managedDir, err := manager.workspacePaths()
+	if err != nil {
+		return "", false, err
+	}
+	info, err := os.Lstat(managedDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return managedDir, false, nil
+	}
+	if err != nil {
+		return managedDir, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return managedDir, false, fmt.Errorf("managed directory is not a real directory")
+	}
+	return managedDir, true, nil
 }
 
 func (manager *Manager) platform() Platform {

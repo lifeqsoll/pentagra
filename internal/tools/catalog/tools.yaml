@@ -19,7 +19,7 @@ tools:
     description: WHOIS client for registration metadata.
     executable: whois
     version_args: [--version]
-    version_marker: whois
+    version_marker: Version
     supported_os: [linux, windows, darwin, freebsd]
     supported_arch: [amd64, arm64]
     presets: [full]
@@ -48,7 +48,7 @@ tools:
     description: Passive subdomain discovery using configured public sources.
     executable: subfinder
     version_args: [-version]
-    version_marker: subfinder
+    version_marker: Current Version
     supported_os: [linux]
     supported_arch: [amd64, arm64]
     presets: [core, web, full]
@@ -188,7 +188,7 @@ tools:
     description: Web crawling utility for explicitly authorized targets.
     executable: katana
     version_args: [-version]
-    version_marker: katana
+    version_marker: Current version
     supported_os: [linux, windows, darwin]
     supported_arch: [amd64, arm64]
     presets: [full]

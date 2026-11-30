@@ -97,6 +97,36 @@ func TestToolStatusFindsSystemBinary(t *testing.T) {
 	}
 }
 
+func TestToolStatusUsesWorkspaceLocalHome(t *testing.T) {
+	root := t.TempDir()
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("placeholder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{output: []byte("Sample Tool v1.2.3")}
+	manager := statusManager(t, managedDir, runner, nil)
+	manager.Root = root
+	if _, err := manager.Status(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if len(runner.calls) != 1 {
+		t.Fatalf("version runner calls = %#v", runner.calls)
+	}
+	home := envValue(runner.calls[0].env, "HOME")
+	if home == "" || !withinRoot(root, home) {
+		t.Fatalf("version check home is not workspace-local: %q", home)
+	}
+	if runner.calls[0].dir == "" || !withinRoot(root, runner.calls[0].dir) {
+		t.Fatalf("version check working directory is not workspace-local: %q", runner.calls[0].dir)
+	}
+	if _, err := os.Lstat(runner.calls[0].dir); !os.IsNotExist(err) {
+		t.Fatalf("temporary version-check directory was not removed: %q err=%v", runner.calls[0].dir, err)
+	}
+}
+
 func TestToolStatusRejectsMismatchedVersionOutput(t *testing.T) {
 	managedDir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("placeholder"), 0o700); err != nil {
@@ -109,6 +139,21 @@ func TestToolStatusRejectsMismatchedVersionOutput(t *testing.T) {
 	}
 	if len(statuses) != 1 || statuses[0].Status != StatusIncompatible {
 		t.Fatalf("mismatched tool was accepted: %#v", statuses)
+	}
+}
+
+func TestToolStatusAcceptsMatchingVersionFromNonzeroExit(t *testing.T) {
+	runner := &ExecRunner{Timeout: time.Second, Environment: []string{"PENTA_STATUS_HELPER=version-error"}}
+	manager := statusManager(t, "", runner, func(string) (string, error) { return os.Executable() })
+	tool := manager.Registry.byID["sample-tool"]
+	tool.VersionArgs = []string{"-test.run=TestRunnerProcessHelper"}
+	manager.Registry.byID["sample-tool"] = tool
+	statuses, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusInstalled || statuses[0].Version != "v1.2.3" {
+		t.Fatalf("matching version on non-zero exit was rejected: %#v", statuses)
 	}
 }
 
@@ -177,6 +222,9 @@ func TestRunnerProcessHelper(t *testing.T) {
 		_, _ = fmt.Fprint(os.Stdout, strings.Repeat("x", MaxCommandOutputBytes*2))
 	case "version":
 		_, _ = fmt.Fprint(os.Stdout, "Sample Tool v1.2.3\n")
+	case "version-error":
+		_, _ = fmt.Fprint(os.Stdout, "Sample Tool v1.2.3\n")
+		os.Exit(1)
 	case "secret":
 		_, _ = fmt.Fprint(os.Stdout, os.Getenv("PENTA_STATUS_SECRET"))
 	}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 type Status string
@@ -44,9 +45,21 @@ type Manager struct {
 
 var versionNumberPattern = regexp.MustCompile(`v?[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?`)
 
+const statusCheckWorkers = 8
+
 func (manager *Manager) Status(ctx context.Context) ([]ToolStatus, error) {
 	if manager == nil || manager.Registry == nil {
 		return nil, fmt.Errorf("tool registry is unavailable")
+	}
+	if manager.Root != "" {
+		root, managedDir, err := manager.workspacePaths()
+		if err != nil {
+			return nil, fmt.Errorf("validate managed directory: %w", err)
+		}
+		copy := *manager
+		copy.Root = root
+		copy.ManagedDir = managedDir
+		manager = &copy
 	}
 	platform := manager.Platform
 	if platform.OS == "" || platform.Arch == "" {
@@ -60,71 +73,139 @@ func (manager *Manager) Status(ctx context.Context) ([]ToolStatus, error) {
 	if lookup == nil {
 		lookup = exec.LookPath
 	}
-	results := make([]ToolStatus, 0, len(manager.Registry.ids))
-	for _, tool := range manager.Registry.List() {
-		if err := ctx.Err(); err != nil {
-			return results, err
-		}
-		result := ToolStatus{ToolID: tool.ID, Name: tool.Name}
-		if !tool.Supports(platform) {
-			result.Status = StatusUnsupported
-			result.Message = fmt.Sprintf("not supported on %s/%s", platform.OS, platform.Arch)
-			results = append(results, result)
-			continue
-		}
-		binary, local, problem := manager.findExecutable(tool, lookup)
-		if problem != "" {
-			result.Status = StatusIncompatible
-			result.Message = problem
-			results = append(results, result)
-			continue
-		}
-		if binary == "" {
-			result.Status = StatusMissing
-			result.Message = "not found in the managed directory or PATH"
-			results = append(results, result)
-			continue
-		}
-		result.Path = binary
-		if len(tool.VersionArgs) == 0 || strings.TrimSpace(tool.VersionMarker) == "" {
-			result.Status = StatusIncompatible
-			result.Message = "no safe version check is defined in the catalog"
-			results = append(results, result)
-			continue
-		}
-		output, err := runner.Run(ctx, binary, tool.VersionArgs, nil, "")
-		if err != nil {
-			result.Status = StatusIncompatible
-			result.Message = "version check failed: " + conciseError(err)
-			results = append(results, result)
-			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-				if ctx.Err() != nil {
-					return results, ctx.Err()
-				}
+	toolList := manager.Registry.List()
+	results := make([]ToolStatus, len(toolList))
+	workers := statusCheckWorkers
+	if workers > len(toolList) {
+		workers = len(toolList)
+	}
+	if _, concurrentRunner := runner.(*ExecRunner); !concurrentRunner {
+		workers = 1
+	}
+	var group sync.WaitGroup
+	indices := make(chan int)
+	for worker := 0; worker < workers; worker++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			for index := range indices {
+				results[index] = manager.checkToolStatus(ctx, toolList[index], platform, runner, lookup)
 			}
-			continue
+		}()
+	}
+	for index := range toolList {
+		if ctx.Err() != nil {
+			break
 		}
-		version, ok := versionFromOutput(string(output), tool.VersionMarker)
-		if !ok {
-			result.Status = StatusIncompatible
-			result.Message = "version output did not contain the catalog marker or a version"
-			results = append(results, result)
-			continue
-		}
-		result.Status = StatusInstalled
-		result.Version = version
-		if !local {
-			result.Message = "detected on PATH"
-		}
-		results = append(results, result)
+		indices <- index
+	}
+	close(indices)
+	group.Wait()
+	if err := ctx.Err(); err != nil {
+		return results, err
 	}
 	return results, nil
 }
 
-func (manager *Manager) findExecutable(tool Tool, lookup func(string) (string, error)) (string, bool, string) {
+func (manager *Manager) checkToolStatus(ctx context.Context, tool Tool, platform Platform, runner Runner, lookup func(string) (string, error)) ToolStatus {
+	result := ToolStatus{ToolID: tool.ID, Name: tool.Name}
+	if !tool.Supports(platform) {
+		result.Status = StatusUnsupported
+		result.Message = fmt.Sprintf("not supported on %s/%s", platform.OS, platform.Arch)
+		return result
+	}
+	binary, local, problem := manager.findExecutable(tool, platform, lookup)
+	if problem != "" {
+		result.Status = StatusIncompatible
+		result.Message = problem
+		return result
+	}
+	if binary == "" {
+		result.Status = StatusMissing
+		result.Message = "not found in the managed directory or PATH"
+		return result
+	}
+	result.Path = binary
+	if len(tool.VersionArgs) == 0 || strings.TrimSpace(tool.VersionMarker) == "" {
+		result.Status = StatusIncompatible
+		result.Message = "no safe version check is defined in the catalog"
+		return result
+	}
+	runDir, versionEnv, cleanup, envErr := newVersionCheckWorkspace(manager.Root, tool)
+	if envErr != nil {
+		result.Status = StatusIncompatible
+		result.Message = "safe version-check environment is unavailable: " + conciseError(envErr)
+		return result
+	}
+	defer cleanup()
+	output, runErr := runner.Run(ctx, binary, tool.VersionArgs, versionEnv, runDir)
+	version, ok := versionFromOutput(string(output), tool.VersionMarker)
+	if runErr != nil && !isExitStatus(runErr) {
+		result.Status = StatusIncompatible
+		result.Message = "version check failed: " + conciseError(runErr)
+		return result
+	}
+	if !ok {
+		result.Status = StatusIncompatible
+		result.Message = "version output did not contain the catalog marker or a version"
+		return result
+	}
+	result.Status = StatusInstalled
+	result.Version = version
+	if runErr != nil {
+		result.Message = "version marker matched despite a non-zero exit status"
+		return result
+	}
+	if !local {
+		result.Message = "detected on PATH"
+	}
+	return result
+}
+
+func newVersionCheckWorkspace(root string, tool Tool) (string, []string, func(), error) {
+	if root == "" {
+		return "", nil, func() {}, nil
+	}
+	base := filepath.Join(root, ".cache", "penta-tools", "status-run")
+	if err := ensureWorkspaceDirectory(root, base); err != nil {
+		return "", nil, func() {}, err
+	}
+	if err := os.Chmod(base, managedDirectoryMode); err != nil {
+		return "", nil, func() {}, err
+	}
+	workDir, err := os.MkdirTemp(base, tool.ID+"-")
+	if err != nil {
+		return "", nil, func() {}, err
+	}
+	if err := os.Chmod(workDir, managedDirectoryMode); err != nil {
+		_ = os.RemoveAll(workDir)
+		return "", nil, func() {}, err
+	}
+	return workDir, versionEnvironment(workDir), func() { _ = os.RemoveAll(workDir) }, nil
+}
+
+func versionEnvironment(home string) []string {
+	return []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + home,
+		"USERPROFILE=" + home,
+		"XDG_CONFIG_HOME=" + filepath.Join(home, "config"),
+		"XDG_CACHE_HOME=" + filepath.Join(home, "cache"),
+		"XDG_DATA_HOME=" + filepath.Join(home, "data"),
+		"XDG_STATE_HOME=" + filepath.Join(home, "state"),
+		"TMPDIR=" + filepath.Join(home, "tmp"),
+	}
+}
+
+func isExitStatus(err error) bool {
+	var exitErr *exec.ExitError
+	return errors.As(err, &exitErr)
+}
+
+func (manager *Manager) findExecutable(tool Tool, platform Platform, lookup func(string) (string, error)) (string, bool, string) {
 	if manager.ManagedDir != "" {
 		name := tool.Executable
-		if manager.Platform.OS == "windows" && filepath.Ext(name) == "" {
+		if platform.OS == "windows" && filepath.Ext(name) == "" {
 			name += ".exe"
 		}
 		candidate := filepath.Join(manager.ManagedDir, name)

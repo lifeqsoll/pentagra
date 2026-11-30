@@ -6,7 +6,7 @@ The complete product target and acceptance criteria are in [`PENTA_MASTER_SPEC.m
 |---|---|---|---|
 | 1 — Go Core | Cobra, Bubble Tea, config, SQLite, strict scope, profile/module registries, logging, first reports | Complete | [`phase-1-go-core.md`](superpowers/plans/2026-11-30-phase-1-go-core.md) |
 | 2 — Auto-Detect | Target parser, normalization, passive DNS/TLS/HTTP, evidence-based fingerprints, confidence, recommendations, questionnaire | Complete | [`phase-2-autodetect.md`](superpowers/plans/2026-11-30-phase-2-autodetect.md) |
-| 3 — Tool Manager | Registry, OS/architecture checks, managed local installation, hashes/signatures, status, doctor | In progress | [`phase-3-tool-manager.md`](superpowers/plans/2026-11-30-phase-3-tool-manager.md) |
+| 3 — Tool Manager | Registry, OS/architecture checks, managed local installation, checksum verification, binary hashes, status, doctor | Complete | [`2026-11-30-phase-3-tool-manager.md`](superpowers/plans/2026-11-30-phase-3-tool-manager.md) |
 | 4 — Initial Profiles | Web/API, Linux, DNS, PostgreSQL, internal network, VPN, proxy profiles using real read-only checks | Pending | To be written after Phase 3 |
 | 5 — ProxyVPN Intelligence | Panel fingerprints, Xray, sing-box, Hysteria, AmneziaWG, WireGuard inventory and reports | Pending | To be written after Phase 4 |
 | 6 — Scanner Engine | Scope-checked process runner, worker pool, cancellation, dependencies, rate/concurrency limits, resume, tool adapters | Pending | To be written after Phase 5 |

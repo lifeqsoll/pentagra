@@ -30,6 +30,9 @@ func (manager *Manager) InstallSelection(ctx context.Context, ids []string) (Ins
 		return report, err
 	}
 	for _, tool := range selected {
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
 		result, installErr := manager.Install(ctx, tool.ID)
 		if result.ToolID == "" {
 			result.ToolID = tool.ID

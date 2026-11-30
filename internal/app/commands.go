@@ -25,6 +25,8 @@ import (
 const maxInputSize = 16 << 20
 
 func addCommands(root *cobra.Command) {
+	root.AddCommand(newToolsCommand())
+	root.AddCommand(newSetupCommand())
 	root.AddCommand(newProfilesCommand())
 	root.AddCommand(newModulesCommand())
 	root.AddCommand(newDoctorCommand())
@@ -36,8 +38,6 @@ func addCommands(root *cobra.Command) {
 		name  string
 		phase int
 	}{
-		{name: "tools", phase: 3},
-		{name: "setup", phase: 3},
 		{name: "scan", phase: 6},
 		{name: "resume", phase: 6},
 		{name: "graph", phase: 7},
@@ -110,16 +110,21 @@ func newModulesCommand() *cobra.Command {
 }
 
 func newDoctorCommand() *cobra.Command {
-	return &cobra.Command{
+	return newDoctorCommandWithFactory(defaultToolManagerFactory)
+}
+
+func newDoctorCommandWithFactory(factory toolManagerFactory) *cobra.Command {
+	var configFile string
+	command := &cobra.Command{
 		Use:   "doctor",
-		Short: "Проверить готовность локального ядра PENTA",
+		Short: "Проверить готовность PENTA и локальные инструменты",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg := config.Default()
-			if err := cfg.Validate(); err != nil {
+			_, err := config.Load(configFile)
+			if err != nil {
 				return fmt.Errorf("config: %w", err)
 			}
-			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "config: OK (safe defaults)"); err != nil {
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "config: OK (validated)"); err != nil {
 				return err
 			}
 			profileRegistry, err := profiles.LoadFS(builtinprofiles.Builtins)
@@ -157,10 +162,53 @@ func newDoctorCommand() *cobra.Command {
 			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "SQLite: OK (in-memory migration check)"); err != nil {
 				return err
 			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), "external tools: not checked (Tool Manager is planned for Phase 3)")
-			return err
+			manager, err := factory(configFile)
+			if err != nil {
+				return fmt.Errorf("tool manager: %w", err)
+			}
+			toolCount := len(manager.Registry.List())
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "tool catalog: OK (%d entries)\n", toolCount); err != nil {
+				return err
+			}
+			platform := manager.Platform
+			if platform.OS == "" || platform.Arch == "" {
+				platform = toolPlatform()
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "platform: %s/%s\n", platform.OS, platform.Arch); err != nil {
+				return err
+			}
+			goVersion, goErr := manager.ToolchainVersion(cmd.Context())
+			if goErr != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: unavailable (%s)\n", goErr); err != nil {
+					return err
+				}
+			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: %s\n", goVersion); err != nil {
+				return err
+			}
+			managedPath, exists, readinessErr := manager.ManagedDirectoryReadiness()
+			if readinessErr != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: invalid (%s)\n", readinessErr); err != nil {
+					return err
+				}
+			} else if exists {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready (%s)\n", managedPath); err != nil {
+					return err
+				}
+			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready to create (%s)\n", managedPath); err != nil {
+				return err
+			}
+			statuses, err := manager.Status(cmd.Context())
+			if err != nil {
+				return fmt.Errorf("check tool statuses: %w", err)
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "tool status:"); err != nil {
+				return err
+			}
+			return writeToolStatuses(cmd.OutOrStdout(), statuses)
 		},
 	}
+	command.Flags().StringVar(&configFile, "config", "", "Путь к YAML-конфигурации")
+	return command
 }
 
 func newConfigCommand() *cobra.Command {

@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -14,6 +15,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/spf13/cobra"
+
+	toolmanager "penta/internal/tools"
+	"testing/fstest"
 )
 
 func runCommand(t *testing.T, args ...string) (string, error) {
@@ -58,10 +64,174 @@ func TestDoctorReportsCoreStatus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("doctor: %v", err)
 	}
-	for _, part := range []string{"config: OK", "profiles: OK", "modules: OK", "SQLite: OK"} {
+	for _, part := range []string{"config: OK", "profiles: OK", "modules: OK", "SQLite: OK", "tool catalog: OK", "platform:", "Go toolchain:", "managed directory:"} {
 		if !strings.Contains(output, part) {
 			t.Errorf("doctor output missing %q: %s", part, output)
 		}
+	}
+}
+
+type appToolRunner struct {
+	output []byte
+}
+
+func (runner appToolRunner) Run(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, error) {
+	if len(args) == 1 && args[0] == "version" {
+		return []byte("go version go1.27.1 linux/amd64"), nil
+	}
+	if len(args) == 1 && args[0] == "--version" && len(runner.output) == 0 {
+		return []byte("Sample Tool v1.2.3"), nil
+	}
+	return append([]byte(nil), runner.output...), nil
+}
+
+func appToolManager(t *testing.T, runner toolmanager.Runner) *toolmanager.Manager {
+	t.Helper()
+	platform := toolmanager.CurrentPlatform()
+	registry, err := toolmanager.LoadFS(fstest.MapFS{"tools.yaml": {Data: []byte(`tools:
+  - id: sample-tool
+    name: Sample Tool
+    category: web
+    description: test utility
+    executable: sample
+    version_args: [--version]
+    version_marker: Sample Tool
+    supported_os: [` + platform.OS + `]
+    supported_arch: [` + platform.Arch + `]
+    presets: [core, full]
+    profiles: [web]
+    estimated_size_bytes: 1024
+    project_url: https://example.org/sample
+    go_source:
+      module: example.org/sample/cmd/sample
+      version: v1.2.3
+      minimum_go: "1.20.0"
+`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("placeholder"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	goExecutable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &toolmanager.Manager{
+		Registry: registry, Root: root, ManagedDir: managedDir, Platform: platform,
+		Runner: runner, GoExecutable: goExecutable,
+		AvailableSpace: func(string) (uint64, error) { return 2 << 30, nil },
+	}
+}
+
+func runToolSubcommand(t *testing.T, command *cobra.Command, args ...string) (string, error) {
+	t.Helper()
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs(args)
+	err := command.Execute()
+	return output.String(), err
+}
+
+func TestToolsListUsesRegistry(t *testing.T) {
+	manager := appToolManager(t, appToolRunner{output: []byte("Sample Tool v1.2.3")})
+	command := newToolsCommandWithFactory(func(string) (*toolmanager.Manager, error) { return manager, nil })
+	output, err := runToolSubcommand(t, command, "list")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, "sample-tool") || !strings.Contains(output, "managed") {
+		t.Fatalf("tool list output did not use registry metadata: %q", output)
+	}
+}
+
+func TestToolsStatusShowsVersions(t *testing.T) {
+	manager := appToolManager(t, appToolRunner{output: []byte("Sample Tool v1.2.3")})
+	command := newToolsCommandWithFactory(func(string) (*toolmanager.Manager, error) { return manager, nil })
+	output, err := runToolSubcommand(t, command, "status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, "installed") || !strings.Contains(output, "v1.2.3") {
+		t.Fatalf("tool status omitted verified version: %q", output)
+	}
+}
+
+func TestInstallRequiresYes(t *testing.T) {
+	called := false
+	command := newToolsCommandWithFactory(func(string) (*toolmanager.Manager, error) {
+		called = true
+		return appToolManager(t, appToolRunner{}), nil
+	})
+	output, err := runToolSubcommand(t, command, "install", "sample-tool")
+	if err == nil || !strings.Contains(err.Error(), "--yes") || called {
+		t.Fatalf("install without --yes: output=%q err=%v factory_called=%t", output, err, called)
+	}
+}
+
+func TestSetupRequiresOneSelectionAndYes(t *testing.T) {
+	called := false
+	factory := func(string) (*toolmanager.Manager, error) {
+		called = true
+		return appToolManager(t, appToolRunner{}), nil
+	}
+	command := newSetupCommandWithFactory(factory)
+	if output, err := runToolSubcommand(t, command, "--yes"); err == nil || !strings.Contains(err.Error(), "exactly one") || called {
+		t.Fatalf("setup without selection: output=%q err=%v factory_called=%t", output, err, called)
+	}
+	command = newSetupCommandWithFactory(factory)
+	if output, err := runToolSubcommand(t, command, "--preset", "core"); err == nil || !strings.Contains(err.Error(), "--yes") || called {
+		t.Fatalf("setup without --yes: output=%q err=%v factory_called=%t", output, err, called)
+	}
+	command = newSetupCommandWithFactory(factory)
+	if output, err := runToolSubcommand(t, command, "--preset", "core", "--profile", "web", "--yes"); err == nil || !strings.Contains(err.Error(), "exactly one") || called {
+		t.Fatalf("setup with two selections: output=%q err=%v factory_called=%t", output, err, called)
+	}
+}
+
+func TestSetupRunsAfterExplicitConfirmation(t *testing.T) {
+	manager := appToolManager(t, appToolRunner{output: []byte("Sample Tool v1.2.3")})
+	command := newSetupCommandWithFactory(func(string) (*toolmanager.Manager, error) { return manager, nil })
+	reportPath := filepath.Join(".data", "reports", "setup.json")
+	output, err := runToolSubcommand(t, command, "--preset", "core", "--yes", "--report", reportPath, "--json")
+	if err != nil {
+		t.Fatalf("confirmed setup: %v; output=%s", err, output)
+	}
+	if !strings.Contains(output, `"already_present"`) {
+		t.Fatalf("setup output omitted the verified existing version: %s", output)
+	}
+	if _, err := os.Stat(filepath.Join(manager.Root, reportPath)); err != nil {
+		t.Fatalf("setup report was not written inside the workspace: %v", err)
+	}
+}
+
+func TestDoctorIncludesToolReadiness(t *testing.T) {
+	manager := appToolManager(t, appToolRunner{})
+	output, err := runToolSubcommand(t, newDoctorCommandWithFactory(func(string) (*toolmanager.Manager, error) { return manager, nil }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, part := range []string{"tool catalog: OK", "platform:", "Go toolchain: 1.27.1", "managed directory:", "sample-tool", "installed"} {
+		if !strings.Contains(output, part) {
+			t.Errorf("doctor output missing %q: %s", part, output)
+		}
+	}
+}
+
+func TestToolCommandsAreNoLongerPlaceholders(t *testing.T) {
+	output, err := runCommand(t, "tools", "list")
+	if err != nil || !strings.Contains(output, "httpx") || strings.Contains(output, "Phase 3") {
+		t.Fatalf("tools list is still a placeholder: output=%q err=%v", output, err)
+	}
+	output, err = runCommand(t, "setup")
+	if err == nil || strings.Contains(err.Error(), "Phase 3") || !strings.Contains(err.Error(), "exactly one") {
+		t.Fatalf("setup is still a placeholder: output=%q err=%v", output, err)
 	}
 }
 
@@ -210,7 +380,7 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 		name  string
 		phase string
 	}{
-		{"tools", "Phase 3"}, {"setup", "Phase 3"}, {"scan", "Phase 6"},
+		{"scan", "Phase 6"},
 		{"resume", "Phase 6"}, {"graph", "Phase 7"}, {"notes", "Phase 7"},
 		{"ui", "Phase 7"}, {"compare", "Phase 9"}, {"update", "Phase 9"},
 	} {
