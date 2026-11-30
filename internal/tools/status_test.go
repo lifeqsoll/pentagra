@@ -97,6 +97,106 @@ func TestToolStatusFindsSystemBinary(t *testing.T) {
 	}
 }
 
+func TestStatusForIDsChecksOnlyRequestedToolsAndDependencies(t *testing.T) {
+	manager, runner, lookups := selectionStatusManager(t)
+	statuses, err := manager.StatusForIDs(context.Background(), []string{"panel-tool"})
+	if err != nil {
+		t.Fatalf("StatusForIDs(): %v", err)
+	}
+	if len(statuses) != 2 || statuses[0].ToolID != "helper-tool" || statuses[1].ToolID != "panel-tool" {
+		t.Fatalf("selected statuses = %#v, want dependency and requested tool in stable ID order", statuses)
+	}
+	if len(runner.calls) != 2 || filepath.Base(runner.calls[0].executable) != "helper" || filepath.Base(runner.calls[1].executable) != "panel" {
+		t.Fatalf("version commands included unselected tools: %#v", runner.calls)
+	}
+	if len(lookups.names) != 2 || lookups.names[0] != "helper" || lookups.names[1] != "panel" {
+		t.Fatalf("executable lookups = %v, want only dependency and selected tool", lookups.names)
+	}
+}
+
+func TestStatusForIDsRejectsUnknownBeforeRunningCommands(t *testing.T) {
+	manager, runner, lookups := selectionStatusManager(t)
+	if _, err := manager.StatusForIDs(context.Background(), []string{"missing-tool"}); err == nil {
+		t.Fatal("StatusForIDs() accepted an unknown tool ID")
+	}
+	if len(runner.calls) != 0 || len(lookups.names) != 0 {
+		t.Fatalf("unknown ID triggered a command or lookup: commands=%#v lookups=%v", runner.calls, lookups.names)
+	}
+}
+
+type selectionRunner struct {
+	calls []runnerCall
+}
+
+func (runner *selectionRunner) Run(_ context.Context, executable string, args, env []string, dir string) ([]byte, error) {
+	runner.calls = append(runner.calls, runnerCall{executable: executable, args: append([]string(nil), args...), env: append([]string(nil), env...), dir: dir})
+	return []byte(filepath.Base(executable) + " version 1.2.3"), nil
+}
+
+type statusLookupLog struct{ names []string }
+
+func selectionStatusManager(t *testing.T) (*Manager, *selectionRunner, *statusLookupLog) {
+	t.Helper()
+	platform := CurrentPlatform()
+	registry, err := LoadFS(fstest.MapFS{"tools.yaml": {Data: []byte(`tools:
+  - id: helper-tool
+    name: Helper
+    category: web
+    description: helper
+    executable: helper
+    version_args: [--version]
+    version_marker: helper
+    supported_os: [` + platform.OS + `]
+    supported_arch: [` + platform.Arch + `]
+    dependencies: []
+    presets: [core]
+    profiles: [proxy]
+    estimated_size_bytes: 1024
+    project_url: https://example.org/helper
+  - id: panel-tool
+    name: Panel
+    category: proxy_vpn
+    description: panel
+    executable: panel
+    version_args: [version]
+    version_marker: panel
+    supported_os: [` + platform.OS + `]
+    supported_arch: [` + platform.Arch + `]
+    dependencies: [helper-tool]
+    presets: [core]
+    profiles: [proxy]
+    estimated_size_bytes: 1024
+    project_url: https://example.org/panel
+  - id: unrelated-tool
+    name: Unrelated
+    category: web
+    description: unrelated
+    executable: unrelated
+    version_args: [--version]
+    version_marker: unrelated
+    supported_os: [` + platform.OS + `]
+    supported_arch: [` + platform.Arch + `]
+    dependencies: []
+    presets: [core]
+    profiles: [web]
+    estimated_size_bytes: 1024
+    project_url: https://example.org/unrelated
+`)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &selectionRunner{}
+	lookups := &statusLookupLog{}
+	manager := &Manager{
+		Registry: registry, Platform: platform, Runner: runner,
+		Lookup: func(name string) (string, error) {
+			lookups.names = append(lookups.names, name)
+			return filepath.Join("/tools", name), nil
+		},
+	}
+	return manager, runner, lookups
+}
+
 func TestToolStatusUsesWorkspaceLocalHome(t *testing.T) {
 	root := t.TempDir()
 	managedDir := filepath.Join(root, ".local", "tools")

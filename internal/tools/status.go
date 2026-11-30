@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 )
@@ -51,6 +52,27 @@ func (manager *Manager) Status(ctx context.Context) ([]ToolStatus, error) {
 	if manager == nil || manager.Registry == nil {
 		return nil, fmt.Errorf("tool registry is unavailable")
 	}
+	return manager.statusForTools(ctx, manager.Registry.List())
+}
+
+// StatusForIDs checks only the requested tools and their declared dependency
+// closure. Unknown IDs fail before executable discovery or command execution.
+func (manager *Manager) StatusForIDs(ctx context.Context, ids []string) ([]ToolStatus, error) {
+	if manager == nil || manager.Registry == nil {
+		return nil, fmt.Errorf("tool registry is unavailable")
+	}
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("at least one tool ID is required")
+	}
+	selected, err := manager.Registry.Resolve(ids)
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(selected, func(i, j int) bool { return selected[i].ID < selected[j].ID })
+	return manager.statusForTools(ctx, selected)
+}
+
+func (manager *Manager) statusForTools(ctx context.Context, toolList []Tool) ([]ToolStatus, error) {
 	if manager.Root != "" {
 		root, managedDir, err := manager.workspacePaths()
 		if err != nil {
@@ -73,7 +95,6 @@ func (manager *Manager) Status(ctx context.Context) ([]ToolStatus, error) {
 	if lookup == nil {
 		lookup = exec.LookPath
 	}
-	toolList := manager.Registry.List()
 	results := make([]ToolStatus, len(toolList))
 	workers := statusCheckWorkers
 	if workers > len(toolList) {
