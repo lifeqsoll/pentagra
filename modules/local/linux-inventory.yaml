@@ -1,6 +1,6 @@
 id: linux-inventory
 version: 0.1.0
-description: Read a fixed allowlist of local OS release and kernel metadata without accessing user or service files.
+description: Read allowlisted local OS and kernel metadata, process arguments with secret redaction, systemd status, firewall and container summaries, and fixed service configurations.
 status: implemented
 dependencies: []
 applicable_profiles: [linux-vps, internal-network, vpn, proxy-infrastructure, proxy-vpn]

@@ -10,6 +10,7 @@ import (
 
 	"penta/internal/autodetect"
 	"penta/internal/proxyvpn"
+	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/target"
 	toolmanager "penta/internal/tools"
@@ -69,6 +70,36 @@ func TestProxyVPNLocalScopeDenialStopsBeforeProviders(t *testing.T) {
 	}
 	if collector.calls != 0 || provider.calls != 0 {
 		t.Fatalf("providers called after scope denial: local=%d tool_status=%d", collector.calls, provider.calls)
+	}
+}
+
+func TestLocalReportIncludesGraphEntitiesAndEvidenceBackedConfigFindings(t *testing.T) {
+	collector := &localInventoryStub{snapshot: LocalSnapshot{
+		Kernel:     "linux",
+		Processes:  []LocalProcess{{PID: 123, Name: "xray", Binary: "/usr/bin/xray", Arguments: []string{"xray", "--token=[REDACTED]"}}},
+		Services:   []LocalService{{Name: "xray.service", Active: "active", State: "running"}},
+		Listeners:  []LocalListener{{Protocol: "tcp", Port: 443}},
+		Containers: []LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", Image: "example/api:1", Mounts: []LocalContainerMount{{Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock", Sensitive: true}}}},
+		Configs:    []LocalConfig{{Path: "etc/ssh/sshd_config", Issues: []LocalConfigIssue{{ID: "root-login", Title: "SSH permits direct root login", Description: "PermitRootLogin is set to yes.", Severity: "medium", Remediation: "Disable direct root login."}}}},
+		Postgres:   []LocalPostgresCheck{{Path: "var/lib/postgresql/16/main/server.key", Mode: "0644", Status: "review", Reason: "server.key permissions differ from 0600"}},
+	}}
+	runner := Runner{Local: collector}
+	auditReport, err := runner.Run(context.Background(), "linux-vps", target.Target{Kind: target.KindLocal, Host: "local"}, authorizedScope("127.0.0.1", "local_inventory", "", 0), true)
+	if err != nil {
+		t.Fatalf("Run() local profile: %v", err)
+	}
+	if len(auditReport.Findings) != 2 || len(auditReport.Relations) != 4 {
+		t.Fatalf("local findings/relations = %d/%d", len(auditReport.Findings), len(auditReport.Relations))
+	}
+	var serialized strings.Builder
+	if err := report.WriteJSON(&serialized, auditReport); err != nil {
+		t.Fatalf("local report graph does not validate: %v", err)
+	}
+	if !strings.Contains(serialized.String(), `"type": "RUNS"`) || !strings.Contains(serialized.String(), `"type": "EXPOSES"`) {
+		t.Fatalf("local report lacks normalized relations: %s", serialized.String())
+	}
+	if strings.Contains(serialized.String(), "actual-secret") {
+		t.Fatalf("local report leaked process/config secret: %s", serialized.String())
 	}
 }
 

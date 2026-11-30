@@ -1,6 +1,6 @@
 id: vpn-inventory
 version: 0.1.0
-description: Mark common VPN-related listener ports as low-confidence indicators without identifying products.
+description: Inventory allowlisted VPN service configuration and processes with keys and UUIDs redacted; common listener ports remain low-confidence indicators.
 status: implemented
 dependencies: [network-inventory]
 applicable_profiles: [vpn]

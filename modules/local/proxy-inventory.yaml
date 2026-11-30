@@ -1,6 +1,6 @@
 id: proxy-inventory
 version: 0.1.0
-description: Mark common proxy-related listener ports as low-confidence indicators without identifying products.
+description: Inventory allowlisted proxy service configuration and processes with credentials redacted; common listener ports remain low-confidence indicators.
 status: implemented
 dependencies: [network-inventory]
 applicable_profiles: [proxy-infrastructure]

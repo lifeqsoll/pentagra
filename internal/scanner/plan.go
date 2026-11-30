@@ -321,7 +321,7 @@ func categoryAndMethod(module modules.Module) (string, string) {
 	case "postgres-capability":
 		return "postgresql", "PG_SSL_REQUEST"
 	case "postgres-inventory":
-		return "postgresql", "PG_READ_ONLY"
+		return "postgresql", "PG_AUTH_READONLY"
 	default:
 		category := strings.SplitN(module.ID, "-", 2)[0]
 		return category, strings.ToUpper(strings.ReplaceAll(module.ID, "-", "_"))

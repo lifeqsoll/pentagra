@@ -270,7 +270,7 @@ func TestBuildPlanAuthorizesLocalInventoryAndAuthenticatedAuditActions(t *testin
 		authorized := plannerScope()
 		authorized.Policy.AuthenticatedAudit = true
 		authorized.Policy.AllowedPorts = []int{5432}
-		authorized.Policy.AllowedMethods = []string{"PG_READ_ONLY"}
+		authorized.Policy.AllowedMethods = []string{"PG_AUTH_READONLY"}
 		authorized.Policy.AllowedCategories = []string{"postgresql"}
 		plan, err := BuildPlan("postgresql", []string{"postgres-inventory"}, nil, "standard", parsedTargets(t, "example.org"), authorized, plannerRegistry(t))
 		if err != nil {

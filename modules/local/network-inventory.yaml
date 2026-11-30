@@ -1,6 +1,6 @@
 id: network-inventory
 version: 0.1.0
-description: Read local interface addresses and listener protocol/ports without probing or collecting process attribution.
+description: Read local interface addresses and listener protocol/ports and link them to process, systemd, or container inventory when available.
 status: implemented
 dependencies: [linux-inventory]
 applicable_profiles: [linux-vps, internal-network, vpn, proxy-infrastructure, proxy-vpn]

@@ -1,9 +1,10 @@
 id: postgresql
 name: PostgreSQL
-description: Scoped PostgreSQL SSLRequest capability check only; no authentication, SQL, or configuration reads.
+description: PostgreSQL external protocol checks plus optional authenticated read-only catalog and local configuration audits.
 category: databases
 status: implemented
 modules:
   - dns-inventory
   - postgres-capability
+  - postgres-inventory
 tags: [database, postgresql]

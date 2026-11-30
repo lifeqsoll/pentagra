@@ -1,0 +1,39 @@
+engagement:
+  name: authorized-postgresql-audit
+  authorized: true
+  expires_at: 2027-01-01T00:00:00Z
+
+targets:
+  domains:
+    - db.example.org
+  ips:
+    - 192.0.2.10
+  cidrs: []
+
+exclusions:
+  domains: []
+  ips: []
+  cidrs: []
+
+policy:
+  passive: true
+  active_scanning: true
+  authenticated_audit: true
+  exploitation: false
+  dos: false
+  credential_attacks: false
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports:
+    - 5432
+  allowed_methods:
+    - PG_SSL_REQUEST
+    - PG_TLS_NEGOTIATION
+    - PG_GSSENC_REQUEST
+    - PG_STARTUP_PROBE
+    - PG_AUTH_READONLY
+  allowed_categories:
+    - dns
+    - postgresql
+  time_windows: []

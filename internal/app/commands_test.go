@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -438,6 +439,139 @@ func TestScanRunsPostgresSSLRequestOnLoopback(t *testing.T) {
 	if !strings.Contains(output, `tls_capability`) || !strings.Contains(output, `supported`) || strings.Contains(output, `"findings"`) {
 		t.Fatalf("PostgreSQL report does not show observed capability evidence: %s", output)
 	}
+}
+
+func TestScanPostgresStartupUsesExplicitIdentityAndNeverSendsPassword(t *testing.T) {
+	t.Setenv("PGUSER", "")
+	t.Setenv("PGDATABASE", "")
+	t.Setenv("PGPASSWORD", "")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverErr := make(chan error, 1)
+	go func() {
+		acceptSSLRequest := func() (net.Conn, error) {
+			connection, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return nil, acceptErr
+			}
+			sslRequest := make([]byte, 8)
+			if _, readErr := io.ReadFull(connection, sslRequest); readErr != nil {
+				connection.Close()
+				return nil, readErr
+			}
+			if !bytes.Equal(sslRequest, []byte{0, 0, 0, 8, 4, 210, 22, 47}) {
+				connection.Close()
+				return nil, fmt.Errorf("unexpected SSL request: %v", sslRequest)
+			}
+			if _, writeErr := connection.Write([]byte{'N'}); writeErr != nil {
+				connection.Close()
+				return nil, writeErr
+			}
+			return connection, nil
+		}
+		firstConnection, firstErr := acceptSSLRequest()
+		if firstErr != nil {
+			serverErr <- firstErr
+			return
+		}
+		_ = firstConnection.Close()
+		connection, err := acceptSSLRequest()
+		if err != nil {
+			serverErr <- err
+			return
+		}
+		defer connection.Close()
+		var header [4]byte
+		if _, readErr := io.ReadFull(connection, header[:]); readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		length := binary.BigEndian.Uint32(header[:])
+		if length < 8 || length > 512 {
+			serverErr <- fmt.Errorf("invalid startup packet size %d", length)
+			return
+		}
+		startup := make([]byte, length-4)
+		if _, readErr := io.ReadFull(connection, startup); readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		for _, expected := range []string{"user\x00audit_reader\x00", "database\x00inventory\x00"} {
+			if !bytes.Contains(startup, []byte(expected)) {
+				serverErr <- fmt.Errorf("startup packet missing %q: %q", expected, startup)
+				return
+			}
+		}
+		if bytes.Contains(bytes.ToLower(startup), []byte("password")) {
+			serverErr <- fmt.Errorf("startup packet contains password field: %q", startup)
+			return
+		}
+		payload := append([]byte("S"), []byte("FATAL\x00")...)
+		payload = append(payload, []byte("C28000\x00")...)
+		payload = append(payload, []byte("Mno pg_hba.conf entry for host 127.0.0.1 user audit_reader database inventory\x00")...)
+		payload = append(payload, 0)
+		frame := make([]byte, 5+len(payload))
+		frame[0] = 'E'
+		binary.BigEndian.PutUint32(frame[1:5], uint32(4+len(payload)))
+		copy(frame[5:], payload)
+		_, writeErr := connection.Write(frame)
+		serverErr <- writeErr
+	}()
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	scopePath := writePostgresScope(t, port, []string{"PG_SSL_REQUEST", "PG_STARTUP_PROBE"}, false)
+	command := newScanCommandWithRunner(audit.Runner{Postgres: audit.PostgresProbe{Pacer: auditNoWaitPacer{}}})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"-p", "postgresql", "-t", fmt.Sprintf("127.0.0.1:%d", port), "-s", scopePath, "--ack-authorized", "--pg-user", "audit_reader", "--pg-database", "inventory", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("PostgreSQL startup scan: %v; output=%s", err, output.String())
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"hunter2", "audit_reader\"", "inventory\"", "203.0.113.4"} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatalf("report exposed secret or raw FATAL data %q: %s", forbidden, output.String())
+		}
+	}
+	if !strings.Contains(output.String(), "no pg_hba.conf entry for the requested connection") {
+		t.Fatalf("report omitted sanitized startup evidence: %s", output.String())
+	}
+}
+
+type auditNoWaitPacer struct{}
+
+func (auditNoWaitPacer) Wait(context.Context) error { return nil }
+
+func writePostgresScope(t *testing.T, port int, methods []string, authenticated bool) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "postgres-scope.yaml")
+	methodList := strings.Join(methods, ", ")
+	contents := fmt.Sprintf(`engagement:
+  name: postgres loopback test
+  authorized: true
+targets:
+  ips: [127.0.0.1]
+policy:
+  active_scanning: true
+  passive: true
+  authenticated_audit: %t
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [%d]
+  allowed_methods: [%s]
+  allowed_categories: [postgresql]
+`, authenticated, port, methodList)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 func TestScanLocalProfileRequiresExplicitLocalScope(t *testing.T) {

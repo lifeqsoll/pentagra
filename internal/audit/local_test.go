@@ -2,6 +2,10 @@ package audit
 
 import (
 	"context"
+	"fmt"
+	"io/fs"
+	"os/exec"
+	"strings"
 	"testing"
 	"testing/fstest"
 )
@@ -17,7 +21,7 @@ func TestLinuxCollectorReadsOnlyAllowlistedMetadata(t *testing.T) {
 		"etc/not-allowlisted":       {Data: []byte("secret file")},
 	}
 	collector := LinuxCollector{
-		FS: files, GOOS: "linux", GOARCH: "amd64",
+		FS: files, GOOS: "linux", GOARCH: "amd64", Commands: unavailableLocalCommands{},
 		Interfaces: func() ([]InterfaceInfo, error) {
 			return []InterfaceInfo{{Name: "eth-test", Addresses: []string{"192.0.2.4/24", "fe80::1/64"}}}, nil
 		},
@@ -47,7 +51,7 @@ func TestLinuxCollectorReadsOnlyAllowlistedMetadata(t *testing.T) {
 }
 
 func TestLinuxCollectorSkipsMissingSourcesAndRejectsNonLinux(t *testing.T) {
-	collector := LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Interfaces: func() ([]InterfaceInfo, error) { return nil, nil }}
+	collector := LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: unavailableLocalCommands{}, Interfaces: func() ([]InterfaceInfo, error) { return nil, nil }}
 	snapshot, err := collector.Collect(context.Background())
 	if err != nil {
 		t.Fatalf("Collect() on missing optional sources: %v", err)
@@ -68,4 +72,164 @@ func TestLocalIndicatorPortsAreLowConfidenceProfileSpecificHints(t *testing.T) {
 	if len(vpn) != 2 || len(proxy) != 1 || proxy[0] != 3128 {
 		t.Fatalf("vpn indicators = %v, proxy indicators = %v", vpn, proxy)
 	}
+}
+
+func TestLinuxCollectorCollectsAndRedactsProcesses(t *testing.T) {
+	files := fstest.MapFS{
+		"etc/os-release":   {Data: []byte("NAME=Example\n")},
+		"proc/123/comm":    {Data: []byte("xray\n")},
+		"proc/123/cmdline": {Data: []byte("/usr/bin/xray\x00run\x00--token=top-secret\x00-p\x00hidden-pass\x00")},
+	}
+	collector := LinuxCollector{FS: files, GOOS: "linux", Commands: unavailableLocalCommands{}}
+	snapshot, err := collector.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect(): %v", err)
+	}
+	if len(snapshot.Processes) != 1 {
+		t.Fatalf("process inventory = %#v", snapshot.Processes)
+	}
+	joined := strings.Join(snapshot.Processes[0].Arguments, " ")
+	if !strings.Contains(joined, "[REDACTED]") || strings.Contains(joined, "top-secret") || strings.Contains(joined, "hidden-pass") {
+		t.Fatalf("process arguments were not redacted: %#v", snapshot.Processes[0])
+	}
+	if snapshot.Processes[0].Name != "xray" || snapshot.Processes[0].Binary != "/usr/bin/xray" {
+		t.Fatalf("process identity = %#v", snapshot.Processes[0])
+	}
+}
+
+func TestLinuxCollectorMissingOptionalCommandsDegradePerSource(t *testing.T) {
+	collector := LinuxCollector{
+		FS: fstest.MapFS{"etc/os-release": {Data: []byte("NAME=Example\n")}}, GOOS: "linux",
+		Commands: unavailableLocalCommands{},
+	}
+	snapshot, err := collector.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("missing optional commands aborted collection: %v", err)
+	}
+	if snapshot.OS["NAME"] != "Example" {
+		t.Fatalf("independent OS source was lost: %#v", snapshot.OS)
+	}
+	for _, source := range []string{"systemd", "firewall/nftables", "containers/docker"} {
+		status, ok := localStatus(snapshot.Sources, source)
+		if !ok || status.Status != "skipped" || status.Reason == "" {
+			t.Errorf("source %q status = %#v, exists=%v; want explicit skip reason", source, status, ok)
+		}
+	}
+}
+
+func TestLinuxCollectorRecordsUnreadableAllowlistedConfigWithoutAborting(t *testing.T) {
+	files := deniedLocalFS{
+		base:   fstest.MapFS{"etc/os-release": {Data: []byte("NAME=Example\n")}, "etc/nginx/nginx.conf": {Data: []byte("server_tokens off;\n")}},
+		denied: "etc/nginx/nginx.conf",
+	}
+	collector := LinuxCollector{FS: files, GOOS: "linux", Commands: unavailableLocalCommands{}}
+	snapshot, err := collector.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("unreadable optional config aborted local inventory: %v", err)
+	}
+	status, ok := localStatus(snapshot.Sources, "service-configs")
+	if !ok || status.Status != "partial" || status.Reason == "" {
+		t.Fatalf("service config status = %#v, exists=%v; want partial with a reason", status, ok)
+	}
+	if snapshot.OS["NAME"] != "Example" {
+		t.Fatalf("unrelated OS inventory was lost after config read error: %#v", snapshot.OS)
+	}
+}
+
+func TestLocalParsersNormalizeSystemdFirewallAndContainerMetadata(t *testing.T) {
+	services := parseSystemdServices([]byte("ssh.service loaded active running OpenSSH server\nfailed.service loaded failed failed Example token=secret\n"))
+	if len(services) != 2 || services[1].Name != "ssh.service" || services[0].State != "failed" || strings.Contains(services[0].Description, "token=secret") {
+		t.Fatalf("systemd services = %#v", services)
+	}
+	firewall, firewallOK := parseFirewallState("firewall/ufw", []byte("Status: active\nLogging: on (low)\nDefault: deny (incoming), allow (outgoing)\n"))
+	if !firewallOK || !firewall.Active || firewall.Summary == "" {
+		t.Fatalf("firewall state = %#v", firewall)
+	}
+	containers, containersOK := parseContainerList([]byte("{\"ID\":\"c1\",\"Names\":\"api\",\"Image\":\"example/api:1\",\"Ports\":\"0.0.0.0:8080->80/tcp\"}\n"))
+	if !containersOK || len(containers) != 1 || containers[0].Name != "api" || !strings.Contains(containers[0].Ports, "8080") {
+		t.Fatalf("containers = %#v", containers)
+	}
+	mounts := parseContainerMounts([]byte(`[{"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","RW":true},{"Type":"volume","Source":"db-data","Destination":"/var/lib/postgresql/data","RW":true}]`))
+	if len(mounts) != 2 || !mounts[0].Sensitive || !mounts[1].ReadWrite {
+		t.Fatalf("container mounts = %#v", mounts)
+	}
+}
+
+func TestLocalConfigAllowlistAndPostgresPermissionAndSecretIndicators(t *testing.T) {
+	if !localConfigAllowlisted("etc/ssh/sshd_config") || localConfigAllowlisted("home/alice/.ssh/id_rsa") || localConfigAllowlisted("etc/../etc/shadow") {
+		t.Fatal("local config allowlist accepted an unsafe path or rejected an expected config")
+	}
+	files := fstest.MapFS{
+		"etc/postgresql/16/main/postgresql.conf": {Data: []byte("listen_addresses = '*'\nssl = off\npassword_encryption = md5\n"), Mode: 0o644},
+		"etc/postgresql/16/main/pg_hba.conf":     {Data: []byte("host all all 0.0.0.0/0 trust\n"), Mode: 0o644},
+		"etc/xray/config.json":                   {Data: []byte(`{"uuid":"123e4567-e89b-12d3-a456-426614174000","password":"proxy-secret","port":443}`), Mode: 0o600},
+		"var/lib/postgresql/16/main":             {Mode: fs.ModeDir | 0o755},
+		"var/lib/postgresql/16/main/server.key":  {Data: []byte("PRIVATE KEY MATERIAL"), Mode: 0o644},
+		"home/test/.pgpass":                      {Data: []byte("db:5432:*:user:secret-value\n"), Mode: 0o600},
+		"etc/unlisted/service.conf":              {Data: []byte("token=never-read")},
+	}
+	t.Setenv("PGPASSWORD", "environment-secret")
+	t.Setenv("HOME", "/home/test")
+	collector := LinuxCollector{FS: files, GOOS: "linux", Commands: unavailableLocalCommands{}}
+	snapshot, err := collector.Collect(context.Background())
+	if err != nil {
+		t.Fatalf("Collect(): %v", err)
+	}
+	if len(snapshot.Configs) == 0 || len(snapshot.Postgres) == 0 {
+		t.Fatalf("allowlisted config/PostgreSQL checks missing: configs=%#v postgres=%#v", snapshot.Configs, snapshot.Postgres)
+	}
+	pgpassFound := false
+	for _, check := range snapshot.Postgres {
+		if check.Path == "~/.pgpass" && check.Status == "present" {
+			pgpassFound = true
+		}
+	}
+	if !pgpassFound {
+		t.Fatalf("password file presence was not recorded without contents: %#v", snapshot.Postgres)
+	}
+	configIssues := map[string]bool{}
+	for _, config := range snapshot.Configs {
+		for _, issue := range config.Issues {
+			configIssues[issue.ID] = true
+		}
+	}
+	if !configIssues["tls-disabled"] || !configIssues["global-trust-1"] {
+		t.Fatalf("PostgreSQL config checks did not detect expected settings: %#v", snapshot.Configs)
+	}
+	encoded := fmt.Sprint(snapshot.Configs, snapshot.Postgres, snapshot.Sources)
+	for _, secret := range []string{"secret-value", "environment-secret", "PRIVATE KEY MATERIAL", "token=never-read", "proxy-secret", "123e4567-e89b-12d3-a456-426614174000"} {
+		if strings.Contains(encoded, secret) {
+			t.Fatalf("local inventory leaked %q: %s", secret, encoded)
+		}
+	}
+	if !strings.Contains(encoded, "0644") || !strings.Contains(encoded, "PGPASSWORD") {
+		t.Fatalf("permission and environment-secret indicators were not recorded: %s", encoded)
+	}
+}
+
+type unavailableLocalCommands struct{}
+
+func (unavailableLocalCommands) Run(_ context.Context, name string, _ []string) ([]byte, error) {
+	return nil, &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
+type deniedLocalFS struct {
+	base   fstest.MapFS
+	denied string
+}
+
+func (source deniedLocalFS) Open(name string) (fs.File, error) {
+	if name == source.denied {
+		return nil, fs.ErrPermission
+	}
+	return source.base.Open(name)
+}
+
+func localStatus(statuses []LocalSourceStatus, source string) (LocalSourceStatus, bool) {
+	for _, status := range statuses {
+		if status.Source == source {
+			return status, true
+		}
+	}
+	return LocalSourceStatus{}, false
 }

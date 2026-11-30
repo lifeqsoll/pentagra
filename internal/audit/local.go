@@ -36,6 +36,8 @@ type InterfaceInfo struct {
 type LinuxCollector struct {
 	FS         fs.FS
 	Interfaces func() ([]InterfaceInfo, error)
+	Commands   LocalCommandRunner
+	Home       string
 	GOOS       string
 	GOARCH     string
 }
@@ -59,23 +61,27 @@ func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
 	}
 	snapshot := LocalSnapshot{
 		OS: make(map[string]string), Architecture: security.Redact(goarch),
-		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Limitations: []string{},
+		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Processes: []LocalProcess{},
+		Services: []LocalService{}, Firewalls: []FirewallState{}, Containers: []LocalContainer{},
+		Configs: []LocalConfig{}, Postgres: []LocalPostgresCheck{}, Sources: []LocalSourceStatus{}, Limitations: []string{},
 	}
 	if err := ctx.Err(); err != nil {
 		return LocalSnapshot{}, err
 	}
 	if data, err := readBounded(c.FS, "etc/os-release", maxOSReleaseBytes); err != nil {
-		snapshot.Limitations = append(snapshot.Limitations, "OS release metadata was unavailable or exceeded its size limit.")
+		localSourceStatus(&snapshot, "os-release", "skipped", "OS release metadata was unavailable or exceeded its size limit.")
 	} else {
 		snapshot.OS = parseOSRelease(data)
+		localSourceStatus(&snapshot, "os-release", "completed", "")
 	}
 	if err := ctx.Err(); err != nil {
 		return LocalSnapshot{}, err
 	}
 	if data, err := readBounded(c.FS, "proc/sys/kernel/osrelease", 4096); err != nil {
-		snapshot.Limitations = append(snapshot.Limitations, "Kernel release metadata was unavailable.")
+		localSourceStatus(&snapshot, "kernel", "skipped", "Kernel release metadata was unavailable.")
 	} else {
 		snapshot.Kernel = boundedLocalValue(strings.TrimSpace(string(data)), 256)
+		localSourceStatus(&snapshot, "kernel", "completed", "")
 	}
 	if err := ctx.Err(); err != nil {
 		return LocalSnapshot{}, err
@@ -86,10 +92,12 @@ func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
 	}
 	items, err := interfaces()
 	if err != nil {
-		snapshot.Limitations = append(snapshot.Limitations, "Network interface addresses were unavailable.")
+		localSourceStatus(&snapshot, "interfaces", "skipped", "Network interface addresses were unavailable.")
 	} else {
 		snapshot.Interfaces = normalizeInterfaces(items)
+		localSourceStatus(&snapshot, "interfaces", "completed", "")
 	}
+	listenerPartial := false
 	for _, table := range []struct {
 		path     string
 		protocol string
@@ -103,7 +111,7 @@ func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
 		}
 		data, readErr := readBounded(c.FS, table.path, maxProcTableBytes)
 		if readErr != nil {
-			snapshot.Limitations = append(snapshot.Limitations, table.protocol+" listener metadata was partially unavailable.")
+			listenerPartial = true
 			continue
 		}
 		snapshot.Listeners = append(snapshot.Listeners, parseProcListeners(data, table.protocol, table.tcp)...)
@@ -113,8 +121,17 @@ func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
 			break
 		}
 	}
+	if listenerPartial {
+		localSourceStatus(&snapshot, "listeners", "partial", "One or more procfs listener tables were unavailable.")
+	} else {
+		localSourceStatus(&snapshot, "listeners", "completed", "")
+	}
 	snapshot.Listeners = uniqueLocalListeners(snapshot.Listeners)
+	if err := collectLinuxExtended(ctx, c.FS, c.Commands, c.Home, &snapshot); err != nil {
+		return LocalSnapshot{}, err
+	}
 	snapshot.Limitations = uniqueLocalStrings(snapshot.Limitations)
+	sort.Slice(snapshot.Sources, func(i, j int) bool { return snapshot.Sources[i].Source < snapshot.Sources[j].Source })
 	return snapshot, nil
 }
 

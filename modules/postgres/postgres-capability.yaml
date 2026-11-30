@@ -1,6 +1,6 @@
 id: postgres-capability
 version: 0.1.0
-description: Send one scoped PostgreSQL SSLRequest and record the one-byte TLS capability response without authentication or SQL.
+description: Perform scope-authorized PostgreSQL SSL/TLS negotiation metadata, GSSENCRequest, and optional passwordless StartupMessage checks; never send a password.
 status: implemented
 dependencies: []
 applicable_profiles: [postgresql]

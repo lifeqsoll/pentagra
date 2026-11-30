@@ -86,7 +86,7 @@ func TestPhaseFourModulesAreCatalogued(t *testing.T) {
 	}
 	wantStatus := map[string]Status{
 		"linux-inventory": StatusImplemented, "network-inventory": StatusImplemented,
-		"postgres-capability": StatusImplemented, "vpn-inventory": StatusImplemented,
+		"postgres-capability": StatusImplemented, "postgres-inventory": StatusImplemented, "vpn-inventory": StatusImplemented,
 		"proxy-inventory": StatusImplemented,
 	}
 	for id, status := range wantStatus {

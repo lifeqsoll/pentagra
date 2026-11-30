@@ -83,6 +83,7 @@ func (provider scanToolStatusProvider) StatusForIDs(ctx context.Context, ids []s
 
 func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
 	var profileID, targetInput, scopeFile, outputPath string
+	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var localMode, ackAuthorized, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "scan",
@@ -115,7 +116,23 @@ func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			auditReport, err := runner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
+			scanRunner := runner
+			if profileID == "postgresql" {
+				if !validEnvironmentName(pgPasswordEnv) {
+					return errors.New("--pg-password-env must name a valid environment variable")
+				}
+				if pgUser != "" {
+					scanRunner.Postgres.StartupUser = pgUser
+				}
+				if pgDatabase != "" {
+					scanRunner.Postgres.StartupDatabase = pgDatabase
+				}
+				password := os.Getenv(pgPasswordEnv)
+				if pgUser != "" && pgDatabase != "" && password != "" {
+					scanRunner.PostgresCredentials = &audit.PostgresCredentials{User: pgUser, Database: pgDatabase, Password: password}
+				}
+			}
+			auditReport, err := scanRunner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
 			if err != nil {
 				return fmt.Errorf("scan: %w", err)
 			}
@@ -141,10 +158,25 @@ func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
 	command.Flags().StringVarP(&targetInput, "target", "t", "", "Одна цель: домен, IP или URL; для --local можно опустить")
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
 	command.Flags().BoolVar(&localMode, "local", false, "Запустить локальный read-only профиль для цели local")
+	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Явная роль PostgreSQL для безпарольной StartupMessage и optional read-only аудита (или PGUSER)")
+	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Явная база PostgreSQL для StartupMessage и read-only аудита (или PGDATABASE)")
+	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Имя переменной окружения с паролем PostgreSQL; значение пароля не передаётся в argv и не попадает в отчёт")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку цели")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
 	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить приватный JSON-отчёт внутри workspace")
 	return command
+}
+
+func validEnvironmentName(name string) bool {
+	if name == "" || !(name[0] == '_' || name[0] >= 'A' && name[0] <= 'Z' || name[0] >= 'a' && name[0] <= 'z') {
+		return false
+	}
+	for _, char := range name[1:] {
+		if !(char == '_' || char >= 'A' && char <= 'Z' || char >= 'a' && char <= 'z' || char >= '0' && char <= '9') {
+			return false
+		}
+	}
+	return true
 }
 
 func unavailableCommand(name string, phase int) *cobra.Command {
