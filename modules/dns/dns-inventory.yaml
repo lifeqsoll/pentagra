@@ -3,7 +3,7 @@ version: 0.1.0
 description: Collect DNS answers and record provenance without active probing.
 status: implemented
 dependencies: []
-applicable_profiles: [https-landing, web-application, rest-api, dns-server, postgresql]
+applicable_profiles: [https-landing, web-application, rest-api, dns-server, postgresql, proxy-vpn]
 required_tools: []
 permissions: [network:passive]
 risk_level: low

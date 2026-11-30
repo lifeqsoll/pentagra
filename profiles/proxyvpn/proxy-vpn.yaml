@@ -1,0 +1,7 @@
+id: proxy-vpn
+name: Proxy & VPN Intelligence
+description: Scoped root HTTP metadata for low-confidence panel candidates and local read-only listener and selected core version inventory; no management-route probing or configuration reads.
+category: network
+status: implemented
+modules: [panel-fingerprint, core-inventory]
+tags: [proxy, vpn, local, remote]

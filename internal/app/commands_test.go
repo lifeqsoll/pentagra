@@ -352,6 +352,52 @@ func TestScanRunsBoundedWebProfileOnLoopback(t *testing.T) {
 	}
 }
 
+func TestScanRunsProxyVPNPanelDetectionOnLoopback(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodHead {
+			t.Errorf("profile request method = %q, want HEAD", r.Method)
+		}
+		w.Header().Set("X-Powered-By", "Remnawave")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	port := testServerPort(t, server.URL)
+	scopePath := writeProfileScope(t, port, "http", "HEAD")
+	output, err := runCommand(t, "scan", "-p", "proxy-vpn", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json")
+	if err != nil {
+		t.Fatalf("loopback Proxy/VPN scan: %v; output=%s", err, output)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("HTTP request count = %d, want exactly one HEAD", requests.Load())
+	}
+	var decoded struct {
+		Title    string `json:"title"`
+		Evidence []struct {
+			Kind    string `json:"kind"`
+			Content string `json:"content"`
+		} `json:"evidence"`
+		Findings []json.RawMessage `json:"findings"`
+	}
+	if err := json.Unmarshal([]byte(output), &decoded); err != nil {
+		t.Fatalf("decode Proxy/VPN report: %v: %s", err, output)
+	}
+	if decoded.Title != "Proxy & VPN Intelligence Report" || len(decoded.Findings) != 0 {
+		t.Fatalf("unexpected Proxy/VPN report title/findings: %q, %s", decoded.Title, output)
+	}
+	var candidateFound bool
+	for _, evidence := range decoded.Evidence {
+		if evidence.Kind != "proxyvpn_panel_candidates" {
+			continue
+		}
+		candidateFound = strings.Contains(evidence.Content, `"product_id":"remnawave"`) && strings.Contains(evidence.Content, `"confidence":25`)
+	}
+	if !candidateFound {
+		t.Fatalf("loopback response header was not mapped to a low-confidence panel candidate: %s", output)
+	}
+}
+
 func TestScanRunsPostgresSSLRequestOnLoopback(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

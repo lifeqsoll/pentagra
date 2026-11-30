@@ -3,7 +3,7 @@ version: 0.1.0
 description: Inspect TLS negotiation and certificate metadata on authorized endpoints.
 status: implemented
 dependencies: [dns-inventory]
-applicable_profiles: [https-landing, web-application, rest-api]
+applicable_profiles: [https-landing, web-application, rest-api, proxy-vpn]
 required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low

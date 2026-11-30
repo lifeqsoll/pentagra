@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,7 @@ import (
 	"penta/internal/scope"
 	"penta/internal/storage"
 	"penta/internal/target"
+	toolmanager "penta/internal/tools"
 	builtinmodules "penta/modules"
 	builtinprofiles "penta/profiles"
 )
@@ -56,7 +58,27 @@ func addCommands(root *cobra.Command) {
 func newScanCommand() *cobra.Command {
 	runner := audit.NewRunner()
 	runner.Local = audit.LinuxCollector{}
+	runner.ToolStatus = scanToolStatusProvider{factory: defaultToolManagerFactory}
 	return newScanCommandWithRunner(runner)
+}
+
+type scanToolStatusProvider struct {
+	factory toolManagerFactory
+}
+
+func (provider scanToolStatusProvider) StatusForIDs(ctx context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	factory := provider.factory
+	if factory == nil {
+		factory = defaultToolManagerFactory
+	}
+	manager, err := factory("")
+	if err != nil {
+		return nil, err
+	}
+	return manager.StatusForIDs(ctx, ids)
 }
 
 func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
@@ -115,7 +137,7 @@ func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
 			return err
 		},
 	}
-	command.Flags().StringVarP(&profileID, "profile", "p", "", "Профиль: https-landing, web-application, rest-api, dns-server, postgresql, linux-vps, internal-network, vpn или proxy-infrastructure")
+	command.Flags().StringVarP(&profileID, "profile", "p", "", "Профиль: https-landing, web-application, rest-api, dns-server, postgresql, linux-vps, internal-network, vpn, proxy-infrastructure или proxy-vpn")
 	command.Flags().StringVarP(&targetInput, "target", "t", "", "Одна цель: домен, IP или URL; для --local можно опустить")
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
 	command.Flags().BoolVar(&localMode, "local", false, "Запустить локальный read-only профиль для цели local")

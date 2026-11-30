@@ -2,13 +2,17 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"strings"
 	"testing"
 	"time"
 
 	"penta/internal/autodetect"
+	"penta/internal/proxyvpn"
 	"penta/internal/scope"
 	"penta/internal/target"
+	toolmanager "penta/internal/tools"
 )
 
 func TestRunnerMapsWebObservationsToEvidenceWithoutFindings(t *testing.T) {
@@ -55,6 +59,121 @@ func TestRunnerLocalProfileRequiresExplicitScopeBeforeCollection(t *testing.T) {
 	}
 }
 
+func TestProxyVPNLocalScopeDenialStopsBeforeProviders(t *testing.T) {
+	collector := &localInventoryStub{}
+	provider := &toolStatusProviderStub{}
+	runner := Runner{Local: collector, ToolStatus: provider}
+	localTarget := target.Target{Kind: target.KindLocal, Host: "local"}
+	if _, err := runner.Run(context.Background(), "proxy-vpn", localTarget, authorizedScope("127.0.0.1", "other", "", 0), true); err == nil {
+		t.Fatal("Run() accepted a local Proxy/VPN profile without local_inventory authorization")
+	}
+	if collector.calls != 0 || provider.calls != 0 {
+		t.Fatalf("providers called after scope denial: local=%d tool_status=%d", collector.calls, provider.calls)
+	}
+}
+
+func TestProxyVPNLocalReportUsesFixedToolsAndOmitsExecutablePaths(t *testing.T) {
+	collector := &localInventoryStub{snapshot: LocalSnapshot{
+		Kernel: "test-kernel", Listeners: []LocalListener{{Protocol: "udp", Port: 51820}},
+	}}
+	provider := &toolStatusProviderStub{statuses: []toolmanager.ToolStatus{
+		{ToolID: "xray-core", Name: "Xray-core", Status: toolmanager.StatusInstalled, Version: "1.2.3", Path: "/outside/private/xray", Message: "do-not-export-this"},
+	}}
+	runner := Runner{Local: collector, ToolStatus: provider}
+	auditReport, err := runner.Run(context.Background(), "proxy-vpn", target.Target{Kind: target.KindLocal, Host: "local"}, authorizedScope("127.0.0.1", "local_inventory", "", 0), true)
+	if err != nil {
+		t.Fatalf("Run() local Proxy/VPN profile: %v", err)
+	}
+	wantIDs := []string{"xray-core", "sing-box", "hysteria", "wireguard-tools", "amneziawg-tools", "openvpn-tools"}
+	if strings.Join(provider.ids, ",") != strings.Join(wantIDs, ",") {
+		t.Fatalf("requested tool IDs = %v, want %v", provider.ids, wantIDs)
+	}
+	if len(auditReport.Findings) != 0 || auditReport.Title != "Proxy & VPN Intelligence Report" {
+		t.Fatalf("unexpected local report title/findings: %q, %#v", auditReport.Title, auditReport.Findings)
+	}
+	encoded, err := json.Marshal(auditReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"/outside/private/xray", "do-not-export-this", "low_confidence_port_indicator"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("local report contains excluded data %q: %s", forbidden, encoded)
+		}
+	}
+	if !strings.Contains(string(encoded), `\"port\":51820`) || !strings.Contains(string(encoded), `\"version\":\"1.2.3\"`) {
+		t.Fatalf("report omitted listener or selected binary version metadata: %s", encoded)
+	}
+}
+
+func TestProxyVPNRemoteReportLinksOnlyExplicitHeaderEvidence(t *testing.T) {
+	endpoint := target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}
+	collectedAt := time.Date(2026, 11, 30, 12, 0, 0, 0, time.UTC)
+	runner := Runner{
+		Detector: detectorFunc(func(context.Context, []target.Target, scope.Scope) (autodetect.DetectionResult, error) {
+			return autodetect.DetectionResult{
+				GeneratedAt: collectedAt,
+				Targets: []autodetect.TargetDetection{{Target: endpoint, Status: "observed", HTTP: []autodetect.HTTPObservation{{
+					Target: endpoint.Host, Method: "HEAD", Status: autodetect.ProbeStatusComplete,
+					Headers: map[string]string{"X-Powered-By": "Remnawave"},
+				}}}},
+				Evidence: []autodetect.Evidence{{ID: "header-1", Kind: "http_header", Target: endpoint.Host, Source: "HTTP response header", Summary: "X-Powered-By header reports Remnawave", CollectedAt: collectedAt}},
+			}, nil
+		}),
+		Now: func() time.Time { return collectedAt },
+	}
+	auditReport, err := runner.Run(context.Background(), "proxy-vpn", endpoint, authorizedScope("127.0.0.1", "http", "HEAD", 80), false)
+	if err != nil {
+		t.Fatalf("Run() remote Proxy/VPN profile: %v", err)
+	}
+	if len(auditReport.Findings) != 0 || auditReport.Title != "Proxy & VPN Intelligence Report" {
+		t.Fatalf("unexpected remote report title/findings: %q, %#v", auditReport.Title, auditReport.Findings)
+	}
+	var found bool
+	for _, evidence := range auditReport.Evidence {
+		if evidence.Kind != "proxyvpn_panel_candidates" {
+			continue
+		}
+		found = true
+		var candidates []proxyvpn.PanelCandidate
+		if err := json.Unmarshal([]byte(evidence.Content), &candidates); err != nil {
+			t.Fatalf("decode panel candidates: %v", err)
+		}
+		if len(candidates) != 1 || candidates[0].ProductID != "remnawave" || candidates[0].Confidence > 25 || len(candidates[0].EvidenceIDs) != 1 || candidates[0].EvidenceIDs[0] != "header-1" {
+			t.Fatalf("panel candidate = %#v", candidates)
+		}
+	}
+	if !found {
+		t.Fatal("remote report omitted panel candidate evidence")
+	}
+}
+
+func TestProxyVPNGenericHTTPHeaderDoesNotCreatePanelCandidate(t *testing.T) {
+	endpoint := target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}
+	runner := Runner{Detector: detectorFunc(func(context.Context, []target.Target, scope.Scope) (autodetect.DetectionResult, error) {
+		return autodetect.DetectionResult{
+			Targets: []autodetect.TargetDetection{{Target: endpoint, Status: "observed", HTTP: []autodetect.HTTPObservation{{
+				Target: endpoint.Host, Status: autodetect.ProbeStatusComplete, Headers: map[string]string{"Server": "nginx"},
+			}}}},
+			Evidence: []autodetect.Evidence{{ID: "header-2", Kind: "http_header", Target: endpoint.Host, Summary: "Server header reports nginx"}},
+		}, nil
+	})}
+	auditReport, err := runner.Run(context.Background(), "proxy-vpn", endpoint, authorizedScope("127.0.0.1", "http", "HEAD", 80), false)
+	if err != nil {
+		t.Fatalf("Run() generic header profile: %v", err)
+	}
+	for _, evidence := range auditReport.Evidence {
+		if evidence.Kind == "proxyvpn_panel_candidates" && evidence.Content != "null" && evidence.Content != "[]" {
+			var candidates []proxyvpn.PanelCandidate
+			if err := json.Unmarshal([]byte(evidence.Content), &candidates); err != nil {
+				t.Fatal(err)
+			}
+			if len(candidates) != 0 {
+				t.Fatalf("generic server header produced panel candidate: %#v", candidates)
+			}
+		}
+	}
+}
+
 func TestRunnerCollectsDNSOnlyForDNSServerProfile(t *testing.T) {
 	endpoint, err := target.Parse("example.test")
 	if err != nil {
@@ -80,11 +199,29 @@ func (fn detectorFunc) Detect(ctx context.Context, targets []target.Target, auth
 	return fn(ctx, targets, authorized)
 }
 
-type localInventoryStub struct{ calls int }
+type localInventoryStub struct {
+	calls    int
+	snapshot LocalSnapshot
+}
 
 func (s *localInventoryStub) Collect(context.Context) (LocalSnapshot, error) {
 	s.calls++
-	return LocalSnapshot{Kernel: "test"}, nil
+	if s.snapshot.Kernel == "" {
+		return LocalSnapshot{Kernel: "test"}, nil
+	}
+	return s.snapshot, nil
+}
+
+type toolStatusProviderStub struct {
+	calls    int
+	ids      []string
+	statuses []toolmanager.ToolStatus
+}
+
+func (s *toolStatusProviderStub) StatusForIDs(_ context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
+	s.calls++
+	s.ids = append([]string(nil), ids...)
+	return append([]toolmanager.ToolStatus(nil), s.statuses...), nil
 }
 
 type dnsResolverStub struct{ calls int }

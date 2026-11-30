@@ -11,9 +11,11 @@ import (
 
 	"penta/internal/autodetect"
 	"penta/internal/profiles"
+	"penta/internal/proxyvpn"
 	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/target"
+	toolmanager "penta/internal/tools"
 	builtinprofiles "penta/profiles"
 )
 
@@ -27,6 +29,10 @@ type DNSResolver interface {
 
 type LocalInventory interface {
 	Collect(context.Context) (LocalSnapshot, error)
+}
+
+type ToolStatusProvider interface {
+	StatusForIDs(context.Context, []string) ([]toolmanager.ToolStatus, error)
 }
 
 type LocalSnapshot struct {
@@ -49,13 +55,14 @@ type LocalListener struct {
 }
 
 type Runner struct {
-	Detector Detector
-	Resolver DNSResolver
-	DNSPacer autodetect.Pacer
-	Postgres PostgresProbe
-	Local    LocalInventory
-	Profiles *profiles.Registry
-	Now      func() time.Time
+	Detector   Detector
+	Resolver   DNSResolver
+	DNSPacer   autodetect.Pacer
+	Postgres   PostgresProbe
+	Local      LocalInventory
+	ToolStatus ToolStatusProvider
+	Profiles   *profiles.Registry
+	Now        func() time.Time
 }
 
 func NewRunner() Runner {
@@ -87,6 +94,29 @@ func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Targe
 		return report.Report{}, fmt.Errorf("scope engagement is not marked authorized")
 	}
 
+	if profileID == "proxy-vpn" && localMode {
+		if endpoint.Kind != target.KindLocal {
+			return report.Report{}, fmt.Errorf("profile %q local mode requires target local", profileID)
+		}
+		if err := authorized.Authorize(scope.Request{Host: "127.0.0.1", Action: scope.ActionConfigRead, Category: "local_inventory", Method: "LOCAL_READ", HostsRequested: 1}); err != nil {
+			return report.Report{}, fmt.Errorf("authorize local inventory: %w", err)
+		}
+		if r.Local == nil {
+			return report.Report{}, fmt.Errorf("local inventory collector is unavailable")
+		}
+		if r.ToolStatus == nil {
+			return report.Report{}, fmt.Errorf("selected tool status provider is unavailable")
+		}
+		snapshot, err := r.Local.Collect(ctx)
+		if err != nil {
+			return report.Report{}, fmt.Errorf("collect local inventory: %w", err)
+		}
+		statuses, err := r.ToolStatus.StatusForIDs(ctx, proxyvpn.CoreToolIDs())
+		if err != nil {
+			return report.Report{}, fmt.Errorf("check selected proxy/VPN core versions: %w", err)
+		}
+		return r.proxyVPNLocalReport(profile, snapshot, statuses, authorized), nil
+	}
 	if isLocalProfile(profileID) {
 		if !localMode || endpoint.Kind != target.KindLocal {
 			return report.Report{}, fmt.Errorf("profile %q requires --local and target local", profileID)
@@ -113,6 +143,8 @@ func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Targe
 	switch profileID {
 	case "https-landing", "web-application", "rest-api":
 		return r.runWeb(ctx, profile, endpoint, authorized)
+	case "proxy-vpn":
+		return r.runProxyVPNRemote(ctx, profile, endpoint, authorized)
 	case "dns-server":
 		return r.runDNS(ctx, profile, endpoint, authorized)
 	case "postgresql":
@@ -120,6 +152,90 @@ func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Targe
 	default:
 		return report.Report{}, fmt.Errorf("profile %q has no runnable profile adapter", profileID)
 	}
+}
+
+func (r Runner) runProxyVPNRemote(ctx context.Context, profile profiles.Profile, endpoint target.Target, authorized scope.Scope) (report.Report, error) {
+	detector := r.Detector
+	if detector == nil {
+		detector = autodetect.NewEngine()
+	}
+	result, err := detector.Detect(ctx, []target.Target{endpoint}, authorized)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("collect scoped Proxy/VPN metadata: %w", err)
+	}
+	auditReport := r.baseReport(profile, []string{displayTarget(endpoint)}, authorized, "Scoped DNS, TLS, and root HTTP HEAD metadata only; no response body, redirect following, or management-route requests.")
+	auditReport.Title = "Proxy & VPN Intelligence Report"
+	auditReport.Summary = "Self-reported panel candidates and scoped metadata; no core, service, or vulnerability is inferred from remote headers."
+	auditReport.Appendix = append(auditReport.Appendix, result.Limitations...)
+	for _, item := range result.Evidence {
+		auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
+			ID: item.ID, Kind: item.Kind, SourceTool: item.Source,
+			Summary: item.Summary, CollectedAt: item.CollectedAt,
+		})
+	}
+	candidates := proxyvpn.ClassifyPanels(result)
+	candidateContent, err := json.Marshal(candidates)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("encode Proxy/VPN panel candidates: %w", err)
+	}
+	summary := "No supported panel signature was observed in the allowlisted root HTTP response headers. This does not establish that a panel is absent."
+	if len(candidates) > 0 {
+		summary = fmt.Sprintf("Observed %d low-confidence self-reported panel candidate(s) in allowlisted root HTTP response headers.", len(candidates))
+	}
+	auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
+		ID: "proxyvpn-panel-candidates-1", Kind: "proxyvpn_panel_candidates", SourceTool: "PENTA ProxyVPN Intelligence",
+		Summary: summary, Content: string(candidateContent), CollectedAt: result.GeneratedAt,
+	})
+	for _, observation := range result.Targets {
+		auditReport.Assets = append(auditReport.Assets, report.Asset{Type: "endpoint", Name: observation.Target.Host, Address: observation.Target.Host, Description: observation.Status})
+	}
+	return auditReport, nil
+}
+
+func (r Runner) proxyVPNLocalReport(profile profiles.Profile, snapshot LocalSnapshot, statuses []toolmanager.ToolStatus, authorized scope.Scope) report.Report {
+	auditReport := r.baseReport(profile, []string{"local"}, authorized, "Allowlisted local OS, interface, and listener metadata plus fixed, bounded version checks for selected Proxy/VPN core binaries.")
+	generatedAt := auditReport.GeneratedAt
+	auditReport.Title = "Proxy & VPN Intelligence Report"
+	auditReport.Summary = "Local binary version status and listener metadata; listener ports alone do not identify a product or vulnerability."
+	auditReport.Methodology = append(auditReport.Methodology, "No process arguments, service configurations, user files, credentials, subscriptions, or private keys were read.")
+	auditReport.Appendix = append(auditReport.Appendix, snapshot.Limitations...)
+	auditReport.Appendix = append(auditReport.Appendix,
+		"A detected binary version does not establish that the service is running.",
+		"Listener ports are inventory metadata only and are not used to infer VPN or proxy products.",
+	)
+	localContent, _ := json.Marshal(struct {
+		OS           map[string]string `json:"os,omitempty"`
+		Kernel       string            `json:"kernel,omitempty"`
+		Architecture string            `json:"architecture,omitempty"`
+		Interfaces   []LocalInterface  `json:"interfaces,omitempty"`
+		Listeners    []LocalListener   `json:"listeners,omitempty"`
+	}{snapshot.OS, snapshot.Kernel, snapshot.Architecture, snapshot.Interfaces, snapshot.Listeners})
+	auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
+		ID: "proxyvpn-local-inventory-1", Kind: "proxyvpn_local_inventory", SourceTool: "PENTA Linux inventory",
+		Summary: "Allowlisted local OS, interface, and listener metadata; ports are not product fingerprints.", Content: string(localContent), CollectedAt: generatedAt,
+	})
+
+	statusByID := make(map[string]toolmanager.ToolStatus, len(statuses))
+	for _, status := range statuses {
+		statusByID[status.ToolID] = status
+	}
+	coreStatuses := make([]proxyvpn.CoreBinaryStatus, 0, len(proxyvpn.CoreToolIDs()))
+	for _, id := range proxyvpn.CoreToolIDs() {
+		status, ok := statusByID[id]
+		if !ok {
+			coreStatuses = append(coreStatuses, proxyvpn.CoreBinaryStatus{ToolID: id, Status: "unknown"})
+			continue
+		}
+		coreStatuses = append(coreStatuses, proxyvpn.CoreBinaryStatus{ToolID: id, Status: string(status.Status), Version: status.Version})
+	}
+	coreContent, _ := json.Marshal(coreStatuses)
+	auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
+		ID: "proxyvpn-core-status-1", Kind: "proxyvpn_core_status", SourceTool: "PENTA Tool Manager",
+		Summary: "Status and bounded version strings for the six selected Proxy/VPN core tool IDs; executable paths and tool output are omitted.",
+		Content: string(coreContent), CollectedAt: generatedAt,
+	})
+	auditReport.Assets = append(auditReport.Assets, report.Asset{Type: "host", Name: "local", Description: "read-only Proxy/VPN metadata inventory"})
+	return auditReport
 }
 
 func (r Runner) runWeb(ctx context.Context, profile profiles.Profile, endpoint target.Target, authorized scope.Scope) (report.Report, error) {

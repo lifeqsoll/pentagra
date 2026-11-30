@@ -1,0 +1,21 @@
+id: panel-fingerprint
+version: 0.1.0
+description: Classify self-reported panel candidates only from allowlisted root HTTP HEAD metadata and link each candidate to its observed header evidence.
+status: implemented
+dependencies: [http-analysis]
+applicable_profiles: [proxy-vpn]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 10s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target]
+  properties:
+    target: {type: string}
+output_schema:
+  type: object
+  properties:
+    candidates: {type: array}

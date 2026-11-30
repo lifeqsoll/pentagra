@@ -3,7 +3,7 @@ version: 0.1.0
 description: Inspect HTTP response metadata without crawling or submitting data.
 status: implemented
 dependencies: [tls-audit]
-applicable_profiles: [https-landing, web-application, rest-api]
+applicable_profiles: [https-landing, web-application, rest-api, proxy-vpn]
 required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low

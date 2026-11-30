@@ -1,0 +1,18 @@
+id: core-inventory
+version: 0.1.0
+description: Read allowlisted local listener metadata and check bounded version status for six selected Proxy/VPN core binaries without reading service configuration or process arguments.
+status: implemented
+dependencies: [network-inventory]
+applicable_profiles: [proxy-vpn]
+required_tools: [xray-core, sing-box, hysteria, wireguard-tools, amneziawg-tools, openvpn-tools]
+permissions: [filesystem:read, local:inventory, scope:explicit]
+risk_level: low
+activity: passive
+timeout: 20s
+rate_limit: 1
+input_schema: {type: object}
+output_schema:
+  type: object
+  properties:
+    core_status: {type: array}
+    listeners: {type: array}
