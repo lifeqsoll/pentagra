@@ -30,11 +30,14 @@ type ToolStatus struct {
 }
 
 type Manager struct {
-	Registry   *Registry
-	ManagedDir string
-	Platform   Platform
-	Runner     Runner
-	Lookup     func(string) (string, error)
+	Registry       *Registry
+	ManagedDir     string
+	Root           string
+	Platform       Platform
+	Runner         Runner
+	Lookup         func(string) (string, error)
+	GoExecutable   string
+	AvailableSpace func(string) (uint64, error)
 }
 
 var versionNumberPattern = regexp.MustCompile(`v?[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?`)

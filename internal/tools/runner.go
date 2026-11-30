@@ -28,8 +28,9 @@ type Runner interface {
 // ExecRunner executes an argument vector directly, with bounded runtime and output.
 // Environment entries are applied over the current process environment by key.
 type ExecRunner struct {
-	Timeout     time.Duration
-	Environment []string
+	Timeout            time.Duration
+	Environment        []string
+	InheritEnvironment bool
 }
 
 func (runner *ExecRunner) Run(ctx context.Context, executable string, args, env []string, dir string) ([]byte, error) {
@@ -49,7 +50,11 @@ func (runner *ExecRunner) Run(ctx context.Context, executable string, args, env 
 	defer cancel()
 	command := exec.CommandContext(commandCtx, executable, args...)
 	command.Dir = dir
-	command.Env = mergeEnvironment(os.Environ(), runner.Environment, env)
+	var baseEnvironment []string
+	if runner.InheritEnvironment {
+		baseEnvironment = os.Environ()
+	}
+	command.Env = mergeEnvironment(baseEnvironment, runner.Environment, env)
 	output := &cappedBuffer{limit: MaxCommandOutputBytes}
 	command.Stdout = output
 	command.Stderr = output

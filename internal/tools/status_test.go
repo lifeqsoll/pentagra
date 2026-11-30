@@ -153,6 +153,22 @@ func TestRunnerCapsOutput(t *testing.T) {
 	}
 }
 
+func TestRunnerDoesNotInheritProcessEnvironment(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PENTA_STATUS_SECRET", "must-not-reach-child")
+	runner := &ExecRunner{Timeout: time.Second}
+	output, err := runner.Run(context.Background(), executable, []string{"-test.run=TestRunnerProcessHelper"}, []string{"PENTA_STATUS_HELPER=secret"}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(output), "must-not-reach-child") {
+		t.Fatalf("child inherited an unrelated parent variable: %q", output)
+	}
+}
+
 func TestRunnerProcessHelper(t *testing.T) {
 	switch os.Getenv("PENTA_STATUS_HELPER") {
 	case "sleep":
@@ -161,5 +177,7 @@ func TestRunnerProcessHelper(t *testing.T) {
 		_, _ = fmt.Fprint(os.Stdout, strings.Repeat("x", MaxCommandOutputBytes*2))
 	case "version":
 		_, _ = fmt.Fprint(os.Stdout, "Sample Tool v1.2.3\n")
+	case "secret":
+		_, _ = fmt.Fprint(os.Stdout, os.Getenv("PENTA_STATUS_SECRET"))
 	}
 }
