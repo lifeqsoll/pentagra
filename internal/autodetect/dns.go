@@ -22,6 +22,7 @@ const (
 type DNSCollector struct {
 	Resolver   Resolver
 	Authorizer Authorizer
+	Pacer      Pacer
 	Timeout    time.Duration
 	Now        func() time.Time
 }
@@ -74,6 +75,13 @@ func (c DNSCollector) Collect(ctx context.Context, hostname string) DNSObservati
 				result.Records[j].Error = "not queried after scope denial"
 			}
 			return result
+		}
+		if c.Pacer != nil {
+			if err := c.Pacer.Wait(ctx); err != nil {
+				failed++
+				result.Records[i].Error = boundedError(err)
+				continue
+			}
 		}
 		queryCtx, cancel := context.WithTimeout(ctx, c.queryTimeout())
 		values, queryErr := query.fn(queryCtx)

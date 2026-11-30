@@ -22,6 +22,10 @@ type Authorizer interface {
 	Authorize(scope.Request) error
 }
 
+type Pacer interface {
+	Wait(context.Context) error
+}
+
 type DNSStatus string
 
 const (

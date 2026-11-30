@@ -31,6 +31,7 @@ type ContextDialer interface {
 
 type EndpointProber struct {
 	Authorizer Authorizer
+	Pacer      Pacer
 	Dialer     ContextDialer
 	Timeout    time.Duration
 	Roots      *x509.CertPool
@@ -55,6 +56,12 @@ func (p EndpointProber) ProbeTLS(ctx context.Context, endpoint target.Target, ad
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, p.timeout())
 	defer cancel()
+	if p.Pacer != nil {
+		if err := p.Pacer.Wait(probeCtx); err != nil {
+			observation.Error = boundedError(err)
+			return observation
+		}
+	}
 	connection, err := p.dialer().DialContext(probeCtx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
 	if err != nil {
 		observation.Error = boundedError(err)
@@ -156,6 +163,11 @@ func (p EndpointProber) ProbeHTTP(ctx context.Context, endpoint target.Target, a
 			}
 			if authorizationErr = p.authorizeEndpoint(endpoint, address, port, "http", http.MethodHead); authorizationErr != nil {
 				return nil, authorizationErr
+			}
+			if p.Pacer != nil {
+				if err := p.Pacer.Wait(dialCtx); err != nil {
+					return nil, err
+				}
 			}
 			return p.dialer().DialContext(dialCtx, network, net.JoinHostPort(address.String(), portText))
 		},

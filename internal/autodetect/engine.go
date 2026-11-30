@@ -1,0 +1,386 @@
+package autodetect
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"net/netip"
+	"sort"
+	"strings"
+	"time"
+
+	"penta/internal/profiles"
+	"penta/internal/scope"
+	"penta/internal/security"
+	"penta/internal/target"
+	builtinprofiles "penta/profiles"
+)
+
+const (
+	maxEndpointAddresses  = 4
+	defaultPacingInterval = time.Second
+)
+
+type Evidence struct {
+	ID          string    `json:"id"`
+	Kind        string    `json:"kind"`
+	Target      string    `json:"target"`
+	Source      string    `json:"source"`
+	Summary     string    `json:"summary"`
+	CollectedAt time.Time `json:"collected_at"`
+}
+
+type Fingerprint struct {
+	Name        string    `json:"name"`
+	Target      string    `json:"target"`
+	Category    string    `json:"category"`
+	Confidence  float64   `json:"confidence"`
+	EvidenceIDs []string  `json:"evidence_ids"`
+	Source      string    `json:"source"`
+	Timestamp   time.Time `json:"timestamp"`
+	Method      string    `json:"method"`
+	Limitations []string  `json:"limitations"`
+}
+
+type ProfileRecommendation struct {
+	ProfileID   string   `json:"profile_id"`
+	Name        string   `json:"name"`
+	Status      string   `json:"status"`
+	Confidence  float64  `json:"confidence"`
+	Reason      string   `json:"reason"`
+	EvidenceIDs []string `json:"evidence_ids"`
+	Ready       bool     `json:"ready"`
+}
+
+type TargetDetection struct {
+	Target      target.Target     `json:"target"`
+	Status      string            `json:"status"`
+	DNS         *DNSObservation   `json:"dns,omitempty"`
+	TLS         []TLSObservation  `json:"tls,omitempty"`
+	HTTP        []HTTPObservation `json:"http,omitempty"`
+	Limitations []string          `json:"limitations,omitempty"`
+}
+
+type DetectionResult struct {
+	GeneratedAt     time.Time               `json:"generated_at"`
+	Targets         []TargetDetection       `json:"targets"`
+	Evidence        []Evidence              `json:"evidence"`
+	Fingerprints    []Fingerprint           `json:"fingerprints"`
+	Recommendations []ProfileRecommendation `json:"recommendations"`
+	Unknown         []string                `json:"unknown"`
+	Limitations     []string                `json:"limitations"`
+}
+
+type Engine struct {
+	Resolver     Resolver
+	Prober       EndpointProber
+	Profiles     *profiles.Registry
+	Pacer        Pacer
+	Interval     time.Duration
+	MaxAddresses int
+	Now          func() time.Time
+}
+
+func NewEngine() Engine {
+	return Engine{Resolver: net.DefaultResolver, Interval: defaultPacingInterval}
+}
+
+// Detect performs bounded, scope-checked metadata collection for normalized
+// targets. It never expands a CIDR or follows a DNS alias or HTTP redirect.
+func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized scope.Scope) (DetectionResult, error) {
+	if len(targets) == 0 {
+		return DetectionResult{}, fmt.Errorf("at least one target is required")
+	}
+	if len(targets) > target.MaxTargets {
+		return DetectionResult{}, fmt.Errorf("target list exceeds the limit of %d entries", target.MaxTargets)
+	}
+	if err := authorized.Validate(); err != nil {
+		return DetectionResult{}, fmt.Errorf("invalid scope: %w", err)
+	}
+	if !authorized.Engagement.Authorized {
+		return DetectionResult{}, fmt.Errorf("scope engagement is not marked authorized")
+	}
+	if len(targets) > authorized.Policy.MaxHosts {
+		return DetectionResult{}, fmt.Errorf("target count %d exceeds scope maximum of %d hosts", len(targets), authorized.Policy.MaxHosts)
+	}
+	registry := e.Profiles
+	if registry == nil {
+		var err error
+		registry, err = profiles.LoadFS(builtinprofiles.Builtins)
+		if err != nil {
+			return DetectionResult{}, fmt.Errorf("load profile registry: %w", err)
+		}
+	}
+	now := e.now()
+	pacer := e.Pacer
+	if pacer == nil {
+		interval := e.Interval
+		if interval == 0 {
+			interval = defaultPacingInterval
+		}
+		pacer = &IntervalPacer{Interval: interval, Now: e.Now}
+	}
+	resolver := e.Resolver
+	if resolver == nil {
+		resolver = net.DefaultResolver
+	}
+	prober := e.Prober
+	prober.Authorizer = authorized
+	prober.Pacer = pacer
+	if prober.Now == nil {
+		prober.Now = e.Now
+	}
+	maxAddresses := e.MaxAddresses
+	if maxAddresses <= 0 || maxAddresses > maxEndpointAddresses {
+		maxAddresses = maxEndpointAddresses
+	}
+
+	result := DetectionResult{
+		GeneratedAt: now.UTC(), Targets: make([]TargetDetection, 0, len(targets)),
+		Evidence: []Evidence{}, Fingerprints: []Fingerprint{}, Recommendations: []ProfileRecommendation{},
+	}
+	unknown := map[string]struct{}{
+		"database": {}, "vpn": {}, "operating_system": {}, "identity": {}, "cloud": {},
+		"internal_network": {}, "management_panel": {}, "web_endpoint": {}, "tls_endpoint": {},
+	}
+	var collectedEvidence []Evidence
+	var fingerprints []Fingerprint
+	limitations := []string{
+		"Only DNS record metadata, TLS certificate metadata, and allowlisted HTTP HEAD response headers are collected; response bodies are never read.",
+		"DNS aliases and HTTP redirects are recorded but not followed; CIDR targets are not expanded.",
+		"Self-reported server headers and provider-related DNS aliases are indicators, not verified product identity.",
+	}
+	for _, endpoint := range targets {
+		item := TargetDetection{Target: endpoint, Status: "unknown"}
+		switch endpoint.Kind {
+		case target.KindLocal:
+			item.Limitations = append(item.Limitations, "local inventory is deferred to a later implementation phase")
+			limitations = append(limitations, item.Limitations...)
+		case target.KindNetwork:
+			if err := authorized.Authorize(scope.Request{Host: endpoint.Host, Action: scope.ActionPassive, Category: "dns", HostsRequested: 1}); err != nil {
+				item.Status = "denied"
+				item.Limitations = append(item.Limitations, boundedError(err))
+			} else {
+				item.Limitations = append(item.Limitations, "CIDR target parsed and scope-checked; address expansion is not enabled")
+			}
+			limitations = append(limitations, item.Limitations...)
+		case target.KindAddress, target.KindDomain:
+			addresses, dnsEvidence := e.resolveEndpoint(ctx, endpoint, resolver, authorized, pacer, now)
+			item.DNS = dnsEvidence.observation
+			collectedEvidence = append(collectedEvidence, dnsEvidence.evidence...)
+			fingerprints = append(fingerprints, fingerprintDNS(dnsEvidence.observation, dnsEvidence.evidenceByType)...)
+			if dnsEvidence.observation != nil && dnsEvidence.observation.Status == DNSStatusDenied {
+				item.Status = "denied"
+				item.Limitations = append(item.Limitations, "DNS collection stopped after scope denied a query")
+			}
+			if endpoint.Kind == target.KindAddress {
+				address, err := netip.ParseAddr(endpoint.Host)
+				if err != nil {
+					item.Limitations = append(item.Limitations, "target IP address could not be parsed")
+				} else {
+					addresses = []netip.Addr{address.Unmap()}
+				}
+			}
+			if len(addresses) > maxAddresses {
+				item.Limitations = append(item.Limitations, fmt.Sprintf("service probes limited to %d of %d resolved addresses", maxAddresses, len(addresses)))
+				addresses = addresses[:maxAddresses]
+			}
+			for _, address := range addresses {
+				for _, scheme := range probeSchemes(endpoint) {
+					port := endpoint.Port
+					if port == 0 {
+						if scheme == "https" {
+							port = 443
+						} else {
+							port = 80
+						}
+					}
+					if scheme == "https" {
+						tlsObservation := prober.ProbeTLS(ctx, endpoint, address, port)
+						item.TLS = append(item.TLS, tlsObservation)
+						if tlsObservation.Status == ProbeStatusComplete {
+							id := addTLSEvidence(&collectedEvidence, endpoint.Host, tlsObservation)
+							fingerprints = append(fingerprints, fingerprintTLS(tlsObservation, id)...)
+							delete(unknown, "tls_endpoint")
+						}
+						if tlsObservation.Status != ProbeStatusComplete || !tlsObservation.Verified {
+							item.Limitations = append(item.Limitations, "HTTPS metadata request skipped because certificate verification did not succeed")
+							continue
+						}
+					}
+					httpObservation := prober.ProbeHTTP(ctx, endpoint, address, scheme, port)
+					item.HTTP = append(item.HTTP, httpObservation)
+					if httpObservation.Status == ProbeStatusComplete {
+						responseID, headerIDs, evidence := addHTTPEvidence(endpoint.Host, httpObservation)
+						collectedEvidence = append(collectedEvidence, evidence...)
+						fingerprints = append(fingerprints, fingerprintHTTP(httpObservation, responseID, headerIDs)...)
+						delete(unknown, "web_endpoint")
+					} else if httpObservation.Status == ProbeStatusDenied {
+						item.Status = "denied"
+					}
+				}
+			}
+		default:
+			return DetectionResult{}, fmt.Errorf("unsupported target kind %q", endpoint.Kind)
+		}
+		if item.Status != "denied" && (hasCompletedTLS(item.TLS) || hasCompletedHTTP(item.HTTP) || hasDNSValues(item.DNS)) {
+			item.Status = "observed"
+		}
+		item.Limitations = uniqueSorted(item.Limitations)
+		limitations = append(limitations, item.Limitations...)
+		result.Targets = append(result.Targets, item)
+	}
+	result.Evidence = collectedEvidence
+	result.Fingerprints = mergeFingerprints(fingerprints)
+	result.Recommendations = recommendProfiles(registry, result.Fingerprints)
+	for value := range unknown {
+		result.Unknown = append(result.Unknown, value)
+	}
+	result.Unknown = uniqueSorted(result.Unknown)
+	result.Limitations = uniqueSorted(limitations)
+	return result, nil
+}
+
+type dnsCollection struct {
+	observation    *DNSObservation
+	evidence       []Evidence
+	evidenceByType map[string]string
+}
+
+func (e Engine) resolveEndpoint(ctx context.Context, endpoint target.Target, resolver Resolver, authorized scope.Scope, pacer Pacer, now time.Time) ([]netip.Addr, dnsCollection) {
+	if endpoint.Kind != target.KindDomain {
+		return nil, dnsCollection{}
+	}
+	collector := DNSCollector{Resolver: resolver, Authorizer: authorized, Pacer: pacer, Now: func() time.Time { return now }}
+	observation := collector.Collect(ctx, endpoint.Host)
+	collection := dnsCollection{observation: &observation, evidenceByType: make(map[string]string)}
+	for _, record := range observation.Records {
+		if len(record.Values) == 0 {
+			continue
+		}
+		id := addEvidence(&collection.evidence, "dns_"+strings.ToLower(record.Type), endpoint.Host, "DNS resolver", record.Type+" records: "+strings.Join(record.Values, ", "), now)
+		collection.evidenceByType[record.Type] = id
+	}
+	var addresses []netip.Addr
+	for _, record := range observation.Records {
+		if record.Type != "A" && record.Type != "AAAA" {
+			continue
+		}
+		for _, value := range record.Values {
+			address, err := netip.ParseAddr(value)
+			if err == nil {
+				addresses = append(addresses, address.Unmap())
+			}
+		}
+	}
+	sort.Slice(addresses, func(i, j int) bool { return addresses[i].Compare(addresses[j]) < 0 })
+	return uniqueAddresses(addresses), collection
+}
+
+func probeSchemes(endpoint target.Target) []string {
+	if endpoint.Scheme == "http" || endpoint.Scheme == "https" {
+		return []string{endpoint.Scheme}
+	}
+	return []string{"https", "http"}
+}
+
+func hasCompletedTLS(observations []TLSObservation) bool {
+	for _, observation := range observations {
+		if observation.Status == ProbeStatusComplete {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCompletedHTTP(observations []HTTPObservation) bool {
+	for _, observation := range observations {
+		if observation.Status == ProbeStatusComplete {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDNSValues(observation *DNSObservation) bool {
+	if observation == nil {
+		return false
+	}
+	for _, record := range observation.Records {
+		if len(record.Values) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func addEvidence(evidence *[]Evidence, kind, host, source, summary string, collectedAt time.Time) string {
+	id := fmt.Sprintf("ev-%04d", len(*evidence)+1)
+	*evidence = append(*evidence, Evidence{
+		ID: id, Kind: security.Redact(kind), Target: security.Redact(host), Source: security.Redact(source),
+		Summary: boundedHeader(summary), CollectedAt: collectedAt.UTC(),
+	})
+	return id
+}
+
+func addTLSEvidence(evidence *[]Evidence, host string, observation TLSObservation) string {
+	verification := "verification failed"
+	if observation.Verified {
+		verification = "certificate verified"
+	}
+	summary := fmt.Sprintf("%s negotiated; %s; certificate expiry %s", observation.Protocol, verification, observation.NotAfter.UTC().Format(time.RFC3339))
+	if !observation.Verified && observation.VerifyError != "" {
+		summary += "; " + observation.VerifyError
+	}
+	return addEvidence(evidence, "tls_metadata", host, "TLS handshake", summary, observation.CollectedAt)
+}
+
+func addHTTPEvidence(host string, observation HTTPObservation) (string, map[string]string, []Evidence) {
+	var evidence []Evidence
+	responseID := addEvidence(&evidence, "http_response", host, "HTTP HEAD", fmt.Sprintf("HTTP HEAD returned status code %d; response body was not read", observation.StatusCode), observation.CollectedAt)
+	headerIDs := make(map[string]string)
+	for _, header := range []string{"Server", "X-Powered-By", "Via", "X-Cache", "CF-Ray"} {
+		if value := observation.Headers[header]; value != "" {
+			headerIDs[header] = addEvidence(&evidence, "http_header", host, "HTTP response header", header+" header reports "+value, observation.CollectedAt)
+		}
+	}
+	return responseID, headerIDs, evidence
+}
+
+func uniqueAddresses(addresses []netip.Addr) []netip.Addr {
+	result := make([]netip.Addr, 0, len(addresses))
+	for _, address := range addresses {
+		if len(result) == 0 || result[len(result)-1] != address {
+			result = append(result, address)
+		}
+	}
+	return result
+}
+
+func uniqueSorted(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		value = strings.TrimSpace(security.Redact(value))
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func (e Engine) now() time.Time {
+	if e.Now != nil {
+		return e.Now()
+	}
+	return time.Now()
+}

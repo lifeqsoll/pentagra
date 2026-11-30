@@ -1,0 +1,219 @@
+package autodetect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"penta/internal/profiles"
+	"penta/internal/scope"
+	"penta/internal/target"
+	builtinprofiles "penta/profiles"
+)
+
+type noOpPacer struct{}
+
+func (noOpPacer) Wait(context.Context) error { return nil }
+
+type failingDialer struct{}
+
+func (failingDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("test dial unavailable")
+}
+
+func TestFingerprintRequiresEvidence(t *testing.T) {
+	fingerprints := fingerprintHTTP(HTTPObservation{
+		Target: "example.org", Status: ProbeStatusComplete, StatusCode: http.StatusOK,
+		Headers: map[string]string{"Server": "nginx/1.25"},
+	}, "", nil)
+	if len(fingerprints) != 0 {
+		t.Fatalf("fingerprint without supporting evidence = %#v", fingerprints)
+	}
+}
+
+func TestFingerprintRecordsLimitations(t *testing.T) {
+	fingerprints := fingerprintHTTP(HTTPObservation{
+		Target: "example.org", Status: ProbeStatusComplete, StatusCode: http.StatusOK,
+		Headers: map[string]string{"Server": "nginx/1.25"},
+	}, "ev-http-1", map[string]string{"Server": "ev-server-1"})
+	for _, fingerprint := range fingerprints {
+		if fingerprint.Name == "Nginx (self-reported)" {
+			if len(fingerprint.EvidenceIDs) == 0 || len(fingerprint.Limitations) == 0 || !strings.Contains(strings.Join(fingerprint.Limitations, " "), "spoofed") {
+				t.Fatalf("banner fingerprint must identify evidence and its limitation: %#v", fingerprint)
+			}
+			return
+		}
+	}
+	t.Fatalf("no Nginx fingerprint: %#v", fingerprints)
+}
+
+func TestConfidenceIsBoundedAndDeterministic(t *testing.T) {
+	first := combineConfidence(0.8, 0.6)
+	second := combineConfidence(0.6, 0.8)
+	if first != second || first < 0 || first > 100 || first != 92 {
+		t.Fatalf("confidence = %v and %v; want deterministic 92", first, second)
+	}
+	if got := combineConfidence(-1, 0, 4); got != 100 {
+		t.Fatalf("out-of-range evidence strengths should be bounded, got %v", got)
+	}
+}
+
+func TestEnginePreservesUnknownInfrastructure(t *testing.T) {
+	address := netip.MustParseAddr("192.0.2.33")
+	auditScope := authorizedScope([]string{"192.0.2.33"}, nil, []int{80, 443}, []string{"http", "tls", "dns"}, []string{"HEAD", "TLS_HANDSHAKE"})
+	engine := Engine{Prober: EndpointProber{Dialer: failingDialer{}}, Pacer: noOpPacer{}}
+	result, err := engine.Detect(context.Background(), []target.Target{{Kind: target.KindAddress, Host: address.String()}}, auditScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, unknown := range []string{"database", "vpn", "operating_system", "identity", "cloud"} {
+		if !containsString(result.Unknown, unknown) {
+			t.Errorf("unknown category %q was dropped: %#v", unknown, result.Unknown)
+		}
+	}
+}
+
+func TestEngineRecommendsOnlyRegisteredProfiles(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Server", "nginx/1.25.2")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	parsed, err := target.Parse(strings.Replace(server.URL, "127.0.0.1", "detect.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := parsed[0].Port
+	resolver := &fakeResolver{ips: []net.IP{net.ParseIP("127.0.0.1")}}
+	profileRegistry, err := profiles.LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditScope := authorizedScope([]string{"detect.example", "127.0.0.1"}, nil, []int{port}, []string{"dns", "http"}, []string{"HEAD"})
+	engine := Engine{
+		Resolver: resolver,
+		Prober:   EndpointProber{Dialer: &net.Dialer{Timeout: time.Second}},
+		Profiles: profileRegistry,
+		Pacer:    noOpPacer{},
+	}
+	result, err := engine.Detect(context.Background(), parsed, auditScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Recommendations) != 1 || result.Recommendations[0].ProfileID != "https-landing" {
+		t.Fatalf("recommendations = %#v", result.Recommendations)
+	}
+	if result.Recommendations[0].Status != "planned" || result.Recommendations[0].Ready {
+		t.Fatalf("planned profile must not be presented as runnable: %#v", result.Recommendations[0])
+	}
+	if len(result.Fingerprints) == 0 || len(result.Evidence) == 0 {
+		t.Fatalf("real loopback HTTP evidence did not produce a fingerprint: %#v", result)
+	}
+	evidenceIDs := make(map[string]bool, len(result.Evidence))
+	for _, evidence := range result.Evidence {
+		evidenceIDs[evidence.ID] = true
+	}
+	for _, fingerprint := range result.Fingerprints {
+		if len(fingerprint.EvidenceIDs) == 0 {
+			t.Errorf("fingerprint has no evidence: %#v", fingerprint)
+		}
+		for _, id := range fingerprint.EvidenceIDs {
+			if !evidenceIDs[id] {
+				t.Errorf("fingerprint references missing evidence %q: %#v", id, fingerprint)
+			}
+		}
+	}
+	for _, recommendation := range result.Recommendations {
+		for _, id := range recommendation.EvidenceIDs {
+			if !evidenceIDs[id] {
+				t.Errorf("recommendation references missing evidence %q: %#v", id, recommendation)
+			}
+		}
+	}
+}
+
+func TestEngineDoesNotFollowDNSAliases(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer server.Close()
+	parsed, err := target.Parse(strings.Replace(server.URL, "127.0.0.1", "root.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := parsed[0].Port
+	resolver := &fakeResolver{ips: []net.IP{net.ParseIP("127.0.0.1")}, cname: "alias.example."}
+	engine := Engine{Resolver: resolver, Prober: EndpointProber{Dialer: &net.Dialer{Timeout: time.Second}}, Pacer: noOpPacer{}}
+	auditScope := authorizedScope([]string{"root.example", "127.0.0.1"}, nil, []int{port}, []string{"dns", "http"}, []string{"HEAD"})
+	_, err = engine.Detect(context.Background(), parsed, auditScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, host := range resolver.hosts {
+		if host != "root.example" {
+			t.Fatalf("resolver followed an out-of-scope DNS alias: %q; queries=%#v", host, resolver.hosts)
+		}
+	}
+}
+
+func TestEngineRedactsSensitiveValues(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/next?token=should-not-appear", http.StatusFound)
+	}))
+	defer server.Close()
+	parsed, err := target.Parse(strings.Replace(server.URL, "127.0.0.1", "redact.example", 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := parsed[0].Port
+	engine := Engine{
+		Resolver: &fakeResolver{ips: []net.IP{net.ParseIP("127.0.0.1")}},
+		Prober:   EndpointProber{Dialer: &net.Dialer{Timeout: time.Second}},
+		Pacer:    noOpPacer{},
+	}
+	auditScope := authorizedScope([]string{"redact.example", "127.0.0.1"}, nil, []int{port}, []string{"dns", "http"}, []string{"HEAD"})
+	result, err := engine.Detect(context.Background(), parsed, auditScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "should-not-appear") {
+		t.Fatalf("secret query value leaked from redirect evidence: %s", encoded)
+	}
+}
+
+func authorizedScope(targets, cidrs []string, ports []int, categories, methods []string) scope.Scope {
+	domains, ips := []string{}, []string{}
+	for _, value := range targets {
+		if net.ParseIP(value) != nil {
+			ips = append(ips, value)
+		} else {
+			domains = append(domains, value)
+		}
+	}
+	return scope.Scope{
+		Engagement: scope.Engagement{Name: "local-test", Authorized: true},
+		Targets:    scope.Targets{Domains: domains, IPs: ips, CIDRs: cidrs},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, MaxRate: 5, MaxConcurrency: 1, MaxHosts: 8,
+			AllowedPorts: ports, AllowedMethods: methods, AllowedCategories: categories,
+		},
+	}
+}
+
+func containsString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
+}

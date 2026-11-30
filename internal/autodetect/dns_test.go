@@ -14,6 +14,7 @@ import (
 
 type fakeResolver struct {
 	calls       []string
+	hosts       []string
 	ips         []net.IP
 	cname       string
 	ns          []*net.NS
@@ -21,8 +22,9 @@ type fakeResolver struct {
 	errorOnCall map[string]error
 }
 
-func (r *fakeResolver) LookupIP(_ context.Context, network, _ string) ([]net.IP, error) {
+func (r *fakeResolver) LookupIP(_ context.Context, network, host string) ([]net.IP, error) {
 	r.calls = append(r.calls, network)
+	r.hosts = append(r.hosts, host)
 	if err := r.errorOnCall[network]; err != nil {
 		return nil, err
 	}
@@ -44,24 +46,27 @@ func (r *fakeResolver) LookupIP(_ context.Context, network, _ string) ([]net.IP,
 	return result, nil
 }
 
-func (r *fakeResolver) LookupCNAME(_ context.Context, _ string) (string, error) {
+func (r *fakeResolver) LookupCNAME(_ context.Context, host string) (string, error) {
 	r.calls = append(r.calls, "cname")
+	r.hosts = append(r.hosts, host)
 	if err := r.errorOnCall["cname"]; err != nil {
 		return "", err
 	}
 	return r.cname, nil
 }
 
-func (r *fakeResolver) LookupNS(_ context.Context, _ string) ([]*net.NS, error) {
+func (r *fakeResolver) LookupNS(_ context.Context, host string) ([]*net.NS, error) {
 	r.calls = append(r.calls, "ns")
+	r.hosts = append(r.hosts, host)
 	if err := r.errorOnCall["ns"]; err != nil {
 		return nil, err
 	}
 	return r.ns, nil
 }
 
-func (r *fakeResolver) LookupMX(_ context.Context, _ string) ([]*net.MX, error) {
+func (r *fakeResolver) LookupMX(_ context.Context, host string) ([]*net.MX, error) {
 	r.calls = append(r.calls, "mx")
+	r.hosts = append(r.hosts, host)
 	if err := r.errorOnCall["mx"]; err != nil {
 		return nil, err
 	}
