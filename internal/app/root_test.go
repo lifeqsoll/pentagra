@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"io"
 	"strings"
 	"testing"
 )
@@ -36,5 +37,21 @@ func TestVersionCommandPrintsVersion(t *testing.T) {
 	}
 	if got := strings.TrimSpace(output.String()); got != "1.2.3-test" {
 		t.Fatalf("version output = %q, want %q", got, "1.2.3-test")
+	}
+}
+
+func TestRootWithoutArgsLaunchesHomeScreen(t *testing.T) {
+	cmd := NewRootCommand("test-version")
+	var output bytes.Buffer
+	cmd.SetIn(strings.NewReader("q"))
+	cmd.SetOut(&output)
+	cmd.SetErr(io.Discard)
+	cmd.SetArgs(nil)
+
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if strings.Contains(output.String(), "Usage:") {
+		t.Fatalf("default command showed help instead of starting the home screen: %q", output.String())
 	}
 }

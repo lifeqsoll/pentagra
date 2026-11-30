@@ -21,6 +21,8 @@ func (d *Duration) UnmarshalText(text []byte) error {
 
 func (d Duration) String() string { return time.Duration(d).String() }
 
+func (d Duration) MarshalText() ([]byte, error) { return []byte(d.String()), nil }
+
 type Config struct {
 	General   General   `yaml:"general"`
 	Scanner   Scanner   `yaml:"scanner"`
