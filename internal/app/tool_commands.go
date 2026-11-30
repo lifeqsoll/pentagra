@@ -125,7 +125,7 @@ func newSetupCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 	var reportPath string
 	command := &cobra.Command{
 		Use:   "setup",
-		Short: "Установить набор закреплённых инструментов PENTA",
+		Short: "Установить набор закреплённых инструментов PENTAGRA",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if (preset == "") == (profile == "") {

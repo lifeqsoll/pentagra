@@ -1,36 +1,110 @@
-# Справочник CLI
+# PENTAGRA CLI Reference
 
-## Рабочие команды
+The executable is named **penta**. PENTAGRA stands for **Pentest Audit & Graph**.
 
-- `penta` — открыть домашний экран. Навигация: стрелки, Enter; `q` или Esc — выход.
-- `penta version` — вывести версию сборки.
-- `penta profiles [list]` — показать встроенные профили и их статус.
-- `penta modules [list]` — показать встроенные модули и их статус. Перечень не означает, что проверка реализована.
-- `penta tools list [--json] [--config PATH]` — показать встроенный каталог, поддерживаемые ОС и способ установки (`managed` или `detect-only`).
-- `penta tools status [--json] [--config PATH]` — проверить управляемые и найденные в `PATH` программы фиксированными аргументами версии, с таймаутом и лимитом вывода. Это не запускает аудит или сетевое сканирование.
-- `penta tools install TOOL_ID --yes [--report PATH] [--json]` — установить закреплённый каталогом инструмент в workspace. Без `--yes` команда откажет до загрузки.
-- `penta tools update TOOL_ID --yes [--report PATH] [--json]` — установить актуальную закреплённую версию из каталога; если она уже стоит, команда сообщит `already_present`.
-- `penta setup --preset core|full --yes [--report PATH] [--json]` — установить доступные инструменты набора и вывести статус каждого, включая несовместимые и неподдерживаемые.
-- `penta setup --profile NAME --yes [--report PATH] [--json]` — выбрать инструменты, связанные с профилем каталога.
-- `penta config [show] [--file PATH]` — вывести проверенную конфигурацию YAML; без `--file` показывает безопасные значения по умолчанию или файл пользовательской конфигурации.
-- `penta scope check --file SCOPE.yaml --host HOST [--action passive|active|authenticated|config_read]` — проверить одно действие локально, без сетевого запроса. Для активного действия нужно также передать разрешённые scope-политикой параметры порта, категории, метода и лимитов.
-- `penta detect -t TARGET [-t TARGET ...] -s SCOPE.yaml --ack-authorized [--json] [--non-interactive] [--target-file PATH] [--answers-file PATH]` — выполнить ограниченное автоопределение с явной областью и подтверждением разрешения. Можно передать домен, URL, IP, CIDR или список. Целевой файл содержит по одной цели на строку. По умолчанию после сбора данных показывается адаптивная анкета; незаданные поля в JSON остаются `unknown` при `--non-interactive`.
-- `penta scan -p PROFILE [-t TARGET] -s SCOPE.yaml --ack-authorized [--local] [--pg-user ROLE] [--pg-database DB] [--pg-password-env ENV] [--json] [--output PATH]` — запустить один профиль для одной цели и сформировать отчёт с наблюдениями и evidence. Поддерживаются `https-landing`, `web-application`, `rest-api`, `dns-server`, `postgresql`, `linux-vps`, `internal-network`, `vpn`, `proxy-infrastructure` и `proxy-vpn`.
-- `penta report --input REPORT.json [--format markdown|json] [--output PATH]` — проверить JSON-отчёт и вывести реальный предоставленный отчёт. Выходной файл создаётся с правами пользователя и не перезаписывается.
-- `penta doctor [--config PATH]` — проверить конфигурацию, встроенные метаданные, миграцию SQLite в памяти, каталог инструментов, платформу, Go toolchain, готовность управляемого каталога и статусы найденных инструментов.
+## Launch
 
-## Поэтапные команды
+~~~sh
+penta
+penta ui
+penta doctor
+penta version
+~~~
 
-`scan` пока выполняет только один начальный профиль и одну цель через прежний CLI pipeline. Библиотечные адаптеры Nmap, dnsx/subfinder, httpx, TLS и Nuclei уже реализованы под `internal/scanner`, но CLI и SQLite resume будут подключены в Tasks 8–9 Phase 6. Команды `resume` (Phase 6), `graph`, `notes` и `ui` (Phase 7), а также `compare` и корневая `update` (Phase 9) возвращают понятную ошибку с номером этапа. Они не сообщают об успешной проверке и не создают фиктивные результаты.
+Both penta and penta ui open the interactive terminal interface. The doctor command checks configuration, embedded metadata, SQLite migration, platform support, Go availability, the managed-tool directory, and locally detected tools. The local dashboard and graph browser are planned for Phase 7.
 
-Веб- и API-профили повторно используют ограниченный Auto-Detect: DNS-метаданные, TLS и проверенный HTTP HEAD с allowlist заголовков. DNS-профиль не запускает сервисные probes. PostgreSQL выполняет scoped SSL/TLS negotiation, при разрешении scope — GSSENCRequest, passwordless StartupMessage и read-only запросы к фиксированным `pg_catalog` представлениям. StartupMessage использует только явно заданные роль и базу; пароль не отправляется. Для аутентифицированного режима нужен `authenticated_audit: true`, разрешённый `PG_AUTH_READONLY`, `--pg-user`, `--pg-database` и секрет в переменной из `--pg-password-env` (по умолчанию `PGPASSWORD`). SQL запускается только в read-only транзакциях; пользовательские таблицы не читаются. Для примера отдельной узкой политики см. [`examples/postgresql.scope.example.yaml`](../examples/postgresql.scope.example.yaml). Локальные профили требуют `--local`; если `--target` не задан, используется цель `local`. Scope должен явно разрешать `config_read` категории `local_inventory` для `127.0.0.1` либо содержащего её CIDR. Локальная инвентаризация включает ОС/ядро, интерфейсы, listeners, процессы и аргументы с редактированием секретов, systemd, состояния firewall, локальные Docker/Podman-контейнеры и фиксированный список конфигов. Необязательные источники получают отдельный статус и не останавливают сбор. PostgreSQL дополнительно проверяется по известным каталогам установки, правам файлов и факту наличия секретов без сохранения их значений; VPN/proxy портовые индикаторы имеют низкую уверенность.
+When working from a source checkout:
 
-Профиль `proxy-vpn` работает в двух режимах. Удалённый режим принимает одну доменную или IP-цель и использует только существующие scoped DNS/TLS/корневой HTTP HEAD проверки. Панель-кандидат появляется лишь при точном совпадении зарегистрированного алиаса в `Server`, `X-Powered-By` или `Via`; это self-reported сигнал с уверенностью 25/100, а отсутствие совпадения не означает отсутствие панели. Локальный режим требует `--local` и `local_inventory` scope, затем проверяет только версии ID `xray-core`, `sing-box`, `hysteria`, `wireguard-tools`, `amneziawg-tools`, `openvpn-tools` и собирает текущие метаданные listeners. Установка инструментов не выполняется. Отчёт `Proxy & VPN Intelligence Report` не содержит путей бинарников и не считает панель-кандидаты или порты уязвимостями.
+~~~sh
+./scripts/build-linux.sh
+./dist/linux-amd64/penta ui
+cd dist && sha256sum -c SHA256SUMS
+~~~
 
-Все сетевые профили требуют scope с разрешённой категорией, портом и методом. Для PostgreSQL доменного target scope должен разрешать пассивный DNS-запрос и конкретные активные действия в категории `postgresql`: `PG_SSL_REQUEST`, `PG_TLS_NEGOTIATION`, `PG_GSSENC_REQUEST`, `PG_STARTUP_PROBE` или `PG_AUTH_READONLY`. Каждая проверка выполняется только при наличии соответствующего разрешения; CIDR расширение PostgreSQL не выполняется. `--output` принимает только путь внутри workspace, пишет атомарно с правами `0600` и отказывает при существующем файле.
+The wrapper keeps Go caches inside the repository workspace. For a direct penta invocation, add the matching architecture directory to PATH.
 
-Управляемая установка ограничена точными Go-версиями из встроенного каталога и checksum database. Кэши Go, временные файлы, staging, бинарники, временная директория для проверки версий и JSON-отчёты остаются внутри workspace; внешние пути отчёта или managed directory вне workspace отклоняются. Инструменты без проверенного источника установки остаются доступными для статуса, но не устанавливаются через системные package manager.
+## Discovery and configuration
 
-Автоопределение проверяет scope непосредственно перед DNS-запросом и сетевым соединением. HTTPS HTTP-запрос отправляется только после успешной проверки сертификата; используется HEAD, заголовки ограничены allowlist, редиректы не следуются и тела ответов не читаются. Загруженные ответы анкеты хранятся в проектном `.local/share/penta/answers.json` либо в пути из `--answers-file`; лимит файла — 64 KiB.
+~~~sh
+penta profiles list
+penta modules list
+penta tools list
+penta tools status
+penta config show
+penta scope check --file SCOPE.yaml --host AUTHORIZED_HOST --action passive
+~~~
 
-Безопасный пример разрешённой области доступен в [`examples/scope.example.yaml`](../examples/scope.example.yaml). Перед запуском замените цели и ограничения на выданные владельцем инфраструктуры.
+penta detect accepts domains, URLs, IP addresses, CIDRs, and target files. It requires an explicit scope file and authorization acknowledgment.
+
+~~~sh
+penta detect --target AUTHORIZED_TARGET --scope SCOPE.yaml --ack-authorized --non-interactive --json
+penta detect --target-file targets.txt --scope SCOPE.yaml --ack-authorized --json
+~~~
+
+## Scan
+
+A scan requires a built-in profile, an explicit scope file, and --ack-authorized. Use --dry-run to print the plan without executing adapters or creating the SQLite scan record.
+
+~~~sh
+penta scan --profile PROFILE --target AUTHORIZED_TARGET --preset standard --scope SCOPE.yaml --ack-authorized --dry-run --json
+~~~
+
+Run selected modules or alter the plan with --modules, --exclude, --ports, --threads, --rate, or --timeout:
+
+~~~sh
+penta scan --profile network-service-audit --target AUTHORIZED_IP --modules network-service-audit --ports 22,443,8443 --preset standard --scope SCOPE.yaml --ack-authorized --json
+~~~
+
+Run the mail audit profile:
+
+~~~sh
+./dist/linux-amd64/penta scan --profile mail-security --target mail.example.test --preset standard --scope examples/mail.scope.example.yaml --ack-authorized --dry-run --json
+penta scan --profile mail-security --target AUTHORIZED_DOMAIN --preset standard --scope SCOPE.yaml --ack-authorized --json --output reports/mail-audit.json
+~~~
+
+The profile contains passive DNS inventory and email authentication checks plus scoped SMTP, IMAP, and POP3 transport metadata checks on standard service ports. The plan only creates transport tasks for standard mail ports present in the selected port set and scope.
+
+Supported presets are passive, standard, and deep. The passive preset omits active modules. Standard and deep run the profile's implemented modules, subject to scope. The Nmap deep preset uses greater version-detection intensity; it does not enable NSE scripts or OS detection.
+
+Important scan options:
+
+| Option | Meaning |
+|---|---|
+| --profile ID | Select an embedded profile. |
+| --target TARGET | Add a domain, URL, IP address, or CIDR. May be repeated. |
+| --target-file PATH | Read one target per line. |
+| --modules ID | Include a module; may be repeated. |
+| --exclude ID | Exclude a module; may be repeated. |
+| --ports LIST | Select TCP ports or ranges, for example 80,443,8000-8010. |
+| --preset NAME | Select passive, standard, or deep. |
+| --threads N | Set concurrency without exceeding scope limits. |
+| --rate N | Set requests per second without exceeding scope limits. |
+| --timeout DURATION | Set a task timeout without exceeding module limits. |
+| --dry-run | Print the authorized plan without running modules or creating a scan record. |
+| --scope PATH | Load the explicit YAML authorization scope. |
+| --ack-authorized | Confirm that the listed targets are authorized for this audit. |
+| --json | Write structured JSON to stdout. |
+| --output PATH | Save a private JSON report under the workspace; existing files are not overwritten. |
+
+The authenticated PostgreSQL legacy profile accepts --pg-user, --pg-database, and --pg-password-env. The password value is read from the named environment variable and is not placed in argv or report output. Authenticated checks require explicit scope permission and use catalog-only read-only transactions.
+
+## Resume and reports
+
+~~~sh
+penta resume SCAN_ID --scope SCOPE.yaml --ack-authorized --json
+penta report --input reports/scan.json --format markdown --output reports/scan.md
+~~~
+
+Resume revalidates the saved and current authorization scope, applies the stricter limits, and schedules only incomplete tasks. Existing results are upserted using stable scan-scoped identifiers.
+
+## Tool installation
+
+Installation requires an explicit confirmation flag. Tools are installed into the workspace-managed directory from pinned catalog entries.
+
+~~~sh
+penta tools install TOOL_ID --yes
+penta tools update TOOL_ID --yes
+penta setup --preset core --yes
+~~~
+
+Scans never install or update tools automatically. Consult penta tools status for missing, unverified, or unsupported tools and their recorded reasons.

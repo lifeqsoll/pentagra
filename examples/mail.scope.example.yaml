@@ -1,0 +1,31 @@
+engagement:
+  name: sample-mail-audit
+  authorized: true
+  expires_at: 2027-01-01T00:00:00Z
+
+targets:
+  domains:
+    - mail.example.test
+  ips:
+    - 192.0.2.25
+
+exclusions:
+  domains: []
+  ips: []
+  cidrs: []
+  ports: []
+
+policy:
+  passive: true
+  active_scanning: true
+  authenticated_audit: false
+  exploitation: false
+  dos: false
+  credential_attacks: false
+  max_rate: 3
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [25, 465, 587, 110, 995, 143, 993]
+  allowed_methods: [DNS_QUERY, EMAIL_DNS, MAIL_STARTTLS_METADATA]
+  allowed_categories: [dns, email]
+  time_windows: []

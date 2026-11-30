@@ -7,10 +7,12 @@ import (
 	"testing/fstest"
 
 	"penta/internal/modules"
+	"penta/internal/profiles"
 	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/target"
 	builtinmodules "penta/modules"
+	builtinprofiles "penta/profiles"
 )
 
 func plannerRegistry(t *testing.T) *modules.Registry {
@@ -110,11 +112,56 @@ func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 	}{
 		{"passive-subdomain-discovery", "dns", "SUBDOMAIN_DISCOVERY"},
 		{"web-template-audit", "vulnerability", "NUCLEI_HTTP_SAFE"},
+		{"email-dns-audit", "email", "EMAIL_DNS"},
+		{"mail-starttls-audit", "email", "MAIL_STARTTLS_METADATA"},
 	} {
 		category, method := categoryAndMethod(modules.Module{ID: test.id})
 		if category != test.category || method != test.method {
 			t.Errorf("categoryAndMethod(%q) = %q, %q; want %q, %q", test.id, category, method, test.category, test.method)
 		}
+	}
+}
+
+func TestMailSecurityProfilePlansOnlyAuthorizedMailPorts(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profilesRegistry, err := profiles.LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := profilesRegistry.Get("mail-security"); !ok {
+		t.Fatal("mail-security profile is not embedded")
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "mail plan test", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"mail.example.org"}},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{25, 443, 587}, AllowedMethods: []string{"DNS_QUERY", "EMAIL_DNS", "MAIL_STARTTLS_METADATA"},
+			AllowedCategories: []string{"email"},
+		},
+	}
+	plan, err := BuildPlan("mail-security", nil, nil, "standard", parsedTargets(t, "mail.example.org"), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dnsTask bool
+	var mailPorts []int
+	for _, task := range plan.Tasks {
+		switch task.ModuleID {
+		case "email-dns-audit":
+			dnsTask = task.Action == scope.ActionPassive && task.Port == 0 && task.InitialStatus == ""
+		case "mail-starttls-audit":
+			mailPorts = append(mailPorts, task.Port)
+			if task.InitialStatus != "" {
+				t.Errorf("in-scope standard mail port was denied: %#v", task)
+			}
+		}
+	}
+	if !dnsTask || !reflect.DeepEqual(mailPorts, []int{25, 587}) {
+		t.Fatalf("mail security tasks: dns=%v ports=%v", dnsTask, mailPorts)
 	}
 }
 

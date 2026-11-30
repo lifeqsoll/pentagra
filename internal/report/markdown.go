@@ -28,7 +28,7 @@ func WriteMarkdown(w io.Writer, report Report) error {
 	var out strings.Builder
 	title := safe.Title
 	if title == "" {
-		title = "PENTA Security Assessment Report"
+		title = "PENTAGRA Security Assessment Report"
 	}
 	fmt.Fprintf(&out, "# %s\n\n", escapeMarkdown(title))
 	fmt.Fprintf(&out, "Generated: %s\n\n", escapeMarkdown(safe.GeneratedAt.UTC().Format("2006-01-02T15:04:05Z07:00")))

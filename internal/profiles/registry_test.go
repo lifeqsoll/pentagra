@@ -99,15 +99,15 @@ func TestBuiltInProfilesLoadFromEmbeddedYAML(t *testing.T) {
 		t.Fatalf("LoadFS(builtins) error = %v", err)
 	}
 	profiles := registry.List()
-	if len(profiles) != 12 {
-		t.Fatalf("built-in profile count = %d, want 12 profiles", len(profiles))
+	if len(profiles) != 13 {
+		t.Fatalf("built-in profile count = %d, want 13 profiles", len(profiles))
 	}
 	want := map[string]bool{
 		"https-landing": true, "web-application": true, "rest-api": true,
 		"linux-vps": true, "dns-server": true, "postgresql": true,
 		"internal-network": true, "network-service-audit": true,
 		"vpn": true, "proxy-infrastructure": true, "proxy-vpn": true,
-		"passive-attack-surface": true,
+		"passive-attack-surface": true, "mail-security": true,
 	}
 	for _, profile := range profiles {
 		if !want[profile.ID] {

@@ -10,52 +10,50 @@ import (
 	"penta/internal/wizard"
 )
 
-// NewRootCommand builds the PENTA command tree.
+// NewRootCommand builds the PENTAGRA command tree, invoked as `penta`.
 func NewRootCommand(version string) *cobra.Command {
+	runHome := func(cmd *cobra.Command, _ []string) error {
+		return tui.RunWithDetector(cmd.InOrStdin(), cmd.OutOrStdout(), func(ctx context.Context, targetInput, scopePath string) (tui.DetectionSession, error) {
+			store := wizard.DefaultStore()
+			savedAnswers, err := store.Load()
+			if err != nil {
+				return tui.DetectionSession{}, fmt.Errorf("load saved questionnaire answers: %w", err)
+			}
+			questionnaire, err := wizard.New(nil, savedAnswers, false)
+			if err != nil {
+				return tui.DetectionSession{}, fmt.Errorf("prepare questionnaire: %w", err)
+			}
+			result, err := detectWithScope(ctx, targetInput, scopePath)
+			if err != nil {
+				return tui.DetectionSession{}, err
+			}
+			var output bytes.Buffer
+			if err := writeDetectionText(&output, detectOutput{DetectionResult: result}); err != nil {
+				return tui.DetectionSession{}, err
+			}
+			return tui.DetectionSession{Summary: output.String(), Questionnaire: questionnaire, SaveAnswers: store.Save}, nil
+		})
+	}
 	root := &cobra.Command{
 		Use:           "penta",
-		Short:         "PENTA — среда авторизованного аудита инфраструктуры",
-		Long:          "PENTA — локальная модульная среда для авторизованного аудита инфраструктуры. Активные проверки должны быть ограничены подтверждённой областью аудита.",
+		Short:         "PENTAGRA — Pentest Audit & Graph",
+		Long:          "PENTAGRA (Pentest Audit & Graph) is a local audit workspace invoked with the short command `penta`. Active checks require an explicitly authorized scope.",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			return tui.RunWithDetector(cmd.InOrStdin(), cmd.OutOrStdout(), func(ctx context.Context, targetInput, scopePath string) (tui.DetectionSession, error) {
-				store := wizard.DefaultStore()
-				savedAnswers, err := store.Load()
-				if err != nil {
-					return tui.DetectionSession{}, fmt.Errorf("load saved questionnaire answers: %w", err)
-				}
-				questionnaire, err := wizard.New(nil, savedAnswers, false)
-				if err != nil {
-					return tui.DetectionSession{}, fmt.Errorf("prepare questionnaire: %w", err)
-				}
-				result, err := detectWithScope(ctx, targetInput, scopePath)
-				if err != nil {
-					return tui.DetectionSession{}, err
-				}
-				var output bytes.Buffer
-				if err := writeDetectionText(&output, detectOutput{DetectionResult: result}); err != nil {
-					return tui.DetectionSession{}, err
-				}
-				return tui.DetectionSession{
-					Summary:       output.String(),
-					Questionnaire: questionnaire,
-					SaveAnswers:   store.Save,
-				}, nil
-			})
-		},
+		RunE:          runHome,
 	}
 	root.PersistentFlags().BoolP("verbose", "v", false, "Подробный вывод")
 	root.PersistentFlags().BoolP("quiet", "q", false, "Минимальный вывод")
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
-		Short: "Показать версию PENTA",
+		Short: "Show the PENTAGRA version",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, err := fmt.Fprintln(cmd.OutOrStdout(), version)
 			return err
 		},
 	})
+	root.AddCommand(&cobra.Command{Use: "ui", Short: "Open the interactive PENTAGRA terminal interface", Args: cobra.NoArgs, RunE: runHome})
 	addCommands(root)
 	return root
 }

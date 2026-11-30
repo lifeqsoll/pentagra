@@ -189,7 +189,7 @@ func runQuestionnaire(input io.Reader, output io.Writer, questionnaire *wizard.Q
 }
 
 func writeDetectionText(writer io.Writer, output detectOutput) error {
-	if _, err := fmt.Fprintln(writer, "PENTA AUTO-DETECT"); err != nil {
+	if _, err := fmt.Fprintln(writer, "PENTAGRA AUTO-DETECT"); err != nil {
 		return err
 	}
 	for _, item := range output.Targets {

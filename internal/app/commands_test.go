@@ -984,7 +984,7 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 		phase string
 	}{
 		{"graph", "Phase 7"}, {"notes", "Phase 7"},
-		{"ui", "Phase 7"}, {"compare", "Phase 9"}, {"update", "Phase 9"},
+		{"compare", "Phase 9"}, {"update", "Phase 9"},
 	} {
 		output, err := runCommand(t, item.name)
 		if err == nil || !strings.Contains(err.Error(), item.phase) || !strings.Contains(err.Error(), "not available yet") {

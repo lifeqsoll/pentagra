@@ -23,6 +23,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scanner/adapters/dns"
+	"penta/internal/scanner/adapters/email"
 	httpadapter "penta/internal/scanner/adapters/http"
 	"penta/internal/scanner/adapters/nmap"
 	"penta/internal/scanner/adapters/nuclei"
@@ -53,7 +54,7 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 	var dryRun, localMode, ackAuthorized, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "scan",
-		Short: "Запустить ограниченный профиль или спланированный аудит модулей",
+		Short: "Run an authorized profile or planned module audit",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if shouldUseOrchestrator(cmd, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun) {
@@ -62,7 +63,7 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
 		},
 	}
-	command.Flags().StringVarP(&profileID, "profile", "p", "", "Профиль из каталога PENTA")
+	command.Flags().StringVarP(&profileID, "profile", "p", "", "Profile from the built-in catalog")
 	command.Flags().StringArrayVarP(&targetInputs, "target", "t", nil, "Цель: домен, IP, CIDR или URL; можно повторять")
 	command.Flags().StringVar(&targetFile, "target-file", "", "Файл целей, по одной цели на строку")
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
@@ -143,7 +144,7 @@ func runLegacyScan(cmd *cobra.Command, runner audit.Runner, profileID, targetInp
 	if jsonOutput {
 		return report.WriteJSON(cmd.OutOrStdout(), auditReport)
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTAGRA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
 		return err
 	}
 	if outputPath != "" {
@@ -536,6 +537,8 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 	runner := &scanner.ProcessRunner{Tools: manager, Workspace: root}
 	return map[string]scanner.Adapter{
 		"dns-inventory":               dns.DNSXAdapter{Runner: runner},
+		"email-dns-audit":             email.DNSAdapter{},
+		"mail-starttls-audit":         email.MailTLSAdapter{},
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
@@ -595,7 +598,7 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 	}
 	sort.Slice(resultList, func(i, j int) bool { return resultList[i].TaskID < resultList[j].TaskID })
 	result := report.Report{
-		ID: scanID, Title: "PENTA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
+		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
 		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: profileID, Targets: targetLabels(plan.Targets)},
 		Methodology: []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
 	}

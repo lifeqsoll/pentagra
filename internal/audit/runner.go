@@ -268,7 +268,7 @@ func (r Runner) runProxyVPNRemote(ctx context.Context, profile profiles.Profile,
 		summary = fmt.Sprintf("Observed %d low-confidence self-reported panel candidate(s) in allowlisted root HTTP response headers.", len(candidates))
 	}
 	auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
-		ID: "proxyvpn-panel-candidates-1", Kind: "proxyvpn_panel_candidates", SourceTool: "PENTA ProxyVPN Intelligence",
+		ID: "proxyvpn-panel-candidates-1", Kind: "proxyvpn_panel_candidates", SourceTool: "PENTAGRA ProxyVPN Intelligence",
 		Summary: summary, Content: string(candidateContent), CollectedAt: result.GeneratedAt,
 	})
 	for _, observation := range result.Targets {
@@ -303,7 +303,7 @@ func (r Runner) proxyVPNLocalReport(profile profiles.Profile, snapshot LocalSnap
 	}
 	coreContent, _ := json.Marshal(coreStatuses)
 	auditReport.Evidence = append(auditReport.Evidence, report.Evidence{
-		ID: "proxyvpn-core-status-1", Kind: "proxyvpn_core_status", SourceTool: "PENTA Tool Manager",
+		ID: "proxyvpn-core-status-1", Kind: "proxyvpn_core_status", SourceTool: "PENTAGRA Tool Manager",
 		Summary: "Status and bounded version strings for the six selected Proxy/VPN core tool IDs; executable paths and tool output are omitted.",
 		Content: string(coreContent), CollectedAt: generatedAt,
 	})

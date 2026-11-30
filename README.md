@@ -1,41 +1,98 @@
-# PENTA
+# PENTAGRA
 
-PENTA — локальная модульная среда для авторизованного аудита инфраструктуры. Проект реализуется по этапам; каждая возможность будет заявлена как готовая только после появления рабочей реализации и проверок.
+**Pentest Audit & Graph**
 
-## Возможности
+PENTAGRA is a local workspace for authorized infrastructure security audits. The executable and command-line invocation are named **penta**. Use **penta ui** to open the interactive terminal interface and **penta doctor** to check local readiness.
 
-Работают домашний TUI, версия сборки, реестр профилей, модулей и инструментов, локальная проверка scope, диагностика SQLite, Auto-Detect и начальный CLI `scan` для одной цели. Веб- и API-профили собирают DNS/TLS-метаданные и ограниченные HTTP HEAD-заголовки. PostgreSQL-профиль поддерживает scoped SSL/TLS и GSSENC проверки, безпарольный StartupMessage при явно заданных роли и базе и опциональный аудит фиксированных `pg_catalog` представлений с read-only транзакциями. Linux-профили читают allowlisted сведения об ОС, интерфейсах, слушателях, процессах, systemd, firewall, локальных контейнерах и фиксированных конфигурациях; значения секретов не сохраняются, а недоступность отдельных источников отражается отдельно. VPN/proxy-порты отмечаются как слабые индикаторы. Все действия требуют явного scope и `--ack-authorized`; `scan --output` пишет JSON-файл с правами `0600` только внутри workspace и не перезаписывает существующий файл.
+## Current capabilities
 
-Tool Manager показывает встроенный каталог и версии найденных программ; закреплённые Go-инструменты устанавливаются только по явной команде с `--yes`. Все Go-кэши, временные файлы, staging и управляемые бинарники остаются внутри workspace. Большинство системных инструментов доступны только для обнаружения; PENTA не вызывает системные менеджеры пакетов. Auto-Detect нормализует цель, собирает DNS A/AAAA/CNAME/NS/MX, проверяет TLS и отправляет только разрешённый HTTP HEAD, создаёт evidence-backed fingerprints и предлагает зарегистрированные профили. Ответы анкеты сохраняются только в проектном `.local/share/penta/answers.json` с правами `0600`.
-Фаза 6 добавила библиотечные адаптеры Nmap, dnsx/subfinder, httpx, TLS и Nuclei: они используют Tool Manager, структурированный вывод, scope, нормализованные evidence и graph relations. PostgreSQL получил TLS/version/cipher проверки и опциональный read-only аудит системных каталогов. Nuclei ограничен локальным набором `templates/nuclei-safe` из HEAD-проверок; автообновление шаблонов, callback и сохранение тел отключены. Адаптеры сканеров ещё не подключены к пользовательской команде `scan`: CLI-оркестрация и SQLite resume остаются задачами 8–9 плана фазы 6. Утилита не устанавливает недостающие программы во время аудита.
+- Scope-aware target parsing, planning, rate and concurrency limits, cancellation, SQLite persistence, and resume for orchestrated scans.
+- Tool Manager-backed adapters for Nmap, dnsx, subfinder, httpx, and Nuclei, plus built-in DNS, TLS, PostgreSQL, mail, and local Linux collectors.
+- Structured Nmap XML and JSON/JSONL parsing, normalized assets, services, findings, evidence, and graph-ready relations.
+- Web checks for selected security headers, CORS metadata, fixed diagnostic paths, and scope-validated redirect hops.
+- PostgreSQL external protocol checks and authenticated catalog-only read-only audit.
+- Linux local inventory with per-source statuses and secret redaction.
+- Email DNS checks for MX, SPF, and DMARC, and unauthenticated SMTP, IMAP, and POP3 TLS metadata checks on standard ports.
+- Idempotent scan resume and persistence for assets, evidence, findings, and relations.
 
-CLI `scan` пока выполняет только один профиль и одну цель; он ещё не вызывает новый планировщик адаптеров. `resume`, dashboard и остальные запланированные команды пока отказывают с указанием этапа реализации. PENTA не выдаёт фиктивные результаты аудита.
+A local web dashboard and interactive knowledge-graph browser are not implemented yet. The command **penta ui** opens the current terminal UI; it does not claim to be the Phase 7 dashboard.
 
-```sh
-./scripts/go.sh run ./cmd/penta profiles list
-./scripts/go.sh run ./cmd/penta modules list
-./scripts/go.sh run ./cmd/penta tools list
-./scripts/go.sh run ./cmd/penta tools status
-./scripts/go.sh run ./cmd/penta doctor
-./scripts/go.sh run ./cmd/penta config show
-./scripts/go.sh run ./cmd/penta detect --target 192.0.2.10 --scope examples/scope.example.yaml --ack-authorized --non-interactive --json
-./scripts/go.sh run ./cmd/penta scan --profile PROFILE --target AUTHORIZED_TARGET --scope SCOPE.yaml --ack-authorized --json
-```
+## Build and launch
 
-Установка набора `core` требует явного подтверждения: `./scripts/go.sh run ./cmd/penta setup --preset core --yes`. Локальный JSON-отчёт можно сохранить через `scan --output PATH`; путь должен находиться внутри workspace. Проверка версий использует фиксированные аргументы, короткий таймаут и ограниченный вывод. Установка идёт только из закреплённых Go-модулей с checksum database; PENTA не устанавливает системные пакеты и не запускает инструменты во время аудита.
+The project is written in Go. The scripts/go.sh wrapper is for development and keeps Go caches and temporary files in this workspace. It does not turn PENTAGRA into a script.
 
-Для Auto-Detect передавайте только цели, на аудит которых есть разрешение. Активные действия выполняются лишь если YAML scope разрешает их категорию, метод и порт; `--ack-authorized` — отдельное явное подтверждение. По умолчанию CLI задаёт короткую анкету; `--non-interactive` оставляет незаданные ответы как `unknown`. Проверки реализации используют только тестовые резолверы и loopback-серверы.
+Build Linux executables for x86-64, ARM64, and ARMv7:
 
-См. [справочник CLI](docs/CLI_REFERENCE.md), [архитектуру](docs/ARCHITECTURE.md) и [модель безопасности](docs/SECURITY_MODEL.md).
+~~~sh
+./scripts/build-linux.sh
+./dist/linux-amd64/penta doctor
+./dist/linux-amd64/penta ui
+cd dist && sha256sum -c SHA256SUMS
+~~~
 
-## Разработка
+The same architecture build is intended to run on common Linux distributions; the build does not depend on the distribution's C library. Select the matching architecture directory and add it to PATH:
 
-Требуется Go 1.27 или новее. Все Go-модули и build cache хранятся в `.cache/` внутри этого проекта.
+~~~sh
+export PATH="$PWD/dist/linux-amd64:$PATH"
+penta doctor
+penta ui
+~~~
 
-```sh
+After a packaged installation places the executable on PATH, use the same penta commands directly.
+
+## Common commands
+
+List profiles and modules:
+
+~~~sh
+penta profiles list
+penta modules list
+penta tools status
+penta doctor
+~~~
+
+Preview an authorized plan without starting network actions:
+
+~~~sh
+./dist/linux-amd64/penta scan --profile mail-security --target mail.example.test --preset standard --scope examples/mail.scope.example.yaml --ack-authorized --dry-run --json
+~~~
+
+Run an authorized audit and save the JSON report inside the workspace:
+
+~~~sh
+penta scan --profile mail-security --target AUTHORIZED_DOMAIN --preset standard --scope SCOPE.yaml --ack-authorized --json --output reports/mail-audit.json
+~~~
+
+Resume an interrupted scan after revalidating its scope:
+
+~~~sh
+penta resume SCAN_ID --scope SCOPE.yaml --ack-authorized --json
+~~~
+
+Replace placeholders only with targets and scope limits approved by the asset owner. A scope file and the explicit --ack-authorized flag are required for scans.
+
+## Profiles and modules
+
+Built-in profile IDs are listed by penta profiles list. Current profiles include web/API, DNS, mail security, PostgreSQL, Linux, network services, VPN, and proxy infrastructure.
+
+The mail-security profile queries the target domain's MX, TXT, and _dmarc records. It checks SPF/DMARC policy metadata when MX records exist, and probes standard SMTP/IMAP/POP3 ports that are both selected by the plan and allowed by scope. It sends greetings/capability commands and STARTTLS/STLS upgrades only; it does not authenticate or submit mail.
+
+The network-service-audit module uses Nmap TCP connect and version detection from structured XML output. The deep preset raises Nmap version intensity. Nmap NSE scripts and OS detection are not enabled by this module.
+
+## Tool handling and data
+
+External executables are resolved through the built-in Tool Manager catalog. Missing or unverified tools, launch errors, timeouts, parse failures, and non-zero exits remain visible as per-module statuses. Scans do not install or update tools automatically.
+
+Reports, SQLite state, tool caches, build caches, and temporary files are kept within the workspace by default. Secret-like values are redacted before persistence and export. The scan --output option writes a private report under the workspace and does not overwrite an existing file. The report export command creates a new private file at the requested path.
+
+See [CLI Reference](docs/CLI_REFERENCE.md), [Architecture](docs/ARCHITECTURE.md), [Security Model](docs/SECURITY_MODEL.md), [Implementation Roadmap](docs/IMPLEMENTATION_ROADMAP.md), and [Master Specification](docs/PENTA_MASTER_SPEC.md).
+
+## Development checks
+
+~~~sh
 ./scripts/go.sh test ./... -count=1
-./scripts/go.sh build -o bin/penta ./cmd/penta
+./scripts/build-linux.sh
 ./scripts/go.sh run ./cmd/penta --help
-```
+~~~
 
-PENTA предназначен только для аудитов с явным разрешением владельца инфраструктуры. DNS-алиасы и HTTP-перенаправления не обходятся, CIDR не раскрываются в адреса, а HTTP-тело не читается.
+PENTAGRA is intended for audits authorized by the owners of the listed systems. Scope checks, explicit port and method policies, bounded execution, and evidence provenance are part of the scan pipeline.

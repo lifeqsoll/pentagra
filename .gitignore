@@ -9,3 +9,7 @@ frontend/node_modules/
 *.log
 coverage.out
 
+# Local agent plans, scratch notes, and temporary work
+.superpowers/
+/docs/superpowers/
+.work/

@@ -17,11 +17,25 @@ func TestRootCommandShowsHelp(t *testing.T) {
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("Execute() error = %v", err)
 	}
-	if !strings.Contains(output.String(), "PENTA") {
-		t.Fatalf("help output does not identify PENTA: %q", output.String())
+	if !strings.Contains(output.String(), "PENTAGRA") || !strings.Contains(output.String(), "Pentest Audit & Graph") {
+		t.Fatalf("help output does not identify PENTAGRA: %q", output.String())
 	}
 	if !strings.Contains(output.String(), "version") {
 		t.Fatalf("help output does not list version: %q", output.String())
+	}
+}
+
+func TestUICommandIsAnAliasForInteractiveHomeScreen(t *testing.T) {
+	command := NewRootCommand("test-version")
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"ui", "--help"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "PENTAGRA") && !strings.Contains(output.String(), "interactive") {
+		t.Fatalf("ui command help is missing: %q", output.String())
 	}
 }
 

@@ -47,7 +47,7 @@ type detectionComplete struct {
 	err     error
 }
 
-// HomeModel is the interactive, phase-aware PENTA home screen.
+// HomeModel is the interactive, phase-aware PENTAGRA home screen.
 type HomeModel struct {
 	items         []MenuItem
 	selected      int
@@ -318,7 +318,7 @@ func (m *HomeModel) removeLastInputRune() {
 }
 
 func (m HomeModel) View() tea.View {
-	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("PENTA SECURITY FRAMEWORK")
+	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("PENTAGRA — PENTEST AUDIT & GRAPH")
 	lines := []string{title, "Authorized infrastructure security and intelligence", ""}
 	switch m.screen {
 	case screenHome:

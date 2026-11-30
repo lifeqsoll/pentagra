@@ -47,7 +47,6 @@ func addCommands(root *cobra.Command) {
 	}{
 		{name: "graph", phase: 7},
 		{name: "notes", phase: 7},
-		{name: "ui", phase: 7},
 		{name: "compare", phase: 9},
 		{name: "update", phase: 9},
 	} {
@@ -145,7 +144,7 @@ func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
 			if jsonOutput {
 				return report.WriteJSON(cmd.OutOrStdout(), auditReport)
 			}
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTAGRA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
 				return err
 			}
 			if outputPath != "" {
@@ -361,7 +360,7 @@ func newDoctorCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 	var configFile string
 	command := &cobra.Command{
 		Use:   "doctor",
-		Short: "Проверить готовность PENTA и локальные инструменты",
+		Short: "Check PENTAGRA readiness and local tools",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			_, err := config.Load(configFile)

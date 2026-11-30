@@ -1,0 +1,23 @@
+id: email-dns-audit
+version: 0.1.0
+description: Audit scoped MX, SPF, and DMARC DNS metadata and normalize mail-domain relationships.
+status: implemented
+dependencies: []
+applicable_profiles: [mail-security]
+required_tools: []
+permissions: [network:passive]
+risk_level: low
+activity: passive
+timeout: 10s
+rate_limit: 5
+input_schema:
+  type: object
+  required: [target]
+  properties:
+    target: {type: string}
+output_schema:
+  type: object
+  properties:
+    dns_records: {type: array}
+    findings: {type: array}
+    relations: {type: array}

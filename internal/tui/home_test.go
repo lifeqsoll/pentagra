@@ -12,7 +12,7 @@ import (
 func TestHomeModelRendersMenu(t *testing.T) {
 	view := NewHomeModel().View().Content
 	for _, item := range []string{
-		"PENTA SECURITY FRAMEWORK",
+		"PENTAGRA — PENTEST AUDIT & GRAPH",
 		"Auto-Detect",
 		"Select Profile Manually",
 		"Full Infrastructure Audit",

@@ -134,6 +134,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 			if (action == scope.ActionActive || action == scope.ActionAuthenticated) && len(selectedPorts) > 0 {
 				ports = selectedPorts
 			}
+			if module.ID == "mail-starttls-audit" {
+				ports = filterMailPorts(ports)
+			}
 			for _, port := range ports {
 				task := Task{
 					ModuleID: module.ID, Target: endpoint, Port: port, Action: action,
@@ -155,6 +158,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				} else if module.ID == "passive-subdomain-discovery" && task.MaxDiscoveredHosts == 0 {
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = "scope max_hosts leaves no budget for discovered subdomains"
+				} else if module.ID == "email-dns-audit" && endpoint.Kind != target.KindDomain {
+					task.InitialStatus = report.ExecutionDeniedScope
+					task.InitialReason = "email DNS policy checks require a domain target"
 				} else if err := authorizeTask(authorized, task); err != nil {
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = err.Error()
@@ -347,6 +353,10 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "dns", "SUBDOMAIN_DISCOVERY"
 	case "dns-inventory":
 		return "dns", "DNS_QUERY"
+	case "email-dns-audit":
+		return "email", "EMAIL_DNS"
+	case "mail-starttls-audit":
+		return "email", "MAIL_STARTTLS_METADATA"
 	case "tls-audit":
 		return "tls", "TLS_HANDSHAKE"
 	case "http-analysis", "panel-fingerprint":
@@ -380,6 +390,17 @@ func portsFor(action scope.Action, endpoint target.Target, allowed []int) []int 
 	}
 	sort.Ints(ports)
 	return ports
+}
+
+func filterMailPorts(ports []int) []int {
+	allowed := map[int]bool{25: true, 465: true, 587: true, 110: true, 995: true, 143: true, 993: true}
+	filtered := make([]int, 0, len(ports))
+	for _, port := range ports {
+		if allowed[port] {
+			filtered = append(filtered, port)
+		}
+	}
+	return filtered
 }
 
 func authorizeTask(authorized scope.Scope, task Task) error {
