@@ -3,9 +3,15 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -129,4 +135,133 @@ func TestUnavailableScanCommandExplainsPhase(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "Phase 6") || !strings.Contains(err.Error(), "not available yet") {
 		t.Fatalf("scan should fail with a phase-specific message, output=%q err=%v", output, err)
 	}
+}
+
+func TestDetectRequiresScopeAndAcknowledgment(t *testing.T) {
+	if output, err := runCommand(t, "detect", "-t", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("detect without scope should fail before any probe, output=%q err=%v", output, err)
+	}
+	scopePath := writeDetectScope(t, 443)
+	if output, err := runCommand(t, "detect", "-t", "127.0.0.1", "--scope", scopePath); err == nil || !strings.Contains(err.Error(), "--ack-authorized") {
+		t.Fatalf("detect without acknowledgment should fail before any probe, output=%q err=%v", output, err)
+	}
+}
+
+func TestDetectRunsAgainstLoopbackOnly(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodHead {
+			t.Errorf("request method = %q, want HEAD", r.Method)
+		}
+		w.Header().Set("Server", "loopback-test")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	port := testServerPort(t, server.URL)
+	scopePath := writeDetectScope(t, port)
+	answersPath := filepath.Join(t.TempDir(), "answers.json")
+	output, err := runCommand(t, "detect", "-t", fmt.Sprintf("127.0.0.1:%d", port), "--scope", scopePath, "--ack-authorized", "--non-interactive", "--json", "--answers-file", answersPath)
+	if err != nil {
+		t.Fatalf("loopback detect: %v; output=%s", err, output)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("loopback request count = %d, want one HEAD request", requests.Load())
+	}
+	if !strings.Contains(output, `"evidence"`) || !strings.Contains(output, `"unknown"`) {
+		t.Fatalf("JSON output missing evidence or unknown fields: %s", output)
+	}
+}
+
+func TestDetectJSONHasEvidenceAndUnknowns(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	defer server.Close()
+	port := testServerPort(t, server.URL)
+	scopePath := writeDetectScope(t, port)
+	output, err := runCommand(t, "detect", "-t", fmt.Sprintf("127.0.0.1:%d", port), "--scope", scopePath, "--ack-authorized", "--non-interactive", "--json", "--answers-file", filepath.Join(t.TempDir(), "answers.json"))
+	if err != nil {
+		t.Fatalf("loopback detect: %v; output=%s", err, output)
+	}
+	var decoded struct {
+		Evidence []json.RawMessage `json:"evidence"`
+		Unknown  []string          `json:"unknown"`
+		Targets  []json.RawMessage `json:"targets"`
+	}
+	if err := json.Unmarshal([]byte(output), &decoded); err != nil {
+		t.Fatalf("decode detect JSON: %v: %s", err, output)
+	}
+	if len(decoded.Evidence) == 0 || len(decoded.Targets) != 1 {
+		t.Fatalf("JSON omitted observed evidence/target: %#v", decoded)
+	}
+	if !containsAppString(decoded.Unknown, "vpn") || !containsAppString(decoded.Unknown, "database") {
+		t.Fatalf("JSON should preserve infrastructure unknowns: %#v", decoded.Unknown)
+	}
+}
+
+func TestRootDetectIsNoLongerPlaceholder(t *testing.T) {
+	output, err := runCommand(t, "detect")
+	if err == nil || !strings.Contains(err.Error(), "requires --target") || strings.Contains(err.Error(), "not available yet") {
+		t.Fatalf("detect should validate real command inputs, output=%q err=%v", output, err)
+	}
+}
+
+func TestUnavailableCommandsRemainExplicit(t *testing.T) {
+	for _, item := range []struct {
+		name  string
+		phase string
+	}{
+		{"tools", "Phase 3"}, {"setup", "Phase 3"}, {"scan", "Phase 6"},
+		{"resume", "Phase 6"}, {"graph", "Phase 7"}, {"notes", "Phase 7"},
+		{"ui", "Phase 7"}, {"compare", "Phase 9"}, {"update", "Phase 9"},
+	} {
+		output, err := runCommand(t, item.name)
+		if err == nil || !strings.Contains(err.Error(), item.phase) || !strings.Contains(err.Error(), "not available yet") {
+			t.Errorf("%s should remain an explicit placeholder, output=%q err=%v", item.name, output, err)
+		}
+	}
+}
+
+func writeDetectScope(t *testing.T, port int) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := fmt.Sprintf(`engagement:
+  name: loopback integration
+  authorized: true
+targets:
+  ips: [127.0.0.1]
+policy:
+  active_scanning: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [%d]
+  allowed_methods: [HEAD]
+  allowed_categories: [http]
+`, port)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func testServerPort(t *testing.T, serverURL string) int {
+	t.Helper()
+	_, portText, err := net.SplitHostPort(strings.TrimPrefix(serverURL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
+func containsAppString(values []string, wanted string) bool {
+	for _, value := range values {
+		if value == wanted {
+			return true
+		}
+	}
+	return false
 }

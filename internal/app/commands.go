@@ -31,11 +31,11 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newConfigCommand())
 	root.AddCommand(newScopeCommand())
 	root.AddCommand(newReportCommand())
+	root.AddCommand(newDetectCommand())
 	for _, item := range []struct {
 		name  string
 		phase int
 	}{
-		{name: "detect", phase: 2},
 		{name: "tools", phase: 3},
 		{name: "setup", phase: 3},
 		{name: "scan", phase: 6},

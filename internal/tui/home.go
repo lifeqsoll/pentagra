@@ -1,12 +1,38 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"strings"
+	"time"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"penta/internal/wizard"
 )
+
+type DetectFunc func(context.Context, string, string) (DetectionSession, error)
+
+type DetectionSession struct {
+	Summary       string
+	Questionnaire wizard.Questionnaire
+	SaveAnswers   func(wizard.Answers) error
+}
+
+type screen int
+
+const (
+	screenHome screen = iota
+	screenTarget
+	screenScope
+	screenConsent
+	screenQuestionnaire
+	screenResult
+)
+
+const maxInputBytes = 4096
 
 // MenuItem describes a home-screen action and the phase that implements it.
 type MenuItem struct {
@@ -16,17 +42,34 @@ type MenuItem struct {
 	Hint      string
 }
 
-// HomeModel is the interactive, phase-aware PENTA home screen.
-type HomeModel struct {
-	items    []MenuItem
-	selected int
-	status   string
+type detectionComplete struct {
+	session DetectionSession
+	err     error
 }
 
-func NewHomeModel() HomeModel {
+// HomeModel is the interactive, phase-aware PENTA home screen.
+type HomeModel struct {
+	items         []MenuItem
+	selected      int
+	status        string
+	screen        screen
+	targetInput   string
+	scopeInput    string
+	consent       string
+	answerInput   string
+	result        string
+	detector      DetectFunc
+	questionnaire wizard.Questionnaire
+	saveAnswers   func(wizard.Answers) error
+	cancelDetect  context.CancelFunc
+}
+
+func NewHomeModel() HomeModel { return NewHomeModelWithDetector(nil) }
+
+func NewHomeModelWithDetector(detector DetectFunc) HomeModel {
 	return HomeModel{
 		items: []MenuItem{
-			{Label: "Auto-Detect", Phase: 2},
+			{Label: "Auto-Detect", Phase: 2, Available: true},
 			{Label: "Select Profile Manually", Phase: 4},
 			{Label: "Full Infrastructure Audit", Phase: 6},
 			{Label: "Resume Previous Audit", Phase: 6},
@@ -34,18 +77,50 @@ func NewHomeModel() HomeModel {
 			{Label: "Manage Tools", Phase: 3},
 			{Label: "Settings", Phase: 1, Available: true, Hint: "Use `penta config show` to inspect safe defaults."},
 		},
-		status: "Use ↑/↓ to select, Enter to open, q to quit.",
+		status:   "Use ↑/↓ to select, Enter to open, q to quit.",
+		detector: detector,
 	}
 }
 
 func (m HomeModel) Init() tea.Cmd { return nil }
 
 func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
-	if key, ok := message.(tea.KeyPressMsg); ok {
-		switch key.String() {
-		case "ctrl+c", "esc":
-			return m, tea.Quit
-		case "q", "Q":
+	if completed, ok := message.(detectionComplete); ok {
+		if m.cancelDetect != nil {
+			m.cancelDetect()
+			m.cancelDetect = nil
+		}
+		if completed.err != nil {
+			m.screen = screenResult
+			m.status = "Auto-Detect failed: " + completed.err.Error()
+			m.result = ""
+		} else {
+			m.result = completed.session.Summary
+			m.questionnaire = completed.session.Questionnaire
+			m.saveAnswers = completed.session.SaveAnswers
+			if _, ok := m.questionnaire.CurrentQuestion(); ok {
+				m.screen = screenQuestionnaire
+				m.status = "Answer each remaining question, or use skip, back, or ?."
+			} else {
+				m.finishQuestionnaire()
+			}
+		}
+		return m, nil
+	}
+	key, ok := message.(tea.KeyPressMsg)
+	if !ok {
+		return m, nil
+	}
+	keyName := key.String()
+	if keyName == "ctrl+c" {
+		if m.cancelDetect != nil {
+			m.cancelDetect()
+		}
+		return m, tea.Quit
+	}
+	if m.screen == screenHome {
+		switch keyName {
+		case "esc", "q", "Q":
 			return m, tea.Quit
 		case "up":
 			if m.selected > 0 {
@@ -56,41 +131,237 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				m.selected++
 			}
 		case "enter":
-			if m.selected >= 0 && m.selected < len(m.items) {
-				item := m.items[m.selected]
-				if item.Available {
-					m.status = item.Hint
-				} else {
-					m.status = fmt.Sprintf("%s is not available yet (Phase %d).", item.Label, item.Phase)
-				}
+			m.openSelected()
+		}
+		return m, nil
+	}
+
+	if keyName == "esc" {
+		if m.screen == screenQuestionnaire {
+			m.finishQuestionnaire()
+			return m, nil
+		}
+		m.goBack()
+		return m, nil
+	}
+	if keyName == "backspace" || keyName == "delete" {
+		m.removeLastInputRune()
+		return m, nil
+	}
+	if keyName == "enter" {
+		return m, m.submitCurrentScreen()
+	}
+	if key.Text != "" {
+		m.appendInput(key.Text)
+	}
+	return m, nil
+}
+
+func (m *HomeModel) openSelected() {
+	if m.selected < 0 || m.selected >= len(m.items) {
+		return
+	}
+	item := m.items[m.selected]
+	if item.Label == "Auto-Detect" {
+		m.screen = screenTarget
+		m.status = "Enter the target or target list. No checks run until scope and confirmation are provided."
+		return
+	}
+	if item.Available {
+		m.status = item.Hint
+		return
+	}
+	m.status = fmt.Sprintf("%s is not available yet (Phase %d).", item.Label, item.Phase)
+}
+
+func (m *HomeModel) submitCurrentScreen() tea.Cmd {
+	switch m.screen {
+	case screenTarget:
+		if strings.TrimSpace(m.targetInput) == "" {
+			m.status = "Enter at least one target."
+			return nil
+		}
+		m.screen = screenScope
+		m.status = "Enter the path to the explicit YAML scope file."
+	case screenScope:
+		if strings.TrimSpace(m.scopeInput) == "" {
+			m.status = "A scope file is required."
+			return nil
+		}
+		m.screen = screenConsent
+		m.status = "Type YES to confirm that you are authorized to assess these targets."
+	case screenConsent:
+		if !strings.EqualFold(strings.TrimSpace(m.consent), "yes") {
+			m.status = "Type YES to confirm authorization. No network action has started."
+			return nil
+		}
+		if m.detector == nil {
+			m.screen = screenResult
+			m.status = "Auto-Detect runner is unavailable."
+			return nil
+		}
+		detector := m.detector
+		targetInput := m.targetInput
+		scopeInput := m.scopeInput
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		m.cancelDetect = cancel
+		m.screen = screenResult
+		m.status = "Running scope-checked Auto-Detect..."
+		return func() tea.Msg {
+			defer cancel()
+			session, err := detector(ctx, targetInput, scopeInput)
+			return detectionComplete{session: session, err: err}
+		}
+	case screenQuestionnaire:
+		action, err := m.questionnaire.Apply(m.answerInput)
+		m.answerInput = ""
+		if err != nil {
+			m.status = err.Error()
+			return nil
+		}
+		if _, ok := m.questionnaire.CurrentQuestion(); !ok {
+			m.finishQuestionnaire()
+		} else if action == wizard.ActionBack {
+			m.status = "Previous question. Update the answer or continue."
+		} else {
+			m.status = "Answer the next question, or use skip, back, or ?."
+		}
+	}
+	return nil
+}
+
+func (m *HomeModel) finishQuestionnaire() {
+	m.status = "Auto-Detect completed. Press Esc to return to the menu."
+	if m.saveAnswers != nil {
+		if answers := m.questionnaire.PersistentAnswers(); len(answers) > 0 {
+			if err := m.saveAnswers(answers); err != nil {
+				m.status = "Could not save questionnaire answers: " + err.Error()
 			}
 		}
 	}
-	return m, nil
+	var summary strings.Builder
+	summary.WriteString(m.result)
+	summary.WriteString("\nQuestionnaire:\n")
+	answers := m.questionnaire.Answers()
+	for _, field := range []string{"operating_system", "vpn", "access", "configuration_access"} {
+		answer, ok := answers[field]
+		if !ok {
+			continue
+		}
+		value := strings.Join(answer.Values, ", ")
+		if answer.Skipped {
+			value = "skipped"
+		}
+		fmt.Fprintf(&summary, "  %s: %s\n", field, value)
+	}
+	m.result = summary.String()
+	m.screen = screenResult
+}
+
+func (m *HomeModel) goBack() {
+	switch m.screen {
+	case screenTarget:
+		m.screen = screenHome
+	case screenScope:
+		m.screen = screenTarget
+	case screenConsent:
+		m.screen = screenScope
+	case screenResult:
+		if m.status == "Running scope-checked Auto-Detect..." && m.cancelDetect != nil {
+			m.cancelDetect()
+			m.cancelDetect = nil
+		}
+		m.screen = screenHome
+	case screenQuestionnaire:
+		m.screen = screenResult
+	}
+}
+
+func (m *HomeModel) appendInput(value string) {
+	var target *string
+	switch m.screen {
+	case screenTarget:
+		target = &m.targetInput
+	case screenScope:
+		target = &m.scopeInput
+	case screenConsent:
+		target = &m.consent
+	case screenQuestionnaire:
+		target = &m.answerInput
+	default:
+		return
+	}
+	if len(*target)+len(value) <= maxInputBytes {
+		*target += value
+	}
+}
+
+func (m *HomeModel) removeLastInputRune() {
+	var target *string
+	switch m.screen {
+	case screenTarget:
+		target = &m.targetInput
+	case screenScope:
+		target = &m.scopeInput
+	case screenConsent:
+		target = &m.consent
+	case screenQuestionnaire:
+		target = &m.answerInput
+	default:
+		return
+	}
+	if *target == "" {
+		return
+	}
+	_, size := utf8.DecodeLastRuneInString(*target)
+	*target = (*target)[:len(*target)-size]
 }
 
 func (m HomeModel) View() tea.View {
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("PENTA SECURITY FRAMEWORK")
 	lines := []string{title, "Authorized infrastructure security and intelligence", ""}
-	for index, item := range m.items {
-		prefix := "  "
-		label := item.Label
-		if index == m.selected {
-			prefix = "▸ "
-			label = lipgloss.NewStyle().Bold(true).Render(label)
+	switch m.screen {
+	case screenHome:
+		for index, item := range m.items {
+			prefix := "  "
+			label := item.Label
+			if index == m.selected {
+				prefix = "▸ "
+				label = lipgloss.NewStyle().Bold(true).Render(label)
+			}
+			if !item.Available {
+				label += fmt.Sprintf("  [Phase %d]", item.Phase)
+			}
+			lines = append(lines, prefix+label)
 		}
-		if !item.Available {
-			label += fmt.Sprintf("  [Phase %d]", item.Phase)
+		lines = append(lines, "", lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.status))
+	case screenTarget:
+		lines = append(lines, "AUTO-DETECT — TARGET", "Enter a domain, URL, IP, CIDR, or comma-separated target list.", "Target: "+m.targetInput+"▏", "", m.status, "Enter: continue · Esc: back")
+	case screenScope:
+		lines = append(lines, "AUTO-DETECT — SCOPE", "Scope file: "+m.scopeInput+"▏", "", m.status, "Enter: continue · Esc: back")
+	case screenConsent:
+		lines = append(lines, "AUTO-DETECT — AUTHORIZATION", "Target: "+m.targetInput, "Scope: "+m.scopeInput, "", "Type YES to confirm authorization: "+m.consent+"▏", "No network action starts before this confirmation.", m.status, "Enter: confirm · Esc: back")
+	case screenResult:
+		lines = append(lines, "AUTO-DETECT RESULT", m.status, "", m.result)
+	case screenQuestionnaire:
+		question, ok := m.questionnaire.CurrentQuestion()
+		if ok {
+			position, total := m.questionnaire.Position()
+			lines = append(lines, "DETECTION SUMMARY", m.result, "", "AUTO-DETECT QUESTIONNAIRE", wizard.RenderQuestion(question, position, total), "Answer: "+m.answerInput+"▏", "", m.status, "Enter: submit · Esc: finish")
+		} else {
+			lines = append(lines, "AUTO-DETECT QUESTIONNAIRE", m.status)
 		}
-		lines = append(lines, prefix+label)
 	}
-	lines = append(lines, "", lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.status))
 	return tea.NewView(lipgloss.JoinVertical(lipgloss.Left, lines...))
 }
 
 // Run starts the Bubble Tea home screen on the provided streams.
 func Run(input io.Reader, output io.Writer) error {
-	program := tea.NewProgram(NewHomeModel(), tea.WithInput(input), tea.WithOutput(output))
+	return RunWithDetector(input, output, nil)
+}
+
+func RunWithDetector(input io.Reader, output io.Writer, detector DetectFunc) error {
+	program := tea.NewProgram(NewHomeModelWithDetector(detector), tea.WithInput(input), tea.WithOutput(output))
 	_, err := program.Run()
 	return err
 }

@@ -1,0 +1,275 @@
+package app
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/netip"
+	"strings"
+
+	"github.com/spf13/cobra"
+	"penta/internal/autodetect"
+	"penta/internal/scope"
+	"penta/internal/target"
+	"penta/internal/wizard"
+)
+
+const maxScopeFileSize = 1 << 20
+
+type detectOutput struct {
+	autodetect.DetectionResult
+	Questionnaire wizard.Answers `json:"questionnaire"`
+}
+
+func newDetectCommand() *cobra.Command {
+	var targets []string
+	var targetFile, scopeFile, answersFile string
+	var ackAuthorized, nonInteractive, jsonOutput bool
+	command := &cobra.Command{
+		Use:   "detect",
+		Short: "Определить инфраструктурные признаки в разрешённой области",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if len(targets) == 0 && targetFile == "" {
+				return errors.New("detect requires --target or --target-file")
+			}
+			if scopeFile == "" {
+				return errors.New("detect requires --scope with an explicit authorization scope")
+			}
+			if !ackAuthorized {
+				return errors.New("detect requires --ack-authorized to confirm authorization for the listed targets")
+			}
+			targetInput, err := collectTargetInput(targets, targetFile)
+			if err != nil {
+				return err
+			}
+			normalizedTargets, err := target.Parse(targetInput)
+			if err != nil {
+				return fmt.Errorf("parse targets: %w", err)
+			}
+			auditScope, err := readScope(scopeFile)
+			if err != nil {
+				return err
+			}
+			store := wizard.DefaultStore()
+			if answersFile != "" {
+				store = wizard.Store{Path: answersFile}
+			}
+			savedAnswers, err := store.Load()
+			if err != nil {
+				return fmt.Errorf("load saved questionnaire answers: %w", err)
+			}
+			engine := autodetect.NewEngine()
+			result, err := engine.Detect(cmd.Context(), normalizedTargets, auditScope)
+			if err != nil {
+				return fmt.Errorf("auto-detect: %w", err)
+			}
+			questionnaire, err := wizard.New(nil, savedAnswers, nonInteractive)
+			if err != nil {
+				return fmt.Errorf("prepare questionnaire: %w", err)
+			}
+			if !nonInteractive {
+				promptOutput := cmd.OutOrStdout()
+				if jsonOutput {
+					promptOutput = cmd.ErrOrStderr()
+				}
+				if err := runQuestionnaire(cmd.InOrStdin(), promptOutput, &questionnaire); err != nil {
+					return err
+				}
+			}
+			persistentAnswers := questionnaire.PersistentAnswers()
+			if len(persistentAnswers) > 0 {
+				if err := store.Save(persistentAnswers); err != nil {
+					return fmt.Errorf("save questionnaire answers: %w", err)
+				}
+			}
+			output := detectOutput{DetectionResult: result, Questionnaire: questionnaire.Answers()}
+			if jsonOutput {
+				encoder := json.NewEncoder(cmd.OutOrStdout())
+				encoder.SetIndent("", "  ")
+				return encoder.Encode(output)
+			}
+			return writeDetectionText(cmd.OutOrStdout(), output)
+		},
+	}
+	command.Flags().StringArrayVarP(&targets, "target", "t", nil, "Цель аудита; повторяйте флаг или задавайте список через запятую")
+	command.Flags().StringVar(&targetFile, "target-file", "", "Текстовый файл со списком целей, по одной на строку")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку всех целей")
+	command.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Не задавать вопросы; незаданные поля получают значение unknown")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести структурированный JSON с доказательствами и неизвестными полями")
+	command.Flags().StringVar(&answersFile, "answers-file", "", "Путь к локальному файлу сохранённых ответов; по умолчанию используется каталог проекта")
+	return command
+}
+
+func collectTargetInput(targets []string, targetFile string) (string, error) {
+	inputs := append([]string(nil), targets...)
+	if targetFile != "" {
+		data, err := readBoundedFile(targetFile, maxScopeFileSize)
+		if err != nil {
+			return "", fmt.Errorf("read target file: %w", err)
+		}
+		inputs = append(inputs, string(data))
+	}
+	return strings.Join(inputs, "\n"), nil
+}
+
+func readScope(path string) (scope.Scope, error) {
+	data, err := readBoundedFile(path, maxScopeFileSize)
+	if err != nil {
+		return scope.Scope{}, fmt.Errorf("read scope: %w", err)
+	}
+	parsed, err := scope.Parse(bytes.NewReader(data))
+	if err != nil {
+		return scope.Scope{}, fmt.Errorf("parse scope: %w", err)
+	}
+	return parsed, nil
+}
+
+// detectWithScope is shared by CLI and TUI. The caller must obtain explicit
+// authorization acknowledgment before invoking it.
+func detectWithScope(ctx context.Context, targetInput, scopePath string) (autodetect.DetectionResult, error) {
+	if strings.TrimSpace(targetInput) == "" {
+		return autodetect.DetectionResult{}, errors.New("at least one target is required")
+	}
+	if strings.TrimSpace(scopePath) == "" {
+		return autodetect.DetectionResult{}, errors.New("an explicit scope file is required")
+	}
+	targets, err := target.Parse(targetInput)
+	if err != nil {
+		return autodetect.DetectionResult{}, fmt.Errorf("parse targets: %w", err)
+	}
+	auditScope, err := readScope(scopePath)
+	if err != nil {
+		return autodetect.DetectionResult{}, err
+	}
+	result, err := autodetect.NewEngine().Detect(ctx, targets, auditScope)
+	if err != nil {
+		return autodetect.DetectionResult{}, fmt.Errorf("auto-detect: %w", err)
+	}
+	return result, nil
+}
+
+func runQuestionnaire(input io.Reader, output io.Writer, questionnaire *wizard.Questionnaire) error {
+	scanner := bufio.NewScanner(input)
+	scanner.Buffer(make([]byte, 1024), 4096)
+	for {
+		question, ok := questionnaire.CurrentQuestion()
+		if !ok {
+			return nil
+		}
+		position, total := questionnaire.Position()
+		if _, err := io.WriteString(output, wizard.RenderQuestion(question, position, total)); err != nil {
+			return err
+		}
+		if !scanner.Scan() {
+			if err := scanner.Err(); err != nil {
+				return fmt.Errorf("read questionnaire answer: %w", err)
+			}
+			return errors.New("questionnaire input ended; pass --non-interactive to use defaults")
+		}
+		_, err := questionnaire.Apply(scanner.Text())
+		if errors.Is(err, wizard.ErrNoPreviousQuestion) {
+			if _, writeErr := fmt.Fprintln(output, "Already at the first question."); writeErr != nil {
+				return writeErr
+			}
+			continue
+		}
+		if err != nil {
+			if _, writeErr := fmt.Fprintf(output, "%v\n", err); writeErr != nil {
+				return writeErr
+			}
+		}
+	}
+}
+
+func writeDetectionText(writer io.Writer, output detectOutput) error {
+	if _, err := fmt.Fprintln(writer, "PENTA AUTO-DETECT"); err != nil {
+		return err
+	}
+	for _, item := range output.Targets {
+		if _, err := fmt.Fprintf(writer, "\nTarget: %s (%s)\n", displayTarget(item.Target), item.Status); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nFingerprints:"); err != nil {
+		return err
+	}
+	for _, fingerprint := range output.Fingerprints {
+		if _, err := fmt.Fprintf(writer, "  [%3.0f%%] %-32s %s\n", fingerprint.Confidence, fingerprint.Name, fingerprint.Target); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nEvidence:"); err != nil {
+		return err
+	}
+	for _, evidence := range output.Evidence {
+		if _, err := fmt.Fprintf(writer, "  %s %s: %s\n", evidence.ID, evidence.Target, evidence.Summary); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nUnknown:"); err != nil {
+		return err
+	}
+	for _, unknown := range output.Unknown {
+		if _, err := fmt.Fprintf(writer, "  [UNKNOWN] %s\n", unknown); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nProfile recommendations:"); err != nil {
+		return err
+	}
+	for _, recommendation := range output.Recommendations {
+		if _, err := fmt.Fprintf(writer, "  [%3.0f%%] %-24s %-10s %s\n", recommendation.Confidence, recommendation.ProfileID, recommendation.Status, recommendation.Name); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nLimitations:"); err != nil {
+		return err
+	}
+	for _, limitation := range output.Limitations {
+		if _, err := fmt.Fprintf(writer, "  - %s\n", limitation); err != nil {
+			return err
+		}
+	}
+	if _, err := fmt.Fprintln(writer, "\nQuestionnaire:"); err != nil {
+		return err
+	}
+	for _, field := range []string{"operating_system", "vpn", "access", "configuration_access"} {
+		answer, ok := output.Questionnaire[field]
+		if !ok {
+			continue
+		}
+		value := strings.Join(answer.Values, ", ")
+		if answer.Skipped {
+			value = "skipped"
+		}
+		if _, err := fmt.Fprintf(writer, "  %s: %s\n", field, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func displayTarget(endpoint target.Target) string {
+	host := endpoint.Host
+	if address, err := netip.ParseAddr(host); err == nil && address.Is6() {
+		host = "[" + host + "]"
+	}
+	if endpoint.Port != 0 {
+		address := net.JoinHostPort(strings.Trim(host, "[]"), fmt.Sprint(endpoint.Port))
+		if endpoint.Scheme != "" {
+			return endpoint.Scheme + "://" + address
+		}
+		return address
+	}
+	if endpoint.Scheme != "" {
+		return endpoint.Scheme + "://" + host
+	}
+	return host
+}

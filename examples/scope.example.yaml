@@ -28,12 +28,10 @@ policy:
   allowed_ports:
     - 443
   allowed_methods:
-    - GET
     - HEAD
-    - TCP_CONNECT
+    - TLS_HANDSHAKE
   allowed_categories:
     - dns
     - tls
-    - web
-    - network
+    - http
   time_windows: []

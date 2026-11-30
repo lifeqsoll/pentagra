@@ -171,7 +171,6 @@ func combineConfidence(strengths ...float64) float64 {
 func mergeFingerprints(fingerprints []Fingerprint) []Fingerprint {
 	type merged struct {
 		fingerprint Fingerprint
-		strengths   []float64
 	}
 	byKey := make(map[string]*merged)
 	for _, fingerprint := range fingerprints {
@@ -183,16 +182,17 @@ func mergeFingerprints(fingerprints []Fingerprint) []Fingerprint {
 			entry = &merged{fingerprint: fingerprint}
 			byKey[key] = entry
 		}
-		entry.strengths = append(entry.strengths, fingerprint.Confidence/100)
 		entry.fingerprint.EvidenceIDs = uniqueSorted(append(entry.fingerprint.EvidenceIDs, fingerprint.EvidenceIDs...))
 		entry.fingerprint.Limitations = uniqueSorted(append(entry.fingerprint.Limitations, fingerprint.Limitations...))
+		if fingerprint.Confidence > entry.fingerprint.Confidence {
+			entry.fingerprint.Confidence = fingerprint.Confidence
+		}
 		if fingerprint.Timestamp.After(entry.fingerprint.Timestamp) {
 			entry.fingerprint.Timestamp = fingerprint.Timestamp
 		}
 	}
 	result := make([]Fingerprint, 0, len(byKey))
 	for _, entry := range byKey {
-		entry.fingerprint.Confidence = combineConfidence(entry.strengths...)
 		result = append(result, entry.fingerprint)
 	}
 	sort.Slice(result, func(i, j int) bool {
@@ -213,7 +213,7 @@ func recommendProfiles(registry *profiles.Registry, fingerprints []Fingerprint) 
 	}
 	type candidate struct {
 		profile     profiles.Profile
-		strengths   []float64
+		confidence  float64
 		evidenceIDs []string
 	}
 	byID := make(map[string]*candidate)
@@ -230,7 +230,9 @@ func recommendProfiles(registry *profiles.Registry, fingerprints []Fingerprint) 
 				entry = &candidate{profile: profile}
 				byID[profile.ID] = entry
 			}
-			entry.strengths = append(entry.strengths, fingerprint.Confidence/100)
+			if fingerprint.Confidence > entry.confidence {
+				entry.confidence = fingerprint.Confidence
+			}
 			entry.evidenceIDs = append(entry.evidenceIDs, fingerprint.EvidenceIDs...)
 		}
 	}
@@ -239,7 +241,7 @@ func recommendProfiles(registry *profiles.Registry, fingerprints []Fingerprint) 
 		status := string(entry.profile.Status)
 		result = append(result, ProfileRecommendation{
 			ProfileID: entry.profile.ID, Name: entry.profile.Name, Status: status,
-			Confidence:  combineConfidence(entry.strengths...),
+			Confidence:  entry.confidence,
 			Reason:      "An authorized HTTP response matched the profile category; review the profile's status before use.",
 			EvidenceIDs: uniqueSorted(entry.evidenceIDs), Ready: status == string(profiles.StatusImplemented),
 		})

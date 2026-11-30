@@ -66,6 +66,13 @@ func (c DNSCollector) Collect(ctx context.Context, hostname string) DNSObservati
 		{name: "MX", fn: func(ctx context.Context) ([]string, error) { return c.lookupMX(ctx, hostname) }},
 	}
 	for i, query := range queries {
+		if err := ctx.Err(); err != nil {
+			failed += len(queries) - i
+			for j := i; j < len(result.Records); j++ {
+				result.Records[j].Error = boundedError(err)
+			}
+			break
+		}
 		if err := c.Authorizer.Authorize(scope.Request{
 			Host: hostname, Action: scope.ActionPassive, Category: "dns", HostsRequested: 1,
 		}); err != nil {

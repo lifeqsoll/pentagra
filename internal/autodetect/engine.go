@@ -151,6 +151,9 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 		"Self-reported server headers and provider-related DNS aliases are indicators, not verified product identity.",
 	}
 	for _, endpoint := range targets {
+		if err := ctx.Err(); err != nil {
+			return DetectionResult{}, fmt.Errorf("detection canceled: %w", err)
+		}
 		item := TargetDetection{Target: endpoint, Status: "unknown"}
 		switch endpoint.Kind {
 		case target.KindLocal:
@@ -165,9 +168,8 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 			}
 			limitations = append(limitations, item.Limitations...)
 		case target.KindAddress, target.KindDomain:
-			addresses, dnsEvidence := e.resolveEndpoint(ctx, endpoint, resolver, authorized, pacer, now)
+			addresses, dnsEvidence := e.resolveEndpoint(ctx, endpoint, resolver, authorized, pacer, now, &collectedEvidence)
 			item.DNS = dnsEvidence.observation
-			collectedEvidence = append(collectedEvidence, dnsEvidence.evidence...)
 			fingerprints = append(fingerprints, fingerprintDNS(dnsEvidence.observation, dnsEvidence.evidenceByType)...)
 			if dnsEvidence.observation != nil && dnsEvidence.observation.Status == DNSStatusDenied {
 				item.Status = "denied"
@@ -211,8 +213,7 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 					httpObservation := prober.ProbeHTTP(ctx, endpoint, address, scheme, port)
 					item.HTTP = append(item.HTTP, httpObservation)
 					if httpObservation.Status == ProbeStatusComplete {
-						responseID, headerIDs, evidence := addHTTPEvidence(endpoint.Host, httpObservation)
-						collectedEvidence = append(collectedEvidence, evidence...)
+						responseID, headerIDs := addHTTPEvidence(&collectedEvidence, endpoint.Host, httpObservation)
 						fingerprints = append(fingerprints, fingerprintHTTP(httpObservation, responseID, headerIDs)...)
 						delete(unknown, "web_endpoint")
 					} else if httpObservation.Status == ProbeStatusDenied {
@@ -230,6 +231,9 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 		limitations = append(limitations, item.Limitations...)
 		result.Targets = append(result.Targets, item)
 	}
+	if err := ctx.Err(); err != nil {
+		return DetectionResult{}, fmt.Errorf("detection canceled: %w", err)
+	}
 	result.Evidence = collectedEvidence
 	result.Fingerprints = mergeFingerprints(fingerprints)
 	result.Recommendations = recommendProfiles(registry, result.Fingerprints)
@@ -243,11 +247,10 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 
 type dnsCollection struct {
 	observation    *DNSObservation
-	evidence       []Evidence
 	evidenceByType map[string]string
 }
 
-func (e Engine) resolveEndpoint(ctx context.Context, endpoint target.Target, resolver Resolver, authorized scope.Scope, pacer Pacer, now time.Time) ([]netip.Addr, dnsCollection) {
+func (e Engine) resolveEndpoint(ctx context.Context, endpoint target.Target, resolver Resolver, authorized scope.Scope, pacer Pacer, now time.Time, evidence *[]Evidence) ([]netip.Addr, dnsCollection) {
 	if endpoint.Kind != target.KindDomain {
 		return nil, dnsCollection{}
 	}
@@ -258,7 +261,7 @@ func (e Engine) resolveEndpoint(ctx context.Context, endpoint target.Target, res
 		if len(record.Values) == 0 {
 			continue
 		}
-		id := addEvidence(&collection.evidence, "dns_"+strings.ToLower(record.Type), endpoint.Host, "DNS resolver", record.Type+" records: "+strings.Join(record.Values, ", "), now)
+		id := addEvidence(evidence, "dns_"+strings.ToLower(record.Type), endpoint.Host, "DNS resolver", record.Type+" records: "+strings.Join(record.Values, ", "), now)
 		collection.evidenceByType[record.Type] = id
 	}
 	var addresses []netip.Addr
@@ -335,16 +338,15 @@ func addTLSEvidence(evidence *[]Evidence, host string, observation TLSObservatio
 	return addEvidence(evidence, "tls_metadata", host, "TLS handshake", summary, observation.CollectedAt)
 }
 
-func addHTTPEvidence(host string, observation HTTPObservation) (string, map[string]string, []Evidence) {
-	var evidence []Evidence
-	responseID := addEvidence(&evidence, "http_response", host, "HTTP HEAD", fmt.Sprintf("HTTP HEAD returned status code %d; response body was not read", observation.StatusCode), observation.CollectedAt)
+func addHTTPEvidence(evidence *[]Evidence, host string, observation HTTPObservation) (string, map[string]string) {
+	responseID := addEvidence(evidence, "http_response", host, "HTTP HEAD", fmt.Sprintf("HTTP HEAD returned status code %d; response body was not read", observation.StatusCode), observation.CollectedAt)
 	headerIDs := make(map[string]string)
 	for _, header := range []string{"Server", "X-Powered-By", "Via", "X-Cache", "CF-Ray"} {
 		if value := observation.Headers[header]; value != "" {
-			headerIDs[header] = addEvidence(&evidence, "http_header", host, "HTTP response header", header+" header reports "+value, observation.CollectedAt)
+			headerIDs[header] = addEvidence(evidence, "http_header", host, "HTTP response header", header+" header reports "+value, observation.CollectedAt)
 		}
 	}
-	return responseID, headerIDs, evidence
+	return responseID, headerIDs
 }
 
 func uniqueAddresses(addresses []netip.Addr) []netip.Addr {

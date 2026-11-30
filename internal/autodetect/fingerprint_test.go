@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +63,66 @@ func TestConfidenceIsBoundedAndDeterministic(t *testing.T) {
 	}
 	if got := combineConfidence(-1, 0, 4); got != 100 {
 		t.Fatalf("out-of-range evidence strengths should be bounded, got %v", got)
+	}
+}
+
+func TestDuplicateObservationsDoNotInflateConfidence(t *testing.T) {
+	duplicate := Fingerprint{
+		Name: "HTTP endpoint", Target: "example.org", Category: "web_endpoint", Confidence: 98,
+		EvidenceIDs: []string{"ev-0001"}, Source: "HTTP HEAD response",
+	}
+	merged := mergeFingerprints([]Fingerprint{duplicate, duplicate})
+	if len(merged) != 1 || merged[0].Confidence != 98 || len(merged[0].EvidenceIDs) != 1 {
+		t.Fatalf("duplicate fingerprint changed confidence or evidence: %#v", merged)
+	}
+	registry, err := profiles.LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondTarget := duplicate
+	secondTarget.Target = "other.example"
+	recommendations := recommendProfiles(registry, []Fingerprint{duplicate, secondTarget})
+	if len(recommendations) != 1 || recommendations[0].Confidence != 98 {
+		t.Fatalf("multiple endpoints should not make profile confidence exceed strongest evidence: %#v", recommendations)
+	}
+}
+
+func TestEngineEvidenceIDsAreGloballyUnique(t *testing.T) {
+	first := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer first.Close()
+	second := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
+	defer second.Close()
+	port := func(serverURL string) int {
+		_, portText, err := net.SplitHostPort(strings.TrimPrefix(serverURL, "http://"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		value, err := strconv.Atoi(portText)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return value
+	}
+	firstPort, secondPort := port(first.URL), port(second.URL)
+	targets := []target.Target{
+		{Kind: target.KindAddress, Host: "127.0.0.1", Port: firstPort},
+		{Kind: target.KindAddress, Host: "127.0.0.1", Port: secondPort},
+	}
+	auditScope := authorizedScope([]string{"127.0.0.1"}, nil, []int{firstPort, secondPort}, []string{"http"}, []string{"HEAD"})
+	engine := Engine{Prober: EndpointProber{Dialer: &net.Dialer{Timeout: time.Second}}, Pacer: noOpPacer{}}
+	result, err := engine.Detect(context.Background(), targets, auditScope)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := make(map[string]bool)
+	for _, evidence := range result.Evidence {
+		if seen[evidence.ID] {
+			t.Fatalf("duplicate evidence ID %q: %#v", evidence.ID, result.Evidence)
+		}
+		seen[evidence.ID] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected evidence from both loopback services, got %#v", result.Evidence)
 	}
 }
 
