@@ -8,7 +8,7 @@ The complete product target and acceptance criteria are in [`PENTA_MASTER_SPEC.m
 | 2 — Auto-Detect | Target parser, normalization, passive DNS/TLS/HTTP, evidence-based fingerprints, confidence, recommendations, questionnaire | Complete | [`phase-2-autodetect.md`](superpowers/plans/2026-11-30-phase-2-autodetect.md) |
 | 3 — Tool Manager | Registry, OS/architecture checks, managed local installation, checksum verification, binary hashes, status, doctor | Complete | [`2026-11-30-phase-3-tool-manager.md`](superpowers/plans/2026-11-30-phase-3-tool-manager.md) |
 | 4 — Initial Profiles | Web/API/DNS metadata, PostgreSQL SSL capability, local Linux/network inventory, VPN/proxy port indicators | Complete | [`2026-11-30-phase-4-initial-profiles.md`](superpowers/plans/2026-11-30-phase-4-initial-profiles.md) |
-| 5 — ProxyVPN Intelligence | Panel fingerprints, Xray, sing-box, Hysteria, AmneziaWG, WireGuard inventory and reports | Pending | To be written after Phase 4 |
+| 5 — ProxyVPN Intelligence | Low-confidence panel fingerprints, selected core binary versions, scoped ProxyVPN reports | Complete | [`2026-11-30-phase-5-proxyvpn-intelligence.md`](superpowers/plans/2026-11-30-phase-5-proxyvpn-intelligence.md) |
 | 6 — Scanner Engine | Scope-checked process runner, worker pool, cancellation, dependencies, rate/concurrency limits, resume, tool adapters | Pending | To be written after Phase 5 |
 | 7 — Knowledge Graph | Local dashboard, graph model, Sigma.js/Graphology, notes, evidence links, exports, timeline | Pending | To be written after Phase 6 |
 | 8 — Extended Profiles | AD/Windows, MySQL, Redis, cloud, Docker, Kubernetes, wireless, enterprise | Pending | To be written after Phase 7 |
