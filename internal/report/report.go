@@ -127,6 +127,7 @@ const (
 	ExecutionFailedStart           ExecutionStatus = "failed_start"
 	ExecutionFailedTimeout         ExecutionStatus = "failed_timeout"
 	ExecutionFailedExit            ExecutionStatus = "failed_exit"
+	ExecutionFailedOutputLimit     ExecutionStatus = "failed_output_limit"
 	ExecutionFailedParse           ExecutionStatus = "failed_parse"
 	ExecutionCancelled             ExecutionStatus = "cancelled"
 	ExecutionBlockedDependency     ExecutionStatus = "blocked_dependency"
@@ -342,7 +343,7 @@ func validRelationType(value RelationType) bool {
 func validExecutionStatus(value ExecutionStatus) bool {
 	switch value {
 	case ExecutionCompleted, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope,
-		ExecutionFailedStart, ExecutionFailedTimeout, ExecutionFailedExit, ExecutionFailedParse,
+		ExecutionFailedStart, ExecutionFailedTimeout, ExecutionFailedExit, ExecutionFailedOutputLimit, ExecutionFailedParse,
 		ExecutionCancelled, ExecutionBlockedDependency:
 		return true
 	default:

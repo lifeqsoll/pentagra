@@ -144,3 +144,14 @@ func TestJSONRejectsInvalidAssetConfidenceAndIncompleteExecution(t *testing.T) {
 		})
 	}
 }
+
+func TestJSONAcceptsOutputLimitExecutionStatus(t *testing.T) {
+	input := sampleReport()
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-1", ModuleID: "http-analysis", Status: ExecutionFailedOutputLimit,
+		Reason: "tool output exceeded the configured byte limit",
+	}}
+	if err := WriteJSON(&bytes.Buffer{}, input); err != nil {
+		t.Fatalf("WriteJSON() rejected output-limit status: %v", err)
+	}
+}
