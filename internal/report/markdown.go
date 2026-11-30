@@ -14,7 +14,7 @@ var requiredSections = []string{
 	"Network Findings", "Web Findings", "API Findings", "Proxy / VPN Findings", "Database Findings",
 	"PostgreSQL Findings", "Identity Findings", "Configuration Findings", "Vulnerability Assessment",
 	"Risk Classification", "Evidence", "Recommendations", "Remediation Roadmap", "Retest Results",
-	"Tool Versions", "Appendix",
+	"Tool Versions", "Module Execution", "Relationships", "Appendix",
 }
 
 func WriteMarkdown(w io.Writer, report Report) error {
@@ -75,6 +75,10 @@ func WriteMarkdown(w io.Writer, report Report) error {
 			writeRetest(&out, safe.RetestResults)
 		case "Tool Versions":
 			writeToolVersions(&out, safe.ToolVersions)
+		case "Module Execution":
+			writeModuleExecutions(&out, safe.ModuleExecutions)
+		case "Relationships":
+			writeRelations(&out, safe.Relations)
 		case "Appendix":
 			writeListOrEmpty(&out, safe.Appendix, "No appendix items recorded.")
 		}
@@ -109,13 +113,13 @@ func writeAssets(out *strings.Builder, assets []Asset) {
 		out.WriteString("No assets recorded.\n\n")
 		return
 	}
-	out.WriteString("| Type | Name | Address | Services |\n|---|---|---|---|\n")
+	out.WriteString("| Type | Name | Address | Services | Source | Confidence | Evidence |\n|---|---|---|---|---|---:|---|\n")
 	for _, asset := range assets {
 		services := make([]string, 0, len(asset.Services))
 		for _, service := range asset.Services {
 			services = append(services, fmt.Sprintf("%d/%s %s", service.Port, service.Protocol, service.Name))
 		}
-		fmt.Fprintf(out, "| %s | %s | %s | %s |\n", escapeMarkdown(asset.Type), escapeMarkdown(asset.Name), escapeMarkdown(asset.Address), escapeMarkdown(strings.Join(services, ", ")))
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(asset.Type), escapeMarkdown(asset.Name), escapeMarkdown(asset.Address), escapeMarkdown(strings.Join(services, ", ")), escapeMarkdown(asset.Source), confidenceText(asset.Confidence), escapeMarkdown(strings.Join(asset.EvidenceIDs, ", ")))
 	}
 	out.WriteString("\n")
 }
@@ -135,6 +139,19 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 		if finding.Description != "" {
 			fmt.Fprintf(out, "%s\n\n", escapeMarkdown(finding.Description))
 		}
+		if finding.Rationale != "" {
+			fmt.Fprintf(out, "Why it matters: %s\n\n", escapeMarkdown(finding.Rationale))
+		}
+		if finding.SourceTool != "" {
+			fmt.Fprintf(out, "Source: %s\n\n", escapeMarkdown(finding.SourceTool))
+		}
+		evidenceIDs := append([]string(nil), finding.EvidenceIDs...)
+		if finding.EvidenceID != "" {
+			evidenceIDs = append(evidenceIDs, finding.EvidenceID)
+		}
+		if len(evidenceIDs) > 0 {
+			fmt.Fprintf(out, "Evidence IDs: %s\n\n", escapeMarkdown(strings.Join(uniqueStrings(evidenceIDs), ", ")))
+		}
 		if finding.Impact != "" {
 			fmt.Fprintf(out, "Impact: %s\n\n", escapeMarkdown(finding.Impact))
 		}
@@ -142,6 +159,58 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 			fmt.Fprintf(out, "Remediation: %s\n\n", escapeMarkdown(finding.Remediation))
 		}
 	}
+}
+
+func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
+	if len(executions) == 0 {
+		out.WriteString("No module execution statuses recorded.\n\n")
+		return
+	}
+	out.WriteString("| Module | Tool | Status | Exit | Duration | Reason |\n|---|---|---|---:|---:|---|\n")
+	for _, execution := range executions {
+		exitCode := ""
+		if execution.ExitCode != nil {
+			exitCode = fmt.Sprint(*execution.ExitCode)
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %d ms | %s |\n",
+			escapeMarkdown(execution.ModuleID), escapeMarkdown(execution.ToolID), escapeMarkdown(string(execution.Status)),
+			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(execution.Reason))
+	}
+	out.WriteString("\n")
+}
+
+func writeRelations(out *strings.Builder, relations []Relation) {
+	if len(relations) == 0 {
+		out.WriteString("No relationships recorded.\n\n")
+		return
+	}
+	out.WriteString("| ID | From | Relation | To | Source | Confidence | Evidence |\n|---|---|---|---|---|---:|---|\n")
+	for _, relation := range relations {
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			escapeMarkdown(relation.ID), escapeMarkdown(relation.FromID), escapeMarkdown(string(relation.Type)), escapeMarkdown(relation.ToID),
+			escapeMarkdown(relation.Source), confidenceText(relation.Confidence), escapeMarkdown(strings.Join(relation.EvidenceIDs, ", ")))
+	}
+	out.WriteString("\n")
+}
+
+func confidenceText(confidence float64) string {
+	if confidence == 0 {
+		return "unknown"
+	}
+	return fmt.Sprintf("%.0f%%", confidence*100)
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 func findingsFor(findings []Finding, categories ...string) []Finding {

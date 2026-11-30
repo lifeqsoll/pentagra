@@ -41,6 +41,28 @@ func TestMarkdownEscapesEvidence(t *testing.T) {
 	}
 }
 
+func TestMarkdownShowsProvenanceRelationsAndModuleFailures(t *testing.T) {
+	input := sampleReport()
+	input.Relations = []Relation{{
+		ID: "relation-1", FromID: "asset-1", ToID: "finding-1", Type: RelationExposes,
+		Source: "nmap", Confidence: 0.9, EvidenceIDs: []string{"evidence-1"},
+	}}
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-1", ModuleID: "network-inventory", ToolID: "nmap", Status: ExecutionFailedExit,
+		Reason: "nmap returned exit code 2", StartedAt: testTime(), CompletedAt: testTime().Add(time.Second),
+	}}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown() error = %v", err)
+	}
+	got := output.String()
+	for _, value := range []string{"## Module Execution", "## Relationships", "nmap", "failed\\_exit", "exit code 2", "The response omitted a security header", "relation\\-1"} {
+		if !strings.Contains(got, value) {
+			t.Errorf("Markdown report omitted %q: %s", value, got)
+		}
+	}
+}
+
 func TestEmptyReportContainsNoFabricatedFinding(t *testing.T) {
 	var output bytes.Buffer
 	report := Report{GeneratedAt: sampleReport().GeneratedAt}
@@ -63,8 +85,8 @@ func sampleReport() Report {
 		GeneratedAt:        testTime(),
 		Scope:              AuditScope{Engagement: "lab", Targets: []string{"example.org"}},
 		Methodology:        []string{"Passive DNS", "TLS handshake authorized on port 443"},
-		Assets:             []Asset{{ID: "asset-1", Type: "website", Name: "Example", Address: "example.org", Services: []Service{{Port: 443, Protocol: "tcp", Name: "https"}}}},
-		Findings:           []Finding{{ID: "finding-1", Title: "Missing header", Category: "web", Severity: "low", Asset: "example.org", Confidence: 0.9, Status: "open"}},
+		Assets:             []Asset{{ID: "asset-1", Type: "website", Name: "Example", Address: "example.org", Source: "http-analysis", Confidence: 0.9, EvidenceIDs: []string{"evidence-1"}, Services: []Service{{Port: 443, Protocol: "tcp", Name: "https"}}}},
+		Findings:           []Finding{{ID: "finding-1", Title: "Missing header", Category: "web", Severity: "low", Asset: "example.org", SourceTool: "http-analysis", Rationale: "The response omitted a security header.", EvidenceID: "evidence-1", EvidenceIDs: []string{"evidence-1"}, Confidence: 0.9, Status: "open"}},
 		Evidence:           []Evidence{{ID: "evidence-1", Kind: "http-metadata", SourceTool: "penta", Content: "server: example", Summary: "HTTP response headers", CollectedAt: testTime()}},
 		Recommendations:    []string{"Review the response security headers."},
 		RemediationRoadmap: []RoadmapItem{{Priority: "low", Action: "Add the header after compatibility review."}},

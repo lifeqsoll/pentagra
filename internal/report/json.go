@@ -52,11 +52,16 @@ func sanitize(report Report) Report {
 		asset.Name = security.Redact(asset.Name)
 		asset.Address = security.Redact(asset.Address)
 		asset.Description = security.Redact(asset.Description)
+		asset.Source = security.Redact(asset.Source)
+		asset.EvidenceIDs = redactStrings(asset.EvidenceIDs)
 		asset.Services = append([]Service(nil), asset.Services...)
 		for j := range asset.Services {
+			asset.Services[j].ID = security.Redact(asset.Services[j].ID)
 			asset.Services[j].Protocol = security.Redact(asset.Services[j].Protocol)
 			asset.Services[j].Name = security.Redact(asset.Services[j].Name)
 			asset.Services[j].Version = security.Redact(asset.Services[j].Version)
+			asset.Services[j].Source = security.Redact(asset.Services[j].Source)
+			asset.Services[j].EvidenceIDs = redactStrings(asset.Services[j].EvidenceIDs)
 		}
 		asset.Metadata = security.RedactMap(asset.Metadata)
 	}
@@ -66,6 +71,7 @@ func sanitize(report Report) Report {
 		finding.ID = security.Redact(finding.ID)
 		finding.Title = security.Redact(finding.Title)
 		finding.Description = security.Redact(finding.Description)
+		finding.Rationale = security.Redact(finding.Rationale)
 		finding.Category = security.Redact(finding.Category)
 		finding.Severity = security.Redact(finding.Severity)
 		finding.CWE = security.Redact(finding.CWE)
@@ -73,6 +79,7 @@ func sanitize(report Report) Report {
 		finding.Asset = security.Redact(finding.Asset)
 		finding.Service = security.Redact(finding.Service)
 		finding.EvidenceID = security.Redact(finding.EvidenceID)
+		finding.EvidenceIDs = redactStrings(finding.EvidenceIDs)
 		finding.SourceTool = security.Redact(finding.SourceTool)
 		finding.Reproducibility = security.Redact(finding.Reproducibility)
 		finding.Impact = security.Redact(finding.Impact)
@@ -81,6 +88,29 @@ func sanitize(report Report) Report {
 		finding.FirstSeen = security.Redact(finding.FirstSeen)
 		finding.LastSeen = security.Redact(finding.LastSeen)
 		finding.Status = security.Redact(finding.Status)
+	}
+	report.Relations = append([]Relation(nil), report.Relations...)
+	for i := range report.Relations {
+		relation := &report.Relations[i]
+		relation.ID = security.Redact(relation.ID)
+		relation.FromID = security.Redact(relation.FromID)
+		relation.ToID = security.Redact(relation.ToID)
+		relation.Type = RelationType(security.Redact(string(relation.Type)))
+		relation.Source = security.Redact(relation.Source)
+		relation.EvidenceIDs = redactStrings(relation.EvidenceIDs)
+	}
+	report.ModuleExecutions = append([]ModuleExecution(nil), report.ModuleExecutions...)
+	for i := range report.ModuleExecutions {
+		execution := &report.ModuleExecutions[i]
+		execution.ID = security.Redact(execution.ID)
+		execution.ModuleID = security.Redact(execution.ModuleID)
+		execution.ToolID = security.Redact(execution.ToolID)
+		execution.Status = ExecutionStatus(security.Redact(string(execution.Status)))
+		execution.Reason = security.Redact(execution.Reason)
+		if execution.ExitCode != nil {
+			code := *execution.ExitCode
+			execution.ExitCode = &code
+		}
 	}
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
