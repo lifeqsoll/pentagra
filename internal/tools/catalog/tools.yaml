@@ -1,0 +1,593 @@
+tools:
+  - id: dig
+    name: Dig
+    category: dns
+    description: DNS query utility from BIND.
+    executable: dig
+    version_args: [-v]
+    version_marker: DiG
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, network, server, enterprise]
+    estimated_size_bytes: 20971520
+    project_url: https://www.isc.org/bind/
+
+  - id: whois
+    name: WHOIS
+    category: dns
+    description: WHOIS client for registration metadata.
+    executable: whois
+    version_args: [--version]
+    version_marker: whois
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, network, enterprise]
+    estimated_size_bytes: 10485760
+    project_url: https://www.gnu.org/software/inetutils/
+
+  - id: dnsx
+    name: dnsx
+    category: dns
+    description: DNS toolkit for authorized metadata collection.
+    executable: dnsx
+    version_args: [-version]
+    version_marker: dnsx
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, network, server, enterprise]
+    estimated_size_bytes: 41943040
+    project_url: https://github.com/projectdiscovery/dnsx
+    warning: Some features may use external data sources.
+
+  - id: subfinder
+    name: Subfinder
+    category: dns
+    description: Passive subdomain discovery using configured public sources.
+    executable: subfinder
+    version_args: [-version]
+    version_marker: subfinder
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [core, web, full]
+    profiles: [web, network, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://github.com/projectdiscovery/subfinder
+    warning: Some data sources require separate API credentials.
+    go_source:
+      module: github.com/projectdiscovery/subfinder/v2/cmd/subfinder
+      version: v2.17.0
+      minimum_go: 1.26.10
+
+  - id: amass
+    name: OWASP Amass
+    category: dns
+    description: Attack surface mapping and asset discovery utility.
+    executable: amass
+    version_args: [version]
+    version_marker: Amass
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, network, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://github.com/owasp-amass/amass
+    warning: Some data sources require separate API credentials.
+
+  - id: arp-scan
+    name: arp-scan
+    category: network
+    description: Local link-layer host discovery utility.
+    executable: arp-scan
+    version_args: [--version]
+    version_marker: arp-scan
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, enterprise]
+    estimated_size_bytes: 20971520
+    project_url: https://github.com/royhills/arp-scan
+    warning: Requires local network access and may require elevated capabilities.
+
+  - id: nmap
+    name: Nmap
+    category: network
+    description: Network discovery and service inventory utility.
+    executable: nmap
+    version_args: [--version]
+    version_marker: Nmap version
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, server, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://nmap.org/
+    warning: Active probes must still pass PENTA scope and confirmation checks.
+
+  - id: netcat
+    name: Netcat
+    category: network
+    description: TCP and UDP connection utility.
+    executable: nc
+    version_args: []
+    version_marker: ''
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, server, enterprise]
+    estimated_size_bytes: 10485760
+    project_url: https://nmap.org/ncat/
+    warning: Variants differ; PENTA detects presence without claiming feature compatibility.
+
+  - id: bettercap
+    name: Bettercap
+    category: network
+    description: Network security and traffic analysis toolkit.
+    executable: bettercap
+    version_args: [-version]
+    version_marker: bettercap
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, wireless, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://www.bettercap.org/
+    warning: Requires explicit authorization and may need elevated network capabilities.
+
+  - id: wireshark
+    name: Wireshark
+    category: network
+    description: Graphical packet analysis application.
+    executable: wireshark
+    version_args: [--version]
+    version_marker: Wireshark
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, wireless, enterprise]
+    estimated_size_bytes: 209715200
+    project_url: https://www.wireshark.org/
+
+  - id: tshark
+    name: TShark
+    category: network
+    description: Command-line packet analysis utility from Wireshark.
+    executable: tshark
+    version_args: [--version]
+    version_marker: TShark
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, wireless, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://www.wireshark.org/docs/man-pages/tshark.html
+
+  - id: httpx
+    name: ProjectDiscovery httpx
+    category: web
+    description: HTTP metadata and service probing utility.
+    executable: httpx
+    version_args: [-version]
+    version_marker: httpx
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [core, web, full]
+    profiles: [web, network, enterprise]
+    estimated_size_bytes: 83886080
+    project_url: https://github.com/projectdiscovery/httpx
+    go_source:
+      module: github.com/projectdiscovery/httpx/cmd/httpx
+      version: v1.12.0
+      minimum_go: 1.26.10
+
+  - id: katana
+    name: Katana
+    category: web
+    description: Web crawling utility for explicitly authorized targets.
+    executable: katana
+    version_args: [-version]
+    version_marker: katana
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, enterprise]
+    estimated_size_bytes: 83886080
+    project_url: https://github.com/projectdiscovery/katana
+    warning: Crawling is disabled until a PENTA module implements scoped request handling.
+
+  - id: gobuster
+    name: Gobuster
+    category: web
+    description: Web content discovery utility.
+    executable: gobuster
+    version_args: [version]
+    version_marker: gobuster
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://github.com/OJ/gobuster
+
+  - id: whatweb
+    name: WhatWeb
+    category: web
+    description: Web technology fingerprinting utility.
+    executable: whatweb
+    version_args: [--version]
+    version_marker: WhatWeb
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://github.com/urbanadventurer/WhatWeb
+
+  - id: zap
+    name: OWASP ZAP
+    category: web
+    description: Web application security testing platform.
+    executable: zaproxy
+    version_args: [-version]
+    version_marker: ZAP
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, enterprise]
+    estimated_size_bytes: 536870912
+    project_url: https://www.zaproxy.org/
+    warning: Requires a Java runtime; authenticated or active testing requires separate scope authorization.
+
+  - id: nuclei
+    name: Nuclei
+    category: vulnerability
+    description: Template-based vulnerability assessment utility.
+    executable: nuclei
+    version_args: [-version]
+    version_marker: Nuclei Engine Version
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, network, server, cloud, enterprise]
+    estimated_size_bytes: 125829120
+    project_url: https://github.com/projectdiscovery/nuclei
+    warning: Templates can perform network requests; PENTA does not invoke this tool until a scoped module is implemented.
+    go_source:
+      module: github.com/projectdiscovery/nuclei/v3/cmd/nuclei
+      version: v3.11.1
+      minimum_go: 1.27.3
+
+  - id: testssl
+    name: testssl.sh
+    category: web
+    description: TLS configuration audit script.
+    executable: testssl.sh
+    version_args: [--version]
+    version_marker: testssl.sh
+    supported_os: [linux, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, server, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://testssl.sh/
+
+  - id: greenbone
+    name: Greenbone / OpenVAS
+    category: vulnerability
+    description: Vulnerability management platform client.
+    executable: gvm-cli
+    version_args: [--version]
+    version_marker: gvm-cli
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [network, server, enterprise]
+    estimated_size_bytes: 536870912
+    project_url: https://www.greenbone.net/
+    warning: Requires Greenbone services and may need substantial disk, memory, and setup.
+
+  - id: trivy
+    name: Trivy
+    category: vulnerability
+    description: Vulnerability and configuration scanner for containers and software artifacts.
+    executable: trivy
+    version_args: [--version]
+    version_marker: "Version:"
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [server, cloud, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://trivy.dev/
+
+  - id: lynis
+    name: Lynis
+    category: vulnerability
+    description: Local Unix and Linux security audit utility.
+    executable: lynis
+    version_args: [--version]
+    version_marker: Lynis
+    supported_os: [linux, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [server, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://cisofy.com/lynis/
+
+  - id: nikto
+    name: Nikto
+    category: vulnerability
+    description: Web server assessment utility.
+    executable: nikto
+    version_args: [-Version]
+    version_marker: Nikto
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [web, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://github.com/sullo/nikto
+
+  - id: xray-core
+    name: Xray-core
+    category: proxy_vpn
+    description: Proxy protocol core for authorized configuration and inventory checks.
+    executable: xray
+    version_args: [version]
+    version_marker: Xray
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://github.com/XTLS/Xray-core
+
+  - id: sing-box
+    name: sing-box
+    category: proxy_vpn
+    description: Universal proxy platform.
+    executable: sing-box
+    version_args: [version]
+    version_marker: sing-box
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://sing-box.sagernet.org/
+
+  - id: hysteria
+    name: Hysteria
+    category: proxy_vpn
+    description: Hysteria proxy and tunnel utility.
+    executable: hysteria
+    version_args: [version]
+    version_marker: Hysteria
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://v2.hysteria.network/
+
+  - id: wireguard-tools
+    name: WireGuard Tools
+    category: proxy_vpn
+    description: WireGuard command-line tools for local configuration inventory.
+    executable: wg
+    version_args: [--version]
+    version_marker: wireguard-tools
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, server, enterprise]
+    estimated_size_bytes: 20971520
+    project_url: https://www.wireguard.com/
+    warning: PENTA does not read private keys or mutate interfaces.
+
+  - id: amneziawg-tools
+    name: AmneziaWG Tools
+    category: proxy_vpn
+    description: AmneziaWG command-line tools for local configuration inventory.
+    executable: awg
+    version_args: [--version]
+    version_marker: awg
+    supported_os: [linux, windows]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, server, enterprise]
+    estimated_size_bytes: 20971520
+    project_url: https://github.com/amnezia-vpn/amneziawg-tools
+    warning: PENTA does not read private keys or mutate interfaces.
+
+  - id: openvpn-tools
+    name: OpenVPN Tools
+    category: proxy_vpn
+    description: OpenVPN client and configuration utilities.
+    executable: openvpn
+    version_args: [--version]
+    version_marker: OpenVPN
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [proxy, server, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://openvpn.net/
+    warning: PENTA does not alter VPN interfaces or credentials.
+
+  - id: postgres-client
+    name: PostgreSQL Client
+    category: database
+    description: PostgreSQL client used by future read-only inventory modules.
+    executable: psql
+    version_args: [--version]
+    version_marker: psql
+    supported_os: [linux, windows, darwin, freebsd]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [database, server, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://www.postgresql.org/
+
+  - id: mysql-client
+    name: MySQL Client
+    category: database
+    description: MySQL command-line client.
+    executable: mysql
+    version_args: [--version]
+    version_marker: mysql
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [database, server, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://www.mysql.com/
+
+  - id: redis-cli
+    name: Redis CLI
+    category: database
+    description: Redis command-line client.
+    executable: redis-cli
+    version_args: [--version]
+    version_marker: redis-cli
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [database, server, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://redis.io/
+
+  - id: mongodb-tools
+    name: MongoDB Database Tools
+    category: database
+    description: MongoDB shell and database utilities.
+    executable: mongosh
+    version_args: [--version]
+    version_marker: mongosh
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [database, server, enterprise]
+    estimated_size_bytes: 157286400
+    project_url: https://www.mongodb.com/try/download/shell
+
+  - id: bloodhound-ce
+    name: BloodHound CE
+    category: identity
+    description: Active Directory relationship analysis platform client.
+    executable: bloodhound-cli
+    version_args: [version]
+    version_marker: bloodhound
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [enterprise]
+    estimated_size_bytes: 536870912
+    project_url: https://github.com/SpecterOps/BloodHound
+    warning: Requires a separately managed BloodHound CE service and database.
+
+  - id: pingcastle
+    name: PingCastle
+    category: identity
+    description: Windows Active Directory security assessment utility.
+    executable: PingCastle.exe
+    version_args: [--version]
+    version_marker: PingCastle
+    supported_os: [windows]
+    supported_arch: [amd64]
+    presets: [full]
+    profiles: [enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://www.pingcastle.com/
+    warning: Windows-only utility; use only with explicit domain authorization.
+
+  - id: purple-knight
+    name: Purple Knight
+    category: identity
+    description: Active Directory and Entra ID assessment utility.
+    executable: PurpleKnight.exe
+    version_args: []
+    version_marker: ''
+    supported_os: [windows]
+    supported_arch: [amd64]
+    presets: [full]
+    profiles: [enterprise]
+    estimated_size_bytes: 536870912
+    project_url: https://www.semperis.com/purple-knight/
+    warning: Requires a separate license and Windows host.
+
+  - id: prowler
+    name: Prowler
+    category: cloud
+    description: Cloud security posture assessment utility.
+    executable: prowler
+    version_args: [--version]
+    version_marker: Prowler
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [cloud, enterprise]
+    estimated_size_bytes: 209715200
+    project_url: https://github.com/prowler-cloud/prowler
+    warning: Cloud checks require explicit account configuration and authorization.
+
+  - id: kube-bench
+    name: kube-bench
+    category: cloud
+    description: Kubernetes CIS benchmark utility.
+    executable: kube-bench
+    version_args: [version]
+    version_marker: kube-bench
+    supported_os: [linux]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [cloud, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://github.com/aquasecurity/kube-bench
+    warning: Kubernetes configuration checks require an explicitly authorized cluster.
+
+  - id: checkov
+    name: Checkov
+    category: cloud
+    description: Infrastructure-as-code static analysis utility.
+    executable: checkov
+    version_args: [--version]
+    version_marker: Checkov
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [cloud, enterprise]
+    estimated_size_bytes: 209715200
+    project_url: https://github.com/bridgecrewio/checkov
+
+  - id: kismet
+    name: Kismet
+    category: wireless
+    description: Wireless network discovery and monitoring utility.
+    executable: kismet
+    version_args: [--version]
+    version_marker: Kismet
+    supported_os: [linux, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [wireless, network, enterprise]
+    estimated_size_bytes: 104857600
+    project_url: https://www.kismetwireless.net/
+    warning: Requires compatible wireless hardware and explicit local authorization.
+
+  - id: aircrack-ng
+    name: Aircrack-ng
+    category: wireless
+    description: Wireless security testing toolkit.
+    executable: aircrack-ng
+    version_args: [--help]
+    version_marker: Aircrack-ng
+    supported_os: [linux, windows, darwin]
+    supported_arch: [amd64, arm64]
+    presets: [full]
+    profiles: [wireless, enterprise]
+    estimated_size_bytes: 52428800
+    project_url: https://www.aircrack-ng.org/
+    warning: PENTA does not run capture, injection, or credential-recovery actions.
