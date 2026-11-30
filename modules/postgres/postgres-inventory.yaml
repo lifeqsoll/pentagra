@@ -1,0 +1,22 @@
+id: postgres-inventory
+version: 0.1.0
+description: Inventory PostgreSQL service metadata using authorized read-only access.
+status: planned
+dependencies: [dns-inventory]
+applicable_profiles: [postgresql]
+required_tools: [postgres-client]
+permissions: [network:connect, database:read-only, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 10s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    server_metadata: {type: object}

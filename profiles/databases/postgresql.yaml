@@ -1,0 +1,9 @@
+id: postgresql
+name: PostgreSQL
+description: Read-only PostgreSQL service and configuration inventory.
+category: databases
+status: planned
+modules:
+  - dns-inventory
+  - postgres-inventory
+tags: [database, postgresql]

@@ -1,0 +1,10 @@
+id: https-landing
+name: HTTPS Landing
+description: Read-only inventory of a website delivered over HTTPS.
+category: web
+status: planned
+modules:
+  - dns-inventory
+  - tls-audit
+  - http-analysis
+tags: [web, tls, external]

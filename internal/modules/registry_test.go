@@ -1,0 +1,88 @@
+package modules
+
+import (
+	"reflect"
+	"testing"
+	"testing/fstest"
+
+	builtinmodules "penta/modules"
+)
+
+func TestModuleResolveOrdersDependencies(t *testing.T) {
+	files := fstest.MapFS{
+		"dns.yaml":  {Data: []byte(moduleYAML("dns-inventory", "passive", "", "low"))},
+		"tls.yaml":  {Data: []byte(moduleYAML("tls-audit", "active", "dns-inventory", "low"))},
+		"http.yaml": {Data: []byte(moduleYAML("http-analysis", "active", "tls-audit", "medium"))},
+	}
+	registry, err := LoadFS(files)
+	if err != nil {
+		t.Fatalf("LoadFS() error = %v", err)
+	}
+	resolved, err := registry.Resolve([]string{"http-analysis"})
+	if err != nil {
+		t.Fatalf("Resolve() error = %v", err)
+	}
+	var got []string
+	for _, module := range resolved {
+		got = append(got, module.ID)
+	}
+	want := []string{"dns-inventory", "tls-audit", "http-analysis"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Resolve() IDs = %v, want %v", got, want)
+	}
+}
+
+func TestModuleResolveRejectsMissingDependency(t *testing.T) {
+	files := fstest.MapFS{"tls.yaml": {Data: []byte(moduleYAML("tls-audit", "active", "missing-module", "low"))}}
+	registry, err := LoadFS(files)
+	if err != nil {
+		t.Fatalf("LoadFS() error = %v", err)
+	}
+	if _, err := registry.Resolve([]string{"tls-audit"}); err == nil {
+		t.Fatal("Resolve() accepted a missing dependency")
+	}
+}
+
+func TestModuleResolveRejectsCycle(t *testing.T) {
+	files := fstest.MapFS{
+		"a.yaml": {Data: []byte(moduleYAML("module-a", "active", "module-b", "low"))},
+		"b.yaml": {Data: []byte(moduleYAML("module-b", "active", "module-a", "low"))},
+	}
+	registry, err := LoadFS(files)
+	if err != nil {
+		t.Fatalf("LoadFS() error = %v", err)
+	}
+	if _, err := registry.Resolve([]string{"module-a"}); err == nil {
+		t.Fatal("Resolve() accepted a dependency cycle")
+	}
+}
+
+func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
+	registry, err := LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("LoadFS(builtins) error = %v", err)
+	}
+	resolved, err := registry.Resolve([]string{"http-analysis", "postgres-inventory"})
+	if err != nil {
+		t.Fatalf("Resolve(builtins) error = %v", err)
+	}
+	var ids []string
+	for _, module := range resolved {
+		ids = append(ids, module.ID)
+		if module.Status == StatusImplemented {
+			t.Errorf("built-in module %q claims implementation without a runtime", module.ID)
+		}
+	}
+	want := []string{"dns-inventory", "tls-audit", "http-analysis", "postgres-inventory"}
+	if !reflect.DeepEqual(ids, want) {
+		t.Fatalf("Resolve(builtins) IDs = %v, want %v", ids, want)
+	}
+}
+
+func moduleYAML(id, activity, dependency, risk string) string {
+	deps := "[]"
+	if dependency != "" {
+		deps = "[" + dependency + "]"
+	}
+	return "id: " + id + "\nversion: 0.1.0\ndescription: Example module.\nstatus: metadata_only\ndependencies: " + deps + "\napplicable_profiles: [https-landing]\nrequired_tools: []\npermissions: [network:passive]\nrisk_level: " + risk + "\nactivity: " + activity + "\ntimeout: 10s\nrate_limit: 5\ninput_schema: {type: object}\noutput_schema: {type: object}\n"
+}

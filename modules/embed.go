@@ -1,0 +1,8 @@
+package modules
+
+import "embed"
+
+// Builtins contains the module YAML bundled into the PENTA binary.
+//
+//go:embed dns/*.yaml postgres/*.yaml tls/*.yaml web/*.yaml
+var Builtins embed.FS

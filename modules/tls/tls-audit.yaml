@@ -1,0 +1,22 @@
+id: tls-audit
+version: 0.1.0
+description: Inspect TLS negotiation and certificate metadata on authorized endpoints.
+status: metadata_only
+dependencies: [dns-inventory]
+applicable_profiles: [https-landing]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 10s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    certificate: {type: object}

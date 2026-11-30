@@ -1,0 +1,21 @@
+id: dns-inventory
+version: 0.1.0
+description: Collect DNS answers and record provenance without active probing.
+status: metadata_only
+dependencies: []
+applicable_profiles: [https-landing, postgresql]
+required_tools: []
+permissions: [network:passive]
+risk_level: low
+activity: passive
+timeout: 10s
+rate_limit: 5
+input_schema:
+  type: object
+  required: [target]
+  properties:
+    target: {type: string}
+output_schema:
+  type: object
+  properties:
+    answers: {type: array}
