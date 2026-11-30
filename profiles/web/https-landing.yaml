@@ -1,8 +1,8 @@
 id: https-landing
 name: HTTPS Landing
-description: Read-only inventory of a website delivered over HTTPS.
+description: DNS, verified TLS certificate metadata, and bounded HTTP HEAD headers; no body or redirect following.
 category: web
-status: planned
+status: implemented
 modules:
   - dns-inventory
   - tls-audit

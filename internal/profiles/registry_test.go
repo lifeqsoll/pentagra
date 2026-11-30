@@ -4,6 +4,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"penta/internal/modules"
+	builtinmodules "penta/modules"
 	builtinprofiles "penta/profiles"
 )
 
@@ -38,6 +40,41 @@ modules: [postgres-inventory]
 	}
 }
 
+func TestImplementedProfilesResolveOnlyImplementedApplicableModules(t *testing.T) {
+	profileRegistry, err := LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleRegistry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, profile := range profileRegistry.List() {
+		if profile.Status != StatusImplemented {
+			t.Errorf("initial profile %q status = %q, want implemented", profile.ID, profile.Status)
+		}
+		resolved, err := moduleRegistry.Resolve(profile.Modules)
+		if err != nil {
+			t.Errorf("profile %q module resolution: %v", profile.ID, err)
+			continue
+		}
+		for _, module := range resolved {
+			if module.Status != modules.StatusImplemented {
+				t.Errorf("profile %q includes nonimplemented module %q", profile.ID, module.ID)
+			}
+			applicable := false
+			for _, id := range module.ApplicableProfiles {
+				if id == profile.ID {
+					applicable = true
+				}
+			}
+			if !applicable {
+				t.Errorf("module %q does not declare profile %q applicable", module.ID, profile.ID)
+			}
+		}
+	}
+}
+
 func TestProfileRegistryRejectsDuplicateAndUnknownFields(t *testing.T) {
 	t.Run("duplicate id", func(t *testing.T) {
 		files := fstest.MapFS{
@@ -62,13 +99,22 @@ func TestBuiltInProfilesLoadFromEmbeddedYAML(t *testing.T) {
 		t.Fatalf("LoadFS(builtins) error = %v", err)
 	}
 	profiles := registry.List()
-	if len(profiles) != 2 {
-		t.Fatalf("built-in profile count = %d, want 2", len(profiles))
+	if len(profiles) != 9 {
+		t.Fatalf("built-in profile count = %d, want 9 initial profiles", len(profiles))
+	}
+	want := map[string]bool{
+		"https-landing": true, "web-application": true, "rest-api": true,
+		"linux-vps": true, "dns-server": true, "postgresql": true,
+		"internal-network": true, "vpn": true, "proxy-infrastructure": true,
 	}
 	for _, profile := range profiles {
-		if profile.Status != StatusPlanned {
-			t.Errorf("built-in profile %q status = %q, want planned", profile.ID, profile.Status)
+		if !want[profile.ID] {
+			t.Errorf("unexpected built-in profile %q", profile.ID)
 		}
+		delete(want, profile.ID)
+	}
+	for id := range want {
+		t.Errorf("built-in profile %q is missing", id)
 	}
 }
 

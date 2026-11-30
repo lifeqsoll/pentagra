@@ -1,0 +1,7 @@
+id: linux-vps
+name: Linux VPS
+description: Local read-only OS, interface, kernel, and listener metadata; no process or service configuration inspection.
+category: infrastructure
+status: implemented
+modules: [linux-inventory, network-inventory]
+tags: [linux, local]

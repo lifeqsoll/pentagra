@@ -1,0 +1,7 @@
+id: web-application
+name: Web Application
+description: DNS, verified TLS certificate metadata, and bounded HTTP HEAD headers; no body, crawling, or redirect following.
+category: web
+status: implemented
+modules: [dns-inventory, tls-audit, http-analysis]
+tags: [web, application, external]

@@ -1,0 +1,7 @@
+id: internal-network
+name: Internal Network
+description: Local interface and listener inventory only; does not probe or expand any network ranges.
+category: network
+status: implemented
+modules: [linux-inventory, network-inventory]
+tags: [network, local]

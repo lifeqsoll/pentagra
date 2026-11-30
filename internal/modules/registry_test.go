@@ -62,20 +62,42 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadFS(builtins) error = %v", err)
 	}
-	resolved, err := registry.Resolve([]string{"http-analysis", "postgres-inventory"})
+	resolved, err := registry.Resolve([]string{"http-analysis"})
 	if err != nil {
 		t.Fatalf("Resolve(builtins) error = %v", err)
 	}
 	var ids []string
 	for _, module := range resolved {
 		ids = append(ids, module.ID)
-		if module.Status == StatusImplemented {
-			t.Errorf("built-in module %q claims implementation without a runtime", module.ID)
+		if module.Status != StatusImplemented {
+			t.Errorf("built-in module %q status = %q, want implemented", module.ID, module.Status)
 		}
 	}
-	want := []string{"dns-inventory", "tls-audit", "http-analysis", "postgres-inventory"}
+	want := []string{"dns-inventory", "tls-audit", "http-analysis"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Resolve(builtins) IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestPhaseFourModulesAreCatalogued(t *testing.T) {
+	registry, err := LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantStatus := map[string]Status{
+		"linux-inventory": StatusImplemented, "network-inventory": StatusImplemented,
+		"postgres-capability": StatusImplemented, "vpn-inventory": StatusImplemented,
+		"proxy-inventory": StatusImplemented,
+	}
+	for id, status := range wantStatus {
+		module, ok := registry.Get(id)
+		if !ok {
+			t.Errorf("module %q is missing", id)
+			continue
+		}
+		if module.Status != status {
+			t.Errorf("module %q status = %q, want %q", id, module.Status, status)
+		}
 	}
 }
 

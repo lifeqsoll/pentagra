@@ -1,9 +1,9 @@
 id: postgresql
 name: PostgreSQL
-description: Read-only PostgreSQL service and configuration inventory.
+description: Scoped PostgreSQL SSLRequest capability check only; no authentication, SQL, or configuration reads.
 category: databases
-status: planned
+status: implemented
 modules:
   - dns-inventory
-  - postgres-inventory
+  - postgres-capability
 tags: [database, postgresql]

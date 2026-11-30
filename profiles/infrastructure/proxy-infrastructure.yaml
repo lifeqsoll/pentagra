@@ -1,0 +1,7 @@
+id: proxy-infrastructure
+name: Proxy Infrastructure
+description: Local listener inventory with low-confidence proxy port indicators only; no panel or product identification.
+category: network
+status: implemented
+modules: [linux-inventory, network-inventory, proxy-inventory]
+tags: [proxy, local]

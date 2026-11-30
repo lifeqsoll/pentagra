@@ -82,8 +82,13 @@ func TestDuplicateObservationsDoNotInflateConfidence(t *testing.T) {
 	secondTarget := duplicate
 	secondTarget.Target = "other.example"
 	recommendations := recommendProfiles(registry, []Fingerprint{duplicate, secondTarget})
-	if len(recommendations) != 1 || recommendations[0].Confidence != 98 {
+	if len(recommendations) != 2 {
 		t.Fatalf("multiple endpoints should not make profile confidence exceed strongest evidence: %#v", recommendations)
+	}
+	for _, recommendation := range recommendations {
+		if recommendation.Confidence != 98 {
+			t.Errorf("duplicate endpoints inflated confidence for %s: %v", recommendation.ProfileID, recommendation.Confidence)
+		}
 	}
 }
 
@@ -168,11 +173,13 @@ func TestEngineRecommendsOnlyRegisteredProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Recommendations) != 1 || result.Recommendations[0].ProfileID != "https-landing" {
+	if len(result.Recommendations) != 2 || result.Recommendations[0].ProfileID != "https-landing" || result.Recommendations[1].ProfileID != "web-application" {
 		t.Fatalf("recommendations = %#v", result.Recommendations)
 	}
-	if result.Recommendations[0].Status != "planned" || result.Recommendations[0].Ready {
-		t.Fatalf("planned profile must not be presented as runnable: %#v", result.Recommendations[0])
+	for _, recommendation := range result.Recommendations {
+		if recommendation.Status != "implemented" || !recommendation.Ready {
+			t.Fatalf("implemented profile should be presented as runnable: %#v", recommendation)
+		}
 	}
 	if len(result.Fingerprints) == 0 || len(result.Evidence) == 0 {
 		t.Fatalf("real loopback HTTP evidence did not produce a fingerprint: %#v", result)

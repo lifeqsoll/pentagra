@@ -1,0 +1,7 @@
+id: vpn
+name: VPN
+description: Local listener inventory with low-confidence VPN port indicators only; no panel or product identification.
+category: network
+status: implemented
+modules: [linux-inventory, network-inventory, vpn-inventory]
+tags: [vpn, local]

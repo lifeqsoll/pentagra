@@ -1,0 +1,311 @@
+package audit
+
+import (
+	"bufio"
+	"context"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"net"
+	"net/netip"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+
+	"penta/internal/security"
+)
+
+const (
+	maxOSReleaseBytes = 16 << 10
+	maxProcTableBytes = 1 << 20
+	maxLocalRecords   = 512
+)
+
+var allowedOSReleaseKeys = map[string]struct{}{
+	"ID": {}, "VERSION_ID": {}, "PRETTY_NAME": {}, "NAME": {},
+}
+
+type InterfaceInfo struct {
+	Name      string
+	Addresses []string
+}
+
+type LinuxCollector struct {
+	FS         fs.FS
+	Interfaces func() ([]InterfaceInfo, error)
+	GOOS       string
+	GOARCH     string
+}
+
+// Collect reads only the fixed local metadata allowlist and never opens a
+// network connection. Listener entries are reduced to protocol and port.
+func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
+	goos := c.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "linux" {
+		return LocalSnapshot{}, fmt.Errorf("local Linux inventory is supported only on Linux")
+	}
+	if c.FS == nil {
+		c.FS = osRootFS{}
+	}
+	goarch := c.GOARCH
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	snapshot := LocalSnapshot{
+		OS: make(map[string]string), Architecture: security.Redact(goarch),
+		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Limitations: []string{},
+	}
+	if err := ctx.Err(); err != nil {
+		return LocalSnapshot{}, err
+	}
+	if data, err := readBounded(c.FS, "etc/os-release", maxOSReleaseBytes); err != nil {
+		snapshot.Limitations = append(snapshot.Limitations, "OS release metadata was unavailable or exceeded its size limit.")
+	} else {
+		snapshot.OS = parseOSRelease(data)
+	}
+	if err := ctx.Err(); err != nil {
+		return LocalSnapshot{}, err
+	}
+	if data, err := readBounded(c.FS, "proc/sys/kernel/osrelease", 4096); err != nil {
+		snapshot.Limitations = append(snapshot.Limitations, "Kernel release metadata was unavailable.")
+	} else {
+		snapshot.Kernel = boundedLocalValue(strings.TrimSpace(string(data)), 256)
+	}
+	if err := ctx.Err(); err != nil {
+		return LocalSnapshot{}, err
+	}
+	interfaces := c.Interfaces
+	if interfaces == nil {
+		interfaces = systemInterfaces
+	}
+	items, err := interfaces()
+	if err != nil {
+		snapshot.Limitations = append(snapshot.Limitations, "Network interface addresses were unavailable.")
+	} else {
+		snapshot.Interfaces = normalizeInterfaces(items)
+	}
+	for _, table := range []struct {
+		path     string
+		protocol string
+		tcp      bool
+	}{
+		{"proc/net/tcp", "tcp", true}, {"proc/net/tcp6", "tcp", true},
+		{"proc/net/udp", "udp", false}, {"proc/net/udp6", "udp", false},
+	} {
+		if err := ctx.Err(); err != nil {
+			return LocalSnapshot{}, err
+		}
+		data, readErr := readBounded(c.FS, table.path, maxProcTableBytes)
+		if readErr != nil {
+			snapshot.Limitations = append(snapshot.Limitations, table.protocol+" listener metadata was partially unavailable.")
+			continue
+		}
+		snapshot.Listeners = append(snapshot.Listeners, parseProcListeners(data, table.protocol, table.tcp)...)
+		if len(snapshot.Listeners) >= maxLocalRecords {
+			snapshot.Listeners = snapshot.Listeners[:maxLocalRecords]
+			snapshot.Limitations = append(snapshot.Limitations, "Listener inventory reached its record limit.")
+			break
+		}
+	}
+	snapshot.Listeners = uniqueLocalListeners(snapshot.Listeners)
+	snapshot.Limitations = uniqueLocalStrings(snapshot.Limitations)
+	return snapshot, nil
+}
+
+func parseOSRelease(data []byte) map[string]string {
+	result := make(map[string]string)
+	scanner := bufio.NewScanner(strings.NewReader(string(data)))
+	scanner.Buffer(make([]byte, 1024), maxOSReleaseBytes)
+	for scanner.Scan() {
+		key, value, found := strings.Cut(scanner.Text(), "=")
+		if !found {
+			continue
+		}
+		if _, allowed := allowedOSReleaseKeys[key]; !allowed {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && value[0] == '"' && value[len(value)-1] == '"' {
+			if decoded, err := strconv.Unquote(value); err == nil {
+				value = decoded
+			}
+		} else if len(value) >= 2 && value[0] == '\'' && value[len(value)-1] == '\'' {
+			value = value[1 : len(value)-1]
+		}
+		if value = boundedLocalValue(value, 256); value != "" {
+			result[key] = value
+		}
+	}
+	return result
+}
+
+func parseProcListeners(data []byte, protocol string, tcp bool) []LocalListener {
+	lines := strings.Split(string(data), "\n")
+	listeners := make([]LocalListener, 0)
+	for i, line := range lines {
+		if i == 0 || i > maxLocalRecords {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 4 {
+			continue
+		}
+		if tcp && fields[3] != "0A" {
+			continue
+		}
+		localAddress := fields[1]
+		colon := strings.LastIndexByte(localAddress, ':')
+		if colon < 0 || colon+1 >= len(localAddress) {
+			continue
+		}
+		portBytes, err := hex.DecodeString(localAddress[colon+1:])
+		if err != nil || len(portBytes) != 2 {
+			continue
+		}
+		port := int(portBytes[0])<<8 | int(portBytes[1])
+		if port < 1 || port > 65535 {
+			continue
+		}
+		listeners = append(listeners, LocalListener{Protocol: protocol, Port: port})
+	}
+	return listeners
+}
+
+func normalizeInterfaces(items []InterfaceInfo) []LocalInterface {
+	result := make([]LocalInterface, 0, min(len(items), 64))
+	for _, item := range items {
+		if len(result) >= 64 {
+			break
+		}
+		name := boundedLocalValue(item.Name, 64)
+		if name == "" {
+			continue
+		}
+		addresses := make([]string, 0, min(len(item.Addresses), 32))
+		for _, raw := range item.Addresses {
+			if len(addresses) >= 32 {
+				break
+			}
+			prefix, err := netip.ParsePrefix(strings.TrimSpace(raw))
+			if err != nil {
+				if address, addrErr := netip.ParseAddr(strings.TrimSpace(raw)); addrErr == nil {
+					addresses = append(addresses, address.Unmap().String())
+				}
+				continue
+			}
+			addresses = append(addresses, prefix.String())
+		}
+		sort.Strings(addresses)
+		result = append(result, LocalInterface{Name: name, Addresses: uniqueLocalStrings(addresses)})
+	}
+	sort.Slice(result, func(i, j int) bool { return result[i].Name < result[j].Name })
+	return result
+}
+
+func uniqueLocalListeners(input []LocalListener) []LocalListener {
+	sort.Slice(input, func(i, j int) bool {
+		if input[i].Protocol == input[j].Protocol {
+			return input[i].Port < input[j].Port
+		}
+		return input[i].Protocol < input[j].Protocol
+	})
+	result := input[:0]
+	for _, item := range input {
+		if len(result) == 0 || result[len(result)-1] != item {
+			result = append(result, item)
+		}
+	}
+	return result
+}
+
+func uniqueLocalStrings(input []string) []string {
+	sort.Strings(input)
+	result := input[:0]
+	for _, value := range input {
+		if value == "" || len(result) > 0 && result[len(result)-1] == value {
+			continue
+		}
+		result = append(result, value)
+	}
+	return result
+}
+
+func boundedLocalValue(value string, limit int) string {
+	value = security.Redact(strings.TrimSpace(value))
+	if len(value) > limit {
+		value = value[:limit]
+	}
+	return value
+}
+
+func readBounded(source fs.FS, name string, limit int64) ([]byte, error) {
+	file, err := source.Open(name)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("source exceeds bounded read limit")
+	}
+	return data, nil
+}
+
+type osRootFS struct{}
+
+func (osRootFS) Open(name string) (fs.File, error) {
+	return os.Open("/" + strings.TrimPrefix(name, "/"))
+}
+
+func systemInterfaces() ([]InterfaceInfo, error) {
+	interfaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	result := make([]InterfaceInfo, 0, len(interfaces))
+	for _, iface := range interfaces {
+		addresses, addressErr := iface.Addrs()
+		if addressErr != nil {
+			continue
+		}
+		item := InterfaceInfo{Name: iface.Name, Addresses: make([]string, 0, len(addresses))}
+		for _, address := range addresses {
+			item.Addresses = append(item.Addresses, address.String())
+		}
+		result = append(result, item)
+	}
+	return result, nil
+}
+
+func localIndicatorPorts(profileID string, listeners []LocalListener) []int {
+	var candidates map[int]struct{}
+	switch profileID {
+	case "vpn":
+		candidates = map[int]struct{}{500: {}, 4500: {}, 1194: {}, 51820: {}}
+	case "proxy-infrastructure":
+		candidates = map[int]struct{}{1080: {}, 3128: {}, 8118: {}, 8080: {}, 8888: {}}
+	default:
+		return nil
+	}
+	seen := make(map[int]struct{})
+	for _, listener := range listeners {
+		if _, ok := candidates[listener.Port]; ok {
+			seen[listener.Port] = struct{}{}
+		}
+	}
+	ports := make([]int, 0, len(seen))
+	for port := range seen {
+		ports = append(ports, port)
+	}
+	sort.Ints(ports)
+	return ports
+}

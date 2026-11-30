@@ -1,9 +1,9 @@
 id: dns-inventory
 version: 0.1.0
 description: Collect DNS answers and record provenance without active probing.
-status: metadata_only
+status: implemented
 dependencies: []
-applicable_profiles: [https-landing, postgresql]
+applicable_profiles: [https-landing, web-application, rest-api, dns-server, postgresql]
 required_tools: []
 permissions: [network:passive]
 risk_level: low

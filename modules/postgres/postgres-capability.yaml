@@ -1,0 +1,22 @@
+id: postgres-capability
+version: 0.1.0
+description: Send one scoped PostgreSQL SSLRequest and record the one-byte TLS capability response without authentication or SQL.
+status: implemented
+dependencies: []
+applicable_profiles: [postgresql]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 3s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    tls_capability: {type: string, enum: [supported, unsupported, unknown]}

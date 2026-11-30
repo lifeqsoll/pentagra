@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,8 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"penta/internal/audit"
+	"penta/internal/report"
 	toolmanager "penta/internal/tools"
 	"testing/fstest"
 )
@@ -54,8 +57,8 @@ func TestProfilesCommandListsRegistry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("profiles list: %v", err)
 	}
-	if !strings.Contains(output, "https-landing") || !strings.Contains(output, "planned") {
-		t.Fatalf("profiles output should show built-in planned metadata: %q", output)
+	if !strings.Contains(output, "https-landing") || !strings.Contains(output, "implemented") || !strings.Contains(output, "proxy-infrastructure") {
+		t.Fatalf("profiles output should show the runnable initial profile catalog: %q", output)
 	}
 }
 
@@ -73,6 +76,13 @@ func TestDoctorReportsCoreStatus(t *testing.T) {
 
 type appToolRunner struct {
 	output []byte
+}
+
+type appLocalInventory struct{ calls int }
+
+func (collector *appLocalInventory) Collect(context.Context) (audit.LocalSnapshot, error) {
+	collector.calls++
+	return audit.LocalSnapshot{Kernel: "test-kernel"}, nil
 }
 
 func (runner appToolRunner) Run(_ context.Context, _ string, args []string, _ []string, _ string) ([]byte, error) {
@@ -300,10 +310,158 @@ func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	}
 }
 
-func TestUnavailableScanCommandExplainsPhase(t *testing.T) {
-	output, err := runCommand(t, "scan", "-p", "https-landing")
-	if err == nil || !strings.Contains(err.Error(), "Phase 6") || !strings.Contains(err.Error(), "not available yet") {
-		t.Fatalf("scan should fail with a phase-specific message, output=%q err=%v", output, err)
+func TestScanRequiresScopeAndAcknowledgmentBeforeCollection(t *testing.T) {
+	if output, err := runCommand(t, "scan", "-p", "https-landing", "-t", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("scan without scope should fail before collection, output=%q err=%v", output, err)
+	}
+	if output, err := runCommand(t, "scan", "-p", "https-landing", "-t", "127.0.0.1", "--scope", "missing.yaml"); err == nil || !strings.Contains(err.Error(), "--ack-authorized") {
+		t.Fatalf("scan without acknowledgment should fail before reading scope or collecting, output=%q err=%v", output, err)
+	}
+}
+
+func TestScanRunsBoundedWebProfileOnLoopback(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Method != http.MethodHead {
+			t.Errorf("profile request method = %q, want HEAD", r.Method)
+		}
+		w.Header().Set("Server", "loopback-profile-test")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	port := testServerPort(t, server.URL)
+	scopePath := writeProfileScope(t, port, "http", "HEAD")
+	output, err := runCommand(t, "scan", "-p", "web-application", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json")
+	if err != nil {
+		t.Fatalf("loopback scan: %v; output=%s", err, output)
+	}
+	if requests.Load() != 1 {
+		t.Fatalf("HTTP request count = %d, want exactly one HEAD", requests.Load())
+	}
+	var decoded struct {
+		Evidence    []json.RawMessage `json:"evidence"`
+		Findings    []json.RawMessage `json:"findings"`
+		Methodology []string          `json:"methodology"`
+	}
+	if err := json.Unmarshal([]byte(output), &decoded); err != nil {
+		t.Fatalf("decode scan report: %v: %s", err, output)
+	}
+	if len(decoded.Evidence) == 0 || len(decoded.Findings) != 0 || !strings.Contains(strings.Join(decoded.Methodology, " "), "HTTP HEAD") {
+		t.Fatalf("scan report should contain evidence and no invented findings: %#v", decoded)
+	}
+}
+
+func TestScanRunsPostgresSSLRequestOnLoopback(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverErr := make(chan error, 1)
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			serverErr <- acceptErr
+			return
+		}
+		defer connection.Close()
+		request := make([]byte, 8)
+		if _, readErr := io.ReadFull(connection, request); readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		if !bytes.Equal(request, []byte{0, 0, 0, 8, 4, 210, 22, 47}) {
+			serverErr <- fmt.Errorf("unexpected PostgreSQL startup data: %v", request)
+			return
+		}
+		_, writeErr := connection.Write([]byte{'S'})
+		serverErr <- writeErr
+	}()
+	port := listener.Addr().(*net.TCPAddr).Port
+	scopePath := writeProfileScope(t, port, "postgresql", "PG_SSL_REQUEST")
+	output, err := runCommand(t, "scan", "-p", "postgresql", "-t", fmt.Sprintf("127.0.0.1:%d", port), "--scope", scopePath, "--ack-authorized", "--json")
+	if err != nil {
+		t.Fatalf("loopback PostgreSQL scan: %v; output=%s", err, output)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output, `tls_capability`) || !strings.Contains(output, `supported`) || strings.Contains(output, `"findings"`) {
+		t.Fatalf("PostgreSQL report does not show observed capability evidence: %s", output)
+	}
+}
+
+func TestScanLocalProfileRequiresExplicitLocalScope(t *testing.T) {
+	scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := `engagement:
+  name: local inventory test
+  authorized: true
+targets:
+  ips: [127.0.0.1]
+policy:
+  active_scanning: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_categories: [local_inventory]
+`
+	if err := os.WriteFile(scopePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	collector := &appLocalInventory{}
+	command := newScanCommandWithRunner(audit.Runner{Local: collector})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"-p", "linux-vps", "--local", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("local profile scan: %v; output=%s", err, output.String())
+	}
+	if collector.calls != 1 || !strings.Contains(output.String(), "local_inventory") {
+		t.Fatalf("local collector calls/report = %d/%s", collector.calls, output.String())
+	}
+	collector.calls = 0
+	command = newScanCommandWithRunner(audit.Runner{Local: collector})
+	command.SetArgs([]string{"-p", "linux-vps", "--scope", scopePath, "--ack-authorized"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "--local") {
+		t.Fatalf("local profile without explicit mode error = %v", err)
+	}
+	if collector.calls != 0 {
+		t.Fatalf("local collector called %d times without --local", collector.calls)
+	}
+}
+
+func TestWriteAuditReportIsPrivateAtomicAndWorkspaceBound(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	input := report.Report{GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Targets: []string{"loopback"}}}
+	path, err := writeAuditReport("reports/profile.json", input)
+	if err != nil {
+		t.Fatalf("writeAuditReport(): %v", err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("report permissions = %o, want 600", info.Mode().Perm())
+	}
+	if _, err := writeAuditReport("reports/profile.json", input); err == nil {
+		t.Fatal("writeAuditReport overwrote an existing report")
+	}
+	if _, err := writeAuditReport(filepath.Join(t.TempDir(), "outside.json"), input); err == nil {
+		t.Fatal("writeAuditReport accepted an output path outside the workspace")
+	}
+	externalDir := t.TempDir()
+	if err := os.Symlink(externalDir, filepath.Join(root, "escape")); err != nil {
+		t.Fatalf("create workspace symlink fixture: %v", err)
+	}
+	if _, err := writeAuditReport("escape/created/report.json", input); err == nil {
+		t.Fatal("writeAuditReport accepted a symlink path outside the workspace")
+	}
+	if _, err := os.Stat(filepath.Join(externalDir, "created")); !os.IsNotExist(err) {
+		t.Fatalf("outside directory was created before path validation: err=%v", err)
 	}
 }
 
@@ -380,7 +538,6 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 		name  string
 		phase string
 	}{
-		{"scan", "Phase 6"},
 		{"resume", "Phase 6"}, {"graph", "Phase 7"}, {"notes", "Phase 7"},
 		{"ui", "Phase 7"}, {"compare", "Phase 9"}, {"update", "Phase 9"},
 	} {
@@ -408,6 +565,30 @@ policy:
   allowed_methods: [HEAD]
   allowed_categories: [http]
 `, port)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeProfileScope(t *testing.T, port int, category, method string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := fmt.Sprintf(`engagement:
+  name: loopback profile integration
+  authorized: true
+targets:
+  ips: [127.0.0.1]
+policy:
+  active_scanning: true
+  passive: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [%d]
+  allowed_methods: [%s]
+  allowed_categories: [%s]
+`, port, method, category)
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}

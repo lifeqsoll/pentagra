@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,12 +13,14 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
+	"penta/internal/audit"
 	"penta/internal/config"
 	"penta/internal/modules"
 	"penta/internal/profiles"
 	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/storage"
+	"penta/internal/target"
 	builtinmodules "penta/modules"
 	builtinprofiles "penta/profiles"
 )
@@ -34,11 +37,11 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newScopeCommand())
 	root.AddCommand(newReportCommand())
 	root.AddCommand(newDetectCommand())
+	root.AddCommand(newScanCommand())
 	for _, item := range []struct {
 		name  string
 		phase int
 	}{
-		{name: "scan", phase: 6},
 		{name: "resume", phase: 6},
 		{name: "graph", phase: 7},
 		{name: "notes", phase: 7},
@@ -48,6 +51,78 @@ func addCommands(root *cobra.Command) {
 	} {
 		root.AddCommand(unavailableCommand(item.name, item.phase))
 	}
+}
+
+func newScanCommand() *cobra.Command {
+	runner := audit.NewRunner()
+	runner.Local = audit.LinuxCollector{}
+	return newScanCommandWithRunner(runner)
+}
+
+func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
+	var profileID, targetInput, scopeFile, outputPath string
+	var localMode, ackAuthorized, jsonOutput bool
+	command := &cobra.Command{
+		Use:   "scan",
+		Short: "Выполнить один ограниченный профиль в разрешённой области",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if profileID == "" {
+				return errors.New("scan requires --profile")
+			}
+			if scopeFile == "" {
+				return errors.New("scan requires --scope with an explicit authorization scope")
+			}
+			if !ackAuthorized {
+				return errors.New("scan requires --ack-authorized to confirm authorization for the listed target")
+			}
+			if strings.TrimSpace(targetInput) == "" {
+				if !localMode {
+					return errors.New("scan requires --target; local profiles require --local")
+				}
+				targetInput = "local"
+			}
+			parsedTargets, err := target.Parse(targetInput)
+			if err != nil {
+				return fmt.Errorf("parse target: %w", err)
+			}
+			if len(parsedTargets) != 1 {
+				return errors.New("scan accepts exactly one target")
+			}
+			authorized, err := readScope(scopeFile)
+			if err != nil {
+				return err
+			}
+			auditReport, err := runner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
+			if err != nil {
+				return fmt.Errorf("scan: %w", err)
+			}
+			if outputPath != "" {
+				outputPath, err = writeAuditReport(outputPath, auditReport)
+				if err != nil {
+					return err
+				}
+			}
+			if jsonOutput {
+				return report.WriteJSON(cmd.OutOrStdout(), auditReport)
+			}
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
+				return err
+			}
+			if outputPath != "" {
+				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Report: %s\n", outputPath)
+			}
+			return err
+		},
+	}
+	command.Flags().StringVarP(&profileID, "profile", "p", "", "Профиль: https-landing, web-application, rest-api, dns-server, postgresql, linux-vps, internal-network, vpn или proxy-infrastructure")
+	command.Flags().StringVarP(&targetInput, "target", "t", "", "Одна цель: домен, IP или URL; для --local можно опустить")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
+	command.Flags().BoolVar(&localMode, "local", false, "Запустить локальный read-only профиль для цели local")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку цели")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
+	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить приватный JSON-отчёт внутри workspace")
+	return command
 }
 
 func unavailableCommand(name string, phase int) *cobra.Command {
@@ -60,6 +135,121 @@ func unavailableCommand(name string, phase int) *cobra.Command {
 			return fmt.Errorf("%s is not available yet (Phase %d)", cmd.Name(), phase)
 		},
 	}
+}
+
+func writeAuditReport(requestedPath string, auditReport report.Report) (string, error) {
+	root, err := workspaceRoot()
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return "", fmt.Errorf("resolve workspace root: %w", err)
+	}
+	destination := requestedPath
+	if !filepath.IsAbs(destination) {
+		destination = filepath.Join(root, destination)
+	}
+	destination, err = filepath.Abs(destination)
+	if err != nil {
+		return "", fmt.Errorf("resolve report output path: %w", err)
+	}
+	if !pathWithin(root, filepath.Clean(destination)) || filepath.Clean(destination) == filepath.Clean(root) {
+		return "", fmt.Errorf("report output must be a file inside the workspace")
+	}
+	parent := filepath.Dir(destination)
+	if err := verifyExistingPathWithin(root, parent); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		return "", fmt.Errorf("create report output directory: %w", err)
+	}
+	resolvedParent, err := filepath.EvalSymlinks(parent)
+	if err != nil {
+		return "", fmt.Errorf("resolve report output directory: %w", err)
+	}
+	if !pathWithin(root, resolvedParent) {
+		return "", fmt.Errorf("report output must stay inside the workspace")
+	}
+	destination = filepath.Join(resolvedParent, filepath.Base(destination))
+
+	var encoded bytes.Buffer
+	if err := report.WriteJSON(&encoded, auditReport); err != nil {
+		return "", err
+	}
+	temporary, err := os.CreateTemp(resolvedParent, ".penta-report-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temporary report: %w", err)
+	}
+	temporaryName := temporary.Name()
+	defer os.Remove(temporaryName)
+	if err := temporary.Chmod(0o600); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("set report permissions: %w", err)
+	}
+	if _, err := temporary.Write(encoded.Bytes()); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("write temporary report: %w", err)
+	}
+	if err := temporary.Sync(); err != nil {
+		_ = temporary.Close()
+		return "", fmt.Errorf("sync temporary report: %w", err)
+	}
+	if err := temporary.Close(); err != nil {
+		return "", fmt.Errorf("close temporary report: %w", err)
+	}
+	if err := os.Link(temporaryName, destination); err != nil {
+		return "", fmt.Errorf("create report without overwriting an existing file: %w", err)
+	}
+	if err := os.Remove(temporaryName); err != nil {
+		return "", fmt.Errorf("remove temporary report link: %w", err)
+	}
+	if directory, err := os.Open(resolvedParent); err == nil {
+		_ = directory.Sync()
+		_ = directory.Close()
+	}
+	return destination, nil
+}
+
+func verifyExistingPathWithin(root, destination string) error {
+	if !pathWithin(root, destination) {
+		return fmt.Errorf("report output must stay inside the workspace")
+	}
+	relative, err := filepath.Rel(root, destination)
+	if err != nil {
+		return fmt.Errorf("resolve report output directory: %w", err)
+	}
+	current := root
+	for _, part := range strings.Split(relative, string(os.PathSeparator)) {
+		if part == "." || part == "" {
+			continue
+		}
+		current = filepath.Join(current, part)
+		info, statErr := os.Lstat(current)
+		if os.IsNotExist(statErr) {
+			return nil
+		}
+		if statErr != nil {
+			return fmt.Errorf("inspect report output path: %w", statErr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			current, err = filepath.EvalSymlinks(current)
+			if err != nil {
+				return fmt.Errorf("resolve report output symlink: %w", err)
+			}
+			if !pathWithin(root, current) {
+				return fmt.Errorf("report output must stay inside the workspace")
+			}
+		} else if !info.IsDir() {
+			return fmt.Errorf("report output path component is not a directory")
+		}
+	}
+	return nil
+}
+
+func pathWithin(root, candidate string) bool {
+	relative, err := filepath.Rel(root, candidate)
+	return err == nil && relative != ".." && !strings.HasPrefix(relative, ".."+string(os.PathSeparator)) && !filepath.IsAbs(relative)
 }
 
 func newProfilesCommand() *cobra.Command {

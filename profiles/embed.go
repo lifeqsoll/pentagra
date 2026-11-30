@@ -4,5 +4,5 @@ import "embed"
 
 // Builtins contains the profile YAML bundled into the PENTA binary.
 //
-//go:embed web/*.yaml databases/*.yaml
+//go:embed web/*.yaml databases/*.yaml infrastructure/*.yaml network/*.yaml
 var Builtins embed.FS

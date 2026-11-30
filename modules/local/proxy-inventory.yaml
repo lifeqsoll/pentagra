@@ -1,0 +1,14 @@
+id: proxy-inventory
+version: 0.1.0
+description: Mark common proxy-related listener ports as low-confidence indicators without identifying products.
+status: implemented
+dependencies: [network-inventory]
+applicable_profiles: [proxy-infrastructure]
+required_tools: []
+permissions: [local:inventory, scope:explicit]
+risk_level: low
+activity: passive
+timeout: 10s
+rate_limit: 1
+input_schema: {type: object}
+output_schema: {type: object}
