@@ -8,5 +8,6 @@ export GOMODCACHE="$project_root/.cache/go-mod"
 export GOCACHE="$project_root/.cache/go-build"
 export GOPATH="$project_root/.cache/go-path"
 export GOTOOLCHAIN=local
+export PENTA_ROOT="$project_root"
 
 exec go "$@"

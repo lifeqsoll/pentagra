@@ -1,0 +1,33 @@
+general:
+  language: ru
+  color: true
+  auto_detect: true
+
+scanner:
+  concurrency: 3
+  rate: 5
+  timeout: 10s
+
+tools:
+  auto_install: false
+  managed_directory: .local/share/penta/tools
+
+dashboard:
+  enabled: true
+  bind: 127.0.0.1
+  port: 0
+
+graph:
+  enabled: true
+  autosave: true
+  auto_relationships: true
+
+reports:
+  default_format: markdown
+
+safety:
+  require_scope: true
+  require_confirmation: true
+  allow_exploitation: false
+  allow_dos: false
+  allow_credential_attacks: false
