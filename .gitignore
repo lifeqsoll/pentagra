@@ -1,5 +1,6 @@
 .cache/
 .data/
+.local/
 bin/
 *.db
 *.db-shm
