@@ -1,0 +1,221 @@
+package scanner
+
+import (
+	"fmt"
+	"reflect"
+	"testing"
+	"testing/fstest"
+
+	"penta/internal/modules"
+	"penta/internal/report"
+	"penta/internal/scope"
+	"penta/internal/target"
+	builtinmodules "penta/modules"
+)
+
+func plannerRegistry(t *testing.T) *modules.Registry {
+	t.Helper()
+	const module = "version: 1.0.0\ndescription: test module\nstatus: %s\ndependencies: [%s]\napplicable_profiles: [%s]\nrequired_tools: []\npermissions: [%s]\nrisk_level: low\nactivity: %s\ntimeout: 2s\nrate_limit: 5\ninput_schema: {type: object}\noutput_schema: {type: object}\n"
+	files := fstest.MapFS{
+		"dns.yaml":         {Data: []byte("id: dns-inventory\n" + sprintfModule(module, "implemented", "", "web", "network:passive", "passive"))},
+		"tls.yaml":         {Data: []byte("id: tls-audit\n" + sprintfModule(module, "implemented", "dns-inventory", "web", "network:connect", "active"))},
+		"http.yaml":        {Data: []byte("id: http-analysis\n" + sprintfModule(module, "implemented", "tls-audit", "web", "network:connect", "active"))},
+		"independent.yaml": {Data: []byte("id: independent-probe\n" + sprintfModule(module, "implemented", "", "web", "network:connect", "active"))},
+		"planned.yaml":     {Data: []byte("id: planned-probe\n" + sprintfModule(module, "planned", "", "web", "network:connect", "active"))},
+		"other.yaml":       {Data: []byte("id: other-profile\n" + sprintfModule(module, "implemented", "", "database", "network:connect", "active"))},
+		"postgres.yaml":    {Data: []byte("id: postgres-inventory\n" + sprintfModule(module, "implemented", "", "postgresql", "network:connect, database:read-only", "active"))},
+		"local.yaml":       {Data: []byte("id: linux-inventory\n" + sprintfModule(module, "implemented", "", "linux-vps", "filesystem:read, local:inventory", "passive"))},
+	}
+	registry, err := modules.LoadFS(files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return registry
+}
+
+func sprintfModule(template, status, dependencies, profiles, permission, activity string) string {
+	return fmt.Sprintf(template, status, dependencies, profiles, permission, activity)
+}
+
+func plannerScope() scope.Scope {
+	return scope.Scope{
+		Engagement: scope.Engagement{Name: "planner test", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"example.org"}},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
+			AllowedPorts: []int{80, 443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE"},
+			AllowedCategories: []string{"dns", "http", "tls"},
+		},
+	}
+}
+
+func parsedTargets(t *testing.T, raw ...string) []target.Target {
+	t.Helper()
+	var result []target.Target
+	for _, item := range raw {
+		parsed, err := target.Parse(item)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result = append(result, parsed...)
+	}
+	return result
+}
+
+func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
+	plan, err := BuildPlan("web", []string{"http-analysis"}, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Tasks) != 3 || plan.Tasks[0].ModuleID != "dns-inventory" || plan.Tasks[1].ModuleID != "tls-audit" || plan.Tasks[2].ModuleID != "http-analysis" {
+		t.Fatalf("dependency plan order = %#v", plan.Tasks)
+	}
+	if plan.MaxRate != 4 || plan.MaxConcurrency != 2 || plan.Tasks[1].Rate != 4 || plan.Tasks[1].Concurrency != 2 {
+		t.Fatalf("policy limits were not applied: %#v", plan)
+	}
+	if plan.Tasks[2].Preset != "standard" || len(plan.Tasks[2].Dependencies) != 1 || plan.Tasks[2].Dependencies[0] != plan.Tasks[1].ID {
+		t.Fatalf("http task is missing preset or resolved dependency: %#v", plan.Tasks[2])
+	}
+}
+
+func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := BuildPlan("https-landing", nil, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, task := range plan.Tasks {
+		got = append(got, task.ModuleID)
+	}
+	if !reflect.DeepEqual(got, []string{"dns-inventory", "tls-audit", "http-analysis"}) {
+		t.Fatalf("built-in web plan = %v", got)
+	}
+}
+
+func TestBuildPlanAppliesIncludeExcludeAndPreset(t *testing.T) {
+	t.Run("exclude", func(t *testing.T) {
+		plan, err := BuildPlan("web", nil, []string{"independent-probe"}, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, task := range plan.Tasks {
+			if task.ModuleID == "independent-probe" {
+				t.Fatal("explicitly excluded module remained runnable")
+			}
+		}
+	})
+	t.Run("passive", func(t *testing.T) {
+		plan, err := BuildPlan("web", nil, nil, "passive", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "dns-inventory" || plan.Tasks[0].Action != scope.ActionPassive {
+			t.Fatalf("passive preset tasks = %#v", plan.Tasks)
+		}
+	})
+	if _, err := BuildPlan("web", nil, nil, "invented", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t)); err == nil {
+		t.Fatal("unknown preset was accepted")
+	}
+}
+
+func TestBuildPlanKeepsDependenciesBoundToFullEndpoint(t *testing.T) {
+	authorized := plannerScope()
+	authorized.Policy.AllowedPorts = append(authorized.Policy.AllowedPorts, 8443)
+	targets := parsedTargets(t, "https://example.org:8443", "http://example.org:8443")
+	plan, err := BuildPlan("web", []string{"http-analysis"}, nil, "standard", targets, authorized, plannerRegistry(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tlsByEndpoint := make(map[string]string)
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "tls-audit" {
+			tlsByEndpoint[endpointKey(task.Target)] = task.ID
+		}
+	}
+	for _, task := range plan.Tasks {
+		if task.ModuleID != "http-analysis" {
+			continue
+		}
+		if len(task.Dependencies) != 1 || task.Dependencies[0] != tlsByEndpoint[endpointKey(task.Target)] {
+			t.Fatalf("HTTP task %s depends on another endpoint's TLS result: %#v", task.ID, task.Dependencies)
+		}
+	}
+}
+
+func TestBuildPlanRejectsInapplicableAndUnimplementedModules(t *testing.T) {
+	for _, id := range []string{"other-profile", "planned-probe"} {
+		t.Run(id, func(t *testing.T) {
+			if _, err := BuildPlan("web", []string{id}, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t)); err == nil {
+				t.Fatalf("BuildPlan accepted unsupported module %q", id)
+			}
+		})
+	}
+}
+
+func TestBuildPlanRecordsScopeDenialAndEnforcesHostCount(t *testing.T) {
+	t.Run("excluded target", func(t *testing.T) {
+		authorized := plannerScope()
+		authorized.Exclusions.Domains = []string{"example.org"}
+		plan, err := BuildPlan("web", []string{"dns-inventory"}, nil, "standard", parsedTargets(t, "example.org"), authorized, plannerRegistry(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].InitialStatus != report.ExecutionDeniedScope || plan.Tasks[0].InitialReason == "" {
+			t.Fatalf("scope denial not recorded: %#v", plan.Tasks)
+		}
+	})
+	t.Run("target count", func(t *testing.T) {
+		authorized := plannerScope()
+		authorized.Policy.MaxHosts = 1
+		if _, err := BuildPlan("web", []string{"dns-inventory"}, nil, "standard", parsedTargets(t, "example.org", "www.example.org"), authorized, plannerRegistry(t)); err == nil {
+			t.Fatal("BuildPlan exceeded max_hosts")
+		}
+	})
+	t.Run("cidr estimate", func(t *testing.T) {
+		authorized := plannerScope()
+		authorized.Targets = scope.Targets{CIDRs: []string{"192.0.2.0/24"}}
+		authorized.Policy.MaxHosts = 8
+		if _, err := BuildPlan("web", []string{"dns-inventory"}, nil, "standard", parsedTargets(t, "192.0.2.0/24"), authorized, plannerRegistry(t)); err == nil {
+			t.Fatal("BuildPlan did not enforce max_hosts for a CIDR")
+		}
+	})
+	t.Run("malformed target kind", func(t *testing.T) {
+		malformed := []target.Target{{Kind: target.KindDomain, Host: "local"}}
+		if _, err := BuildPlan("web", []string{"dns-inventory"}, nil, "standard", malformed, plannerScope(), plannerRegistry(t)); err == nil {
+			t.Fatal("BuildPlan accepted a target whose kind does not match its address")
+		}
+	})
+}
+
+func TestBuildPlanAuthorizesLocalInventoryAndAuthenticatedAuditActions(t *testing.T) {
+	t.Run("local config read", func(t *testing.T) {
+		authorized := plannerScope()
+		authorized.Targets = scope.Targets{IPs: []string{"127.0.0.1"}}
+		authorized.Policy.AllowedCategories = []string{"local_inventory"}
+		plan, err := BuildPlan("linux-vps", []string{"linux-inventory"}, nil, "standard", parsedTargets(t, "local"), authorized, plannerRegistry(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].InitialStatus != "" || plan.Tasks[0].Action != scope.ActionConfigRead || plan.Tasks[0].Category != "local_inventory" {
+			t.Fatalf("local task was not authorized as a config read: %#v", plan.Tasks)
+		}
+	})
+	t.Run("authenticated read only", func(t *testing.T) {
+		authorized := plannerScope()
+		authorized.Policy.AuthenticatedAudit = true
+		authorized.Policy.AllowedPorts = []int{5432}
+		authorized.Policy.AllowedMethods = []string{"PG_READ_ONLY"}
+		authorized.Policy.AllowedCategories = []string{"postgresql"}
+		plan, err := BuildPlan("postgresql", []string{"postgres-inventory"}, nil, "standard", parsedTargets(t, "example.org"), authorized, plannerRegistry(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].InitialStatus != "" || plan.Tasks[0].Action != scope.ActionAuthenticated {
+			t.Fatalf("authenticated task was not authorized read-only: %#v", plan.Tasks)
+		}
+	})
+}

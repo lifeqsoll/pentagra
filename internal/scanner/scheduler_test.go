@@ -1,0 +1,218 @@
+package scanner
+
+import (
+	"context"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"penta/internal/report"
+)
+
+type adapterFunc func(context.Context, Task) TaskResult
+
+func (function adapterFunc) Run(ctx context.Context, task Task) TaskResult {
+	return function(ctx, task)
+}
+
+func simpleTask(id, module string, dependencies ...string) Task {
+	return Task{ID: id, ModuleID: module, Dependencies: dependencies}
+}
+
+func completedResult(task Task) TaskResult {
+	return TaskResult{TaskID: task.ID, ModuleID: task.ModuleID, Status: report.ExecutionCompleted}
+}
+
+func TestSchedulerRunsDependenciesBeforeDependentsAndContinuesIndependentTasks(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 100, Tasks: []Task{
+		simpleTask("dns", "dns-inventory"),
+		simpleTask("tls", "tls-audit", "dns"),
+		simpleTask("http", "http-analysis", "tls"),
+		simpleTask("independent", "independent-probe"),
+	}}
+	var mu sync.Mutex
+	var order []string
+	adapters := map[string]Adapter{}
+	for _, module := range []string{"dns-inventory", "tls-audit", "http-analysis", "independent-probe"} {
+		moduleID := module
+		adapters[moduleID] = adapterFunc(func(_ context.Context, task Task) TaskResult {
+			mu.Lock()
+			order = append(order, task.ID)
+			mu.Unlock()
+			if task.ID == "tls" {
+				return TaskResult{TaskID: task.ID, ModuleID: task.ModuleID, Status: report.ExecutionFailedExit, Reason: "test failure"}
+			}
+			_ = moduleID
+			return completedResult(task)
+		})
+	}
+	result := (Scheduler{}).Run(context.Background(), plan, adapters, SchedulerLimits{}, nil)
+	if len(result.Tasks) != 4 {
+		t.Fatalf("task results = %#v", result.Tasks)
+	}
+	if result.Tasks[0].Status != report.ExecutionCompleted || result.Tasks[1].Status != report.ExecutionFailedExit ||
+		result.Tasks[2].Status != report.ExecutionBlockedDependency || result.Tasks[3].Status != report.ExecutionCompleted {
+		t.Fatalf("dependency and independent outcomes = %#v", result.Tasks)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(order) != 3 || order[0] != "dns" || order[1] != "independent" || order[2] != "tls" {
+		t.Fatalf("adapter run order = %v", order)
+	}
+}
+
+func TestSchedulerBoundsConcurrencyAndEmitsProgress(t *testing.T) {
+	plan := Plan{MaxConcurrency: 2, MaxRate: 1000, Tasks: []Task{
+		simpleTask("a", "probe"), simpleTask("b", "probe"), simpleTask("c", "probe"),
+	}}
+	started := make(chan string, 3)
+	release := make(chan struct{}, 3)
+	adapter := adapterFunc(func(ctx context.Context, task Task) TaskResult {
+		started <- task.ID
+		select {
+		case <-release:
+			return completedResult(task)
+		case <-ctx.Done():
+			return TaskResult{TaskID: task.ID, ModuleID: task.ModuleID, Status: report.ExecutionCancelled, Reason: "cancelled"}
+		}
+	})
+	progress := make(chan TaskResult, 3)
+	finished := make(chan ScanResult, 1)
+	go func() {
+		finished <- (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{Concurrency: 8}, func(result TaskResult) { progress <- result })
+	}()
+	first, second := receiveStart(t, started), receiveStart(t, started)
+	if first == second {
+		t.Fatalf("same task started twice: %q", first)
+	}
+	select {
+	case extra := <-started:
+		t.Fatalf("third task started beyond plan concurrency: %s", extra)
+	case <-time.After(30 * time.Millisecond):
+	}
+	release <- struct{}{}
+	third := receiveStart(t, started)
+	if third == first || third == second {
+		t.Fatalf("task started more than once: %s", third)
+	}
+	release <- struct{}{}
+	release <- struct{}{}
+	select {
+	case result := <-finished:
+		if len(result.Tasks) != 3 || len(progress) != 3 {
+			t.Fatalf("results=%d progress=%d", len(result.Tasks), len(progress))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not finish")
+	}
+}
+
+func receiveStart(t *testing.T, started <-chan string) string {
+	t.Helper()
+	select {
+	case id := <-started:
+		return id
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not start a task")
+		return ""
+	}
+}
+
+func TestSchedulerMarksUnstartedTasksCancelled(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{simpleTask("first", "probe"), simpleTask("second", "probe")}}
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	adapter := adapterFunc(func(ctx context.Context, task Task) TaskResult {
+		close(started)
+		<-ctx.Done()
+		return TaskResult{TaskID: task.ID, ModuleID: task.ModuleID, Status: report.ExecutionCancelled, Reason: "cancelled"}
+	})
+	finished := make(chan ScanResult, 1)
+	go func() {
+		finished <- (Scheduler{}).Run(ctx, plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{}, nil)
+	}()
+	select {
+	case <-started:
+	case <-time.After(time.Second):
+		t.Fatal("first task did not start")
+	}
+	cancel()
+	select {
+	case result := <-finished:
+		if len(result.Tasks) != 2 || result.Tasks[0].Status != report.ExecutionCancelled || result.Tasks[1].Status != report.ExecutionCancelled {
+			t.Fatalf("cancelled results = %#v", result.Tasks)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not stop after cancellation")
+	}
+}
+
+func TestSchedulerClampsRequestedLimitsAndReportsMissingAdapter(t *testing.T) {
+	plan := Plan{MaxConcurrency: 2, MaxRate: 3, Tasks: []Task{{ID: "one", ModuleID: "missing", Concurrency: 2, Rate: 3}}}
+	called := atomic.Int32{}
+	progress := []TaskResult{}
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"missing": adapterFunc(func(_ context.Context, task Task) TaskResult {
+		called.Add(1)
+		if task.Concurrency != 2 || task.Rate != 3 {
+			return TaskResult{Status: report.ExecutionFailedStart, Reason: "scheduler limits were not passed to the adapter"}
+		}
+		return completedResult(task)
+	})}, SchedulerLimits{Concurrency: 64, Rate: 1000}, func(task TaskResult) { progress = append(progress, task) })
+	if called.Load() != 1 || len(progress) != 1 || result.Tasks[0].Status != report.ExecutionCompleted {
+		t.Fatalf("scheduler did not run registered adapter and report progress: %#v", result)
+	}
+	if result.Limits.Concurrency != 2 || result.Limits.Rate != 3 {
+		t.Fatalf("requested limits exceeded plan caps: %#v", result.Limits)
+	}
+	missing := (Scheduler{}).Run(context.Background(), plan, nil, SchedulerLimits{}, nil)
+	if missing.Tasks[0].Status != report.ExecutionFailedStart || missing.Tasks[0].Reason == "" {
+		t.Fatalf("missing adapter status = %#v", missing.Tasks[0])
+	}
+}
+
+func TestSchedulerHonorsLowerRequestedLimits(t *testing.T) {
+	plan := Plan{MaxConcurrency: 4, MaxRate: 10, Tasks: []Task{{ID: "one", ModuleID: "probe", Concurrency: 4, Rate: 10}}}
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapterFunc(func(_ context.Context, task Task) TaskResult {
+		if task.Concurrency != 1 || task.Rate != 2 {
+			return TaskResult{Status: report.ExecutionFailedStart, Reason: "lower scheduler limits were not applied"}
+		}
+		return completedResult(task)
+	})}, SchedulerLimits{Concurrency: 1, Rate: 2}, nil)
+	if result.Limits.Concurrency != 1 || result.Limits.Rate != 2 || result.Tasks[0].Status != report.ExecutionCompleted {
+		t.Fatalf("lower requested limits were not applied: %#v", result)
+	}
+}
+
+func TestSchedulerRecoversAdapterPanic(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1, Tasks: []Task{simpleTask("panic", "probe")}}
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapterFunc(func(context.Context, Task) TaskResult { panic("secret panic") })}, SchedulerLimits{}, nil)
+	if result.Tasks[0].Status != report.ExecutionFailedStart || result.Tasks[0].Reason == "" || result.Tasks[0].Reason == fmt.Sprint("secret panic") {
+		t.Fatalf("panic result = %#v", result.Tasks[0])
+	}
+}
+
+func TestSchedulerAppliesTaskTimeout(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{ID: "slow", ModuleID: "probe", Timeout: 20 * time.Millisecond}}}
+	adapter := adapterFunc(func(ctx context.Context, task Task) TaskResult {
+		<-ctx.Done()
+		return completedResult(task)
+	})
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{}, nil)
+	if result.Tasks[0].Status != report.ExecutionFailedTimeout || result.Tasks[0].Reason == "" {
+		t.Fatalf("timeout result = %#v", result.Tasks[0])
+	}
+}
+
+func TestSchedulerRejectsDuplicateTaskIDs(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1, Tasks: []Task{simpleTask("duplicate", "probe"), simpleTask("duplicate", "probe")}}
+	called := atomic.Int32{}
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapterFunc(func(_ context.Context, task Task) TaskResult {
+		called.Add(1)
+		return completedResult(task)
+	})}, SchedulerLimits{}, nil)
+	if called.Load() != 0 || len(result.Tasks) != 2 || result.Tasks[0].Status != report.ExecutionFailedStart || result.Tasks[1].Status != report.ExecutionFailedStart {
+		t.Fatalf("duplicate plan IDs were not rejected before execution: %#v", result)
+	}
+}
