@@ -14,10 +14,12 @@ import (
 type Status string
 
 const (
-	StatusInstalled    Status = "installed"
-	StatusMissing      Status = "missing"
-	StatusIncompatible Status = "incompatible"
-	StatusUnsupported  Status = "unsupported"
+	StatusInstalled      Status = "installed"
+	StatusMissing        Status = "missing"
+	StatusIncompatible   Status = "incompatible"
+	StatusUnsupported    Status = "unsupported"
+	StatusAlreadyPresent Status = "already_present"
+	StatusFailed         Status = "failed"
 )
 
 type ToolStatus struct {

@@ -41,7 +41,7 @@ type InstallResult struct {
 var toolchainVersionPattern = regexp.MustCompile(`\bgo([0-9]+)\.([0-9]+)(?:\.([0-9]+))?`)
 
 func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, error) {
-	result := InstallResult{ToolID: id}
+	result := InstallResult{ToolID: id, Status: StatusFailed}
 	if manager == nil || manager.Registry == nil {
 		return result, fmt.Errorf("tool registry is unavailable")
 	}
@@ -63,6 +63,35 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	root, managedDir, err := manager.workspacePaths()
 	if err != nil {
 		return result, err
+	}
+	binaryName := tool.Executable
+	if manager.platform().OS == "windows" && filepath.Ext(binaryName) == "" {
+		binaryName += ".exe"
+	}
+	finalPath := filepath.Join(managedDir, binaryName)
+	if info, statErr := os.Lstat(finalPath); statErr == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return result, fmt.Errorf("refusing to install over a non-regular managed path")
+		}
+		output, versionErr := manager.runner().Run(ctx, finalPath, tool.VersionArgs, nil, "")
+		if versionErr == nil {
+			if version, matched := versionFromOutput(string(output), tool.VersionMarker); matched && sameVersion(version, tool.GoSource.Version) {
+				hash, hashErr := fileSHA256(finalPath)
+				if hashErr != nil {
+					return result, fmt.Errorf("hash existing managed binary: %w", hashErr)
+				}
+				result.Status = StatusAlreadyPresent
+				result.Version = version
+				result.Path = finalPath
+				result.SHA256 = hash
+				result.Message = "pinned version is already installed"
+				return result, nil
+			}
+		} else if ctx.Err() != nil {
+			return result, ctx.Err()
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return result, fmt.Errorf("inspect existing managed binary: %w", statErr)
 	}
 	result.RequiredSpaceBytes = requiredInstallSpace(tool.EstimatedSizeBytes)
 	spaceCheck := manager.AvailableSpace
@@ -116,16 +145,13 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	}
 	minimumGo, _ := parseGoVersion("go" + tool.GoSource.MinimumGo)
 	if compareGoVersion(actualGo, minimumGo) < 0 {
+		result.Status = StatusIncompatible
 		return result, fmt.Errorf("tool %s requires Go %s or later; found %s", id, tool.GoSource.MinimumGo, actualGo)
 	}
 	moduleVersion := tool.GoSource.Module + "@" + tool.GoSource.Version
 	_, err = runWithTimeout(ctx, manager.runner(), goExecutable, []string{"install", moduleVersion}, goEnv, root, InstallTimeout)
 	if err != nil {
 		return result, fmt.Errorf("install pinned Go module: %w", err)
-	}
-	binaryName := tool.Executable
-	if manager.platform().OS == "windows" && filepath.Ext(binaryName) == "" {
-		binaryName += ".exe"
 	}
 	stagedBinary := filepath.Join(stageDir, binaryName)
 	info, err := os.Lstat(stagedBinary)
@@ -153,7 +179,6 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 	if err != nil {
 		return result, fmt.Errorf("hash installed binary: %w", err)
 	}
-	finalPath := filepath.Join(managedDir, binaryName)
 	if err := inspectWorkspacePath(root, managedDir); err != nil {
 		return result, fmt.Errorf("managed directory changed during installation: %w", err)
 	}
@@ -161,6 +186,7 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 		return result, err
 	}
 	result.Status = StatusInstalled
+	result.Message = "installed pinned version"
 	result.Version = version
 	result.Path = finalPath
 	result.SHA256 = hash

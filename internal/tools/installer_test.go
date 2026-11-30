@@ -12,12 +12,13 @@ import (
 )
 
 type installRunner struct {
-	calls       []runnerCall
-	goVersion   string
-	toolOutput  []byte
-	installErr  error
-	writeBinary bool
-	cancel      context.CancelFunc
+	calls         []runnerCall
+	goVersion     string
+	toolOutput    []byte
+	installErr    error
+	writeBinary   bool
+	cancel        context.CancelFunc
+	installErrors map[string]error
 }
 
 func (runner *installRunner) Run(_ context.Context, executable string, args, env []string, dir string) ([]byte, error) {
@@ -27,17 +28,22 @@ func (runner *installRunner) Run(_ context.Context, executable string, args, env
 	}
 	if len(args) == 2 && args[0] == "install" {
 		stageDir := envValue(env, "GOBIN")
+		modulePath, _, _ := strings.Cut(args[1], "@")
+		binaryName := filepath.Base(modulePath)
 		if runner.writeBinary && stageDir != "" {
 			if err := os.MkdirAll(stageDir, 0o700); err != nil {
 				return nil, err
 			}
-			if err := os.WriteFile(filepath.Join(stageDir, "sample"), []byte("compiled sample binary"), 0o700); err != nil {
+			if err := os.WriteFile(filepath.Join(stageDir, binaryName), []byte("compiled "+binaryName+" binary"), 0o700); err != nil {
 				return nil, err
 			}
 		}
 		if runner.cancel != nil {
 			runner.cancel()
 			return nil, context.Canceled
+		}
+		if err := runner.installErrors[args[1]]; err != nil {
+			return nil, err
 		}
 		return nil, runner.installErr
 	}
@@ -232,6 +238,24 @@ func TestInstallRecordsBinarySHA256(t *testing.T) {
 	want := fmt.Sprintf("%x", sha256.Sum256(installed))
 	if result.SHA256 != want {
 		t.Fatalf("SHA-256 = %q, want %q", result.SHA256, want)
+	}
+}
+
+func TestInstallReportsAlreadyPresentPinnedBinary(t *testing.T) {
+	runner := &installRunner{goVersion: "go version go1.27.1 linux/amd64", toolOutput: []byte("Sample Tool v1.2.3"), writeBinary: true}
+	manager, _, managedDir := installerManager(t, runner)
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("existing binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	result, err := manager.Install(context.Background(), "sample-tool")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != StatusAlreadyPresent || len(runner.calls) != 1 {
+		t.Fatalf("existing pinned binary result=%#v calls=%#v", result, runner.calls)
 	}
 }
 
