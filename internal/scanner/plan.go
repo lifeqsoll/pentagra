@@ -124,7 +124,7 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 					Category: category, Method: method,
 					Rate:        minInt(module.RateLimit, authorized.Policy.MaxRate),
 					Concurrency: authorized.Policy.MaxConcurrency, HostsRequested: totalHosts,
-					Preset: preset, Timeout: time.Duration(module.Timeout),
+					Preset: preset, Timeout: time.Duration(module.Timeout), AuthorizedScope: authorized,
 				}
 				task.ID = taskID(module.ID, endpoint, port)
 				if _, skip := excluded[module.ID]; skip {

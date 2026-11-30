@@ -11,6 +11,7 @@ import (
 func TestJSONRoundTripsStructuredReport(t *testing.T) {
 	input := sampleReport()
 	input.Evidence[0].Content = "password: hunter2"
+	input.Assets[0].Services[0].State = "open"
 	var output bytes.Buffer
 	if err := WriteJSON(&output, input); err != nil {
 		t.Fatalf("WriteJSON() error = %v", err)
@@ -24,6 +25,9 @@ func TestJSONRoundTripsStructuredReport(t *testing.T) {
 	}
 	if got.ID != input.ID || got.Scope.Engagement != input.Scope.Engagement || len(got.Assets) != 1 || len(got.Findings) != 1 {
 		t.Fatalf("round-tripped report = %#v", got)
+	}
+	if got.Assets[0].Services[0].State != "open" {
+		t.Fatalf("service state did not round-trip: %q", got.Assets[0].Services[0].State)
 	}
 	if got.Evidence[0].Content != "password: [REDACTED]" {
 		t.Fatalf("round-tripped evidence content = %q", got.Evidence[0].Content)

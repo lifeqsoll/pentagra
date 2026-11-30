@@ -20,21 +20,22 @@ type Plan struct {
 }
 
 type Task struct {
-	ID             string
-	ModuleID       string
-	Target         target.Target
-	Port           int
-	Action         scope.Action
-	Method         string
-	Category       string
-	Rate           int
-	Concurrency    int
-	HostsRequested int
-	Preset         string
-	Timeout        time.Duration
-	Dependencies   []string
-	InitialStatus  report.ExecutionStatus
-	InitialReason  string
+	ID              string
+	ModuleID        string
+	Target          target.Target
+	Port            int
+	Action          scope.Action
+	Method          string
+	Category        string
+	Rate            int
+	Concurrency     int
+	HostsRequested  int
+	Preset          string
+	Timeout         time.Duration
+	Dependencies    []string
+	InitialStatus   report.ExecutionStatus
+	InitialReason   string
+	AuthorizedScope scope.Scope `json:"-"`
 }
 
 type SchedulerLimits struct {
@@ -43,7 +44,16 @@ type SchedulerLimits struct {
 }
 
 type Adapter interface {
-	Run(context.Context, Task) TaskResult
+	Run(context.Context, Task) ModuleResult
+}
+
+type ModuleResult struct {
+	Status    report.ExecutionStatus `json:"status"`
+	Reason    string                 `json:"reason,omitempty"`
+	Assets    []report.Asset         `json:"assets,omitempty"`
+	Findings  []report.Finding       `json:"findings,omitempty"`
+	Evidence  []report.Evidence      `json:"evidence,omitempty"`
+	Relations []report.Relation      `json:"relations,omitempty"`
 }
 
 type TaskResult struct {
@@ -56,6 +66,10 @@ type TaskResult struct {
 	StartedAt   time.Time              `json:"started_at,omitempty"`
 	CompletedAt time.Time              `json:"completed_at,omitempty"`
 	DurationMS  int64                  `json:"duration_ms,omitempty"`
+	Assets      []report.Asset         `json:"assets,omitempty"`
+	Findings    []report.Finding       `json:"findings,omitempty"`
+	Evidence    []report.Evidence      `json:"evidence,omitempty"`
+	Relations   []report.Relation      `json:"relations,omitempty"`
 }
 
 type ScanResult struct {

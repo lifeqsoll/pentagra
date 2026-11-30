@@ -245,32 +245,21 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 			result = taskResult(task, report.ExecutionFailedStart, "module adapter panicked", started)
 		}
 	}()
-	adapterResult := adapter.Run(ctx, task)
+	moduleResult := adapter.Run(ctx, task)
 	if parent.Err() != nil {
 		return taskResult(task, report.ExecutionCancelled, "execution cancelled", started)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		return taskResult(task, report.ExecutionFailedTimeout, "task exceeded its configured timeout", started)
 	}
-	if !validTaskStatus(adapterResult.Status) {
+	if !validTaskStatus(moduleResult.Status) {
 		return taskResult(task, report.ExecutionFailedStart, "module adapter returned an unsupported status", started)
 	}
-	result = adapterResult
-	result.TaskID = task.ID
-	result.ModuleID = task.ModuleID
-	if result.Target == "" {
-		result.Target = task.Target.Host
-	}
-	if result.Port == 0 {
-		result.Port = task.Port
-	}
-	if result.StartedAt.IsZero() {
-		result.StartedAt = started
-	}
-	result.CompletedAt = time.Now().UTC()
-	if result.DurationMS == 0 {
-		result.DurationMS = result.CompletedAt.Sub(result.StartedAt).Milliseconds()
-	}
+	result = taskResult(task, moduleResult.Status, moduleResult.Reason, started)
+	result.Assets = moduleResult.Assets
+	result.Findings = moduleResult.Findings
+	result.Evidence = moduleResult.Evidence
+	result.Relations = moduleResult.Relations
 	if result.Status != report.ExecutionCompleted && result.Reason == "" {
 		result.Reason = "module adapter reported " + string(result.Status)
 	}

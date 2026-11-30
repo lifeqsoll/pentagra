@@ -58,6 +58,7 @@ func sanitize(report Report) Report {
 		for j := range asset.Services {
 			asset.Services[j].ID = security.Redact(asset.Services[j].ID)
 			asset.Services[j].Protocol = security.Redact(asset.Services[j].Protocol)
+			asset.Services[j].State = security.Redact(asset.Services[j].State)
 			asset.Services[j].Name = security.Redact(asset.Services[j].Name)
 			asset.Services[j].Version = security.Redact(asset.Services[j].Version)
 			asset.Services[j].Source = security.Redact(asset.Services[j].Source)

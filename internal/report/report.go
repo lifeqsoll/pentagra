@@ -49,6 +49,7 @@ type Service struct {
 	ID          string   `json:"id,omitempty"`
 	Port        int      `json:"port"`
 	Protocol    string   `json:"protocol"`
+	State       string   `json:"state,omitempty"`
 	Name        string   `json:"name,omitempty"`
 	Version     string   `json:"version,omitempty"`
 	Source      string   `json:"source,omitempty"`

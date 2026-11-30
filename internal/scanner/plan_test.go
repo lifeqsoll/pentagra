@@ -96,6 +96,29 @@ func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	}
 }
 
+func TestBuildPlanCreatesExplicitlyScopedNmapTask(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "network service audit test", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"192.0.2.10"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"NETWORK_SERVICE_AUDIT"},
+			AllowedCategories: []string{"network"},
+		},
+	}
+	plan, err := BuildPlan("network-service-audit", nil, nil, "standard", parsedTargets(t, "192.0.2.10"), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "network-service-audit" || plan.Tasks[0].InitialStatus != "" || plan.Tasks[0].Port != 443 {
+		t.Fatalf("scoped Nmap task = %#v", plan.Tasks)
+	}
+}
+
 func TestBuildPlanAppliesIncludeExcludeAndPreset(t *testing.T) {
 	t.Run("exclude", func(t *testing.T) {
 		plan, err := BuildPlan("web", nil, []string{"independent-probe"}, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))

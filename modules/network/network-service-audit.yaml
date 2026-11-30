@@ -1,0 +1,23 @@
+id: network-service-audit
+version: 0.1.0
+description: Run scoped TCP connect checks and light service/version identification through Nmap XML output; no NSE scripts, OS detection, or host-discovery expansion.
+status: implemented
+dependencies: []
+applicable_profiles: [network-service-audit]
+required_tools: [nmap]
+permissions: [network:connect, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 30s
+rate_limit: 10
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    hosts: {type: array}
+    ports: {type: array}

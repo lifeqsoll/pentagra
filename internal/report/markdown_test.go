@@ -43,6 +43,7 @@ func TestMarkdownEscapesEvidence(t *testing.T) {
 
 func TestMarkdownShowsProvenanceRelationsAndModuleFailures(t *testing.T) {
 	input := sampleReport()
+	input.Assets[0].Services[0].State = "open"
 	input.Relations = []Relation{{
 		ID: "relation-1", FromID: "asset-1", ToID: "finding-1", Type: RelationExposes,
 		Source: "nmap", Confidence: 0.9, EvidenceIDs: []string{"evidence-1"},
@@ -56,7 +57,7 @@ func TestMarkdownShowsProvenanceRelationsAndModuleFailures(t *testing.T) {
 		t.Fatalf("WriteMarkdown() error = %v", err)
 	}
 	got := output.String()
-	for _, value := range []string{"## Module Execution", "## Relationships", "nmap", "failed\\_exit", "exit code 2", "The response omitted a security header", "relation\\-1"} {
+	for _, value := range []string{"## Module Execution", "## Relationships", "nmap", "failed\\_exit", "exit code 2", "The response omitted a security header", "relation\\-1", "443/tcp open https"} {
 		if !strings.Contains(got, value) {
 			t.Errorf("Markdown report omitted %q: %s", value, got)
 		}

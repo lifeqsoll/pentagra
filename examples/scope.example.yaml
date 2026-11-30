@@ -30,8 +30,10 @@ policy:
   allowed_methods:
     - HEAD
     - TLS_HANDSHAKE
+    - NETWORK_SERVICE_AUDIT
   allowed_categories:
     - dns
     - tls
     - http
+    - network
   time_windows: []

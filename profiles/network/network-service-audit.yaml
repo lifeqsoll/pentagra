@@ -1,0 +1,7 @@
+id: network-service-audit
+name: Network Service Audit
+description: Scoped TCP connect and service/version checks on explicitly authorized IP addresses and CIDRs using Nmap.
+category: network
+status: implemented
+modules: [network-service-audit]
+tags: [network, nmap, active]

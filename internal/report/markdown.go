@@ -117,7 +117,17 @@ func writeAssets(out *strings.Builder, assets []Asset) {
 	for _, asset := range assets {
 		services := make([]string, 0, len(asset.Services))
 		for _, service := range asset.Services {
-			services = append(services, fmt.Sprintf("%d/%s %s", service.Port, service.Protocol, service.Name))
+			parts := []string{fmt.Sprintf("%d/%s", service.Port, service.Protocol)}
+			if service.State != "" {
+				parts = append(parts, service.State)
+			}
+			if service.Name != "" {
+				parts = append(parts, service.Name)
+			}
+			if service.Version != "" {
+				parts = append(parts, service.Version)
+			}
+			services = append(services, strings.Join(parts, " "))
 		}
 		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(asset.Type), escapeMarkdown(asset.Name), escapeMarkdown(asset.Address), escapeMarkdown(strings.Join(services, ", ")), escapeMarkdown(asset.Source), confidenceText(asset.Confidence), escapeMarkdown(strings.Join(asset.EvidenceIDs, ", ")))
 	}
