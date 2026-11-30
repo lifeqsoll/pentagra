@@ -110,6 +110,7 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 		ProfileID: profileID, Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
 		MaxRate: authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
 	}
+	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
 	for _, module := range moduleList {
 		action, ok := actionForModule(module)
 		if !ok {
@@ -126,6 +127,9 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 					Concurrency: authorized.Policy.MaxConcurrency, HostsRequested: totalHosts,
 					Preset: preset, Timeout: time.Duration(module.Timeout), AuthorizedScope: authorized,
 				}
+				if module.ID == "passive-subdomain-discovery" {
+					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
+				}
 				task.ID = taskID(module.ID, endpoint, port)
 				if _, skip := excluded[module.ID]; skip {
 					task.InitialStatus = report.ExecutionBlockedDependency
@@ -133,6 +137,9 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 				} else if preset == "passive" && module.Activity == modules.ActivityActive {
 					task.InitialStatus = report.ExecutionBlockedDependency
 					task.InitialReason = "active dependency is omitted by the passive preset"
+				} else if module.ID == "passive-subdomain-discovery" && task.MaxDiscoveredHosts == 0 {
+					task.InitialStatus = report.ExecutionDeniedScope
+					task.InitialReason = "scope max_hosts leaves no budget for discovered subdomains"
 				} else if err := authorizeTask(authorized, task); err != nil {
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = err.Error()
@@ -143,6 +150,28 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 	}
 	attachTaskDependencies(plan.Tasks, moduleList)
 	return plan, nil
+}
+
+func discoveredHostBudgets(targets []target.Target, budget int) map[string]int {
+	domainTargets := make([]target.Target, 0, len(targets))
+	for _, endpoint := range targets {
+		if endpoint.Kind == target.KindDomain {
+			domainTargets = append(domainTargets, endpoint)
+		}
+	}
+	result := make(map[string]int, len(domainTargets))
+	if len(domainTargets) == 0 || budget <= 0 {
+		return result
+	}
+	perDomain, remainder := budget/len(domainTargets), budget%len(domainTargets)
+	for i, endpoint := range domainTargets {
+		share := perDomain
+		if i < remainder {
+			share++
+		}
+		result[endpointKey(endpoint)] = share
+	}
+	return result
 }
 
 func moduleIDSet(ids []string, registry *modules.Registry) (map[string]struct{}, error) {
@@ -279,12 +308,16 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		}
 	}
 	switch module.ID {
+	case "passive-subdomain-discovery":
+		return "dns", "SUBDOMAIN_DISCOVERY"
 	case "dns-inventory":
 		return "dns", "DNS_QUERY"
 	case "tls-audit":
 		return "tls", "TLS_HANDSHAKE"
 	case "http-analysis", "panel-fingerprint":
 		return "http", "HEAD"
+	case "web-template-audit":
+		return "vulnerability", "NUCLEI_HTTP_SAFE"
 	case "postgres-capability":
 		return "postgresql", "PG_SSL_REQUEST"
 	case "postgres-inventory":

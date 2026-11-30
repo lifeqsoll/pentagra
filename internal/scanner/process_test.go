@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -41,6 +42,9 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 		time.Sleep(2 * time.Second)
 	case "large":
 		_, _ = os.Stdout.Write([]byte(strings.Repeat("x", 64<<10)))
+	case "stdin":
+		data, _ := io.ReadAll(os.Stdin)
+		_, _ = os.Stdout.Write(data)
 	default:
 		os.Exit(99)
 	}
@@ -97,6 +101,16 @@ func TestProcessRunnerCapturesSeparateStreams(t *testing.T) {
 	}
 	if result.ExitCode == nil || *result.ExitCode != 0 || result.Duration < 0 {
 		t.Fatalf("execution metadata = %#v", result)
+	}
+}
+
+func TestProcessRunnerPassesBoundedInputToTool(t *testing.T) {
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
+		Environment: []string{"PENTA_PROCESS_HELPER_MODE=stdin"}, Stdin: []byte("example.org\n"),
+	})
+	if result.Status != report.ExecutionCompleted || !strings.HasPrefix(string(result.Stdout), "example.org\n") {
+		t.Fatalf("stdin result = %#v", result)
 	}
 }
 

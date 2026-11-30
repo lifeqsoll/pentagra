@@ -1,10 +1,11 @@
 id: https-landing
 name: HTTPS Landing
-description: DNS, verified TLS certificate metadata, and bounded HTTP HEAD headers; no body or redirect following.
+description: DNS, verified TLS certificate metadata, HTTP security headers, fixed diagnostic HEAD checks, and local read-only templates.
 category: web
 status: implemented
 modules:
   - dns-inventory
   - tls-audit
   - http-analysis
+  - web-template-audit
 tags: [web, tls, external]

@@ -1,7 +1,7 @@
 id: rest-api
 name: REST API
-description: DNS, verified TLS certificate metadata, and bounded HTTP HEAD headers; no route discovery, request body, or authentication.
+description: DNS, verified TLS certificate metadata, HTTP security headers, fixed diagnostic HEAD checks, and local read-only templates; no route discovery, request body, or authentication.
 category: api
 status: implemented
-modules: [dns-inventory, tls-audit, http-analysis]
+modules: [dns-inventory, tls-audit, http-analysis, web-template-audit]
 tags: [api, http, external]

@@ -1,0 +1,14 @@
+id: penta-swagger-head
+info:
+  name: Public Swagger documentation endpoint
+  author: PENTA
+  severity: low
+  description: The Swagger documentation endpoint responded to a metadata-only HEAD request.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/swagger"
+    matchers:
+      - type: status
+        status:
+          - 200

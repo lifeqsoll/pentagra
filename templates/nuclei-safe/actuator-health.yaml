@@ -1,0 +1,14 @@
+id: penta-actuator-health-head
+info:
+  name: Public actuator health endpoint
+  author: PENTA
+  severity: info
+  description: The actuator health endpoint responded to a metadata-only HEAD request.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/actuator/health"
+    matchers:
+      - type: status
+        status:
+          - 200

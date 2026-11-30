@@ -1,0 +1,14 @@
+id: penta-openapi-head
+info:
+  name: Public OpenAPI document endpoint
+  author: PENTA
+  severity: low
+  description: The OpenAPI document endpoint responded to a metadata-only HEAD request.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/openapi.json"
+    matchers:
+      - type: status
+        status:
+          - 200

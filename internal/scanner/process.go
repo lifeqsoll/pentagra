@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,6 +37,7 @@ type ProcessLimits struct {
 	Timeout        time.Duration
 	MaxOutputBytes int
 	Environment    []string
+	Stdin          []byte
 }
 
 // ProcessRunner executes a Tool Manager-verified binary directly, without a
@@ -118,6 +120,9 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	if outputLimit < 1 || outputLimit > maxProcessOutputLimit {
 		return finish(report.ExecutionFailedStart, "configured output limit is outside the supported range")
 	}
+	if len(limits.Stdin) > 1<<20 {
+		return finish(report.ExecutionFailedStart, "configured tool input exceeds the supported byte limit")
+	}
 	workDir, cleanup, err := runner.workspace()
 	if err != nil {
 		return finish(report.ExecutionFailedStart, "workspace-local process directory is unavailable")
@@ -135,6 +140,7 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	}
 	command.Stdout = output.stream(false)
 	command.Stderr = output.stream(true)
+	command.Stdin = bytes.NewReader(limits.Stdin)
 
 	runErr := command.Run()
 	result.Stdout = output.bytes(false)

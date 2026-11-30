@@ -1,0 +1,7 @@
+id: passive-attack-surface
+name: Passive Attack Surface
+description: Collect scoped DNS records and subdomain metadata from configured passive sources.
+category: network
+status: implemented
+modules: [dns-inventory, passive-subdomain-discovery]
+tags: [dns, passive, external]

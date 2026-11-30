@@ -1,0 +1,14 @@
+id: penta-graphiql-head
+info:
+  name: Public GraphiQL endpoint
+  author: PENTA
+  severity: low
+  description: The GraphiQL endpoint responded to a metadata-only HEAD request.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/graphiql"
+    matchers:
+      - type: status
+        status:
+          - 200

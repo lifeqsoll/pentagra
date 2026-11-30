@@ -1,8 +1,10 @@
 package wizard
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -50,13 +52,18 @@ func TestSavedAnswersRejectSymlinkAndOversizeFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, link); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := (Store{Path: link}).Load(); err == nil {
-		t.Fatal("symlinked answer file was accepted")
-	}
-	if err := os.Remove(link); err != nil {
-		t.Fatal(err)
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) {
+			t.Logf("symlink rejection check unavailable on this filesystem: %v", err)
+		} else {
+			t.Fatal(err)
+		}
+	} else {
+		if _, err := (Store{Path: link}).Load(); err == nil {
+			t.Fatal("symlinked answer file was accepted")
+		}
+		if err := os.Remove(link); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := os.WriteFile(link, make([]byte, maxSavedAnswersBytes+1), 0o600); err != nil {
 		t.Fatal(err)

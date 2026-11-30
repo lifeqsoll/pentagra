@@ -1,0 +1,23 @@
+id: web-template-audit
+version: 0.1.0
+description: Run the workspace-pinned PENTA read-only HTTP HEAD template set without updates or external callbacks.
+status: implemented
+dependencies: [http-analysis]
+applicable_profiles: [https-landing, web-application, rest-api]
+required_tools: [nuclei]
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 2m
+rate_limit: 3
+input_schema:
+  type: object
+  required: [target, port, template_set]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+    template_set: {type: string}
+output_schema:
+  type: object
+  properties:
+    findings: {type: array}

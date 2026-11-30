@@ -6,6 +6,7 @@ engagement:
 targets:
   domains:
     - example.org
+    - '*.example.org'
   ips:
     - 192.0.2.10
   cidrs:
@@ -29,11 +30,14 @@ policy:
     - 443
   allowed_methods:
     - HEAD
+    - OPTIONS
     - TLS_HANDSHAKE
     - NETWORK_SERVICE_AUDIT
+    - NUCLEI_HTTP_SAFE
   allowed_categories:
     - dns
     - tls
     - http
     - network
+    - vulnerability
   time_windows: []

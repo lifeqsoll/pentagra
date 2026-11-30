@@ -1,0 +1,14 @@
+id: penta-git-head-file-head
+info:
+  name: Public Git metadata path
+  author: PENTA
+  severity: medium
+  description: The Git metadata path responded to a metadata-only HEAD request; file contents were not requested.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/.git/HEAD"
+    matchers:
+      - type: status
+        status:
+          - 200

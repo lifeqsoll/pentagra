@@ -43,8 +43,8 @@ func plannerScope() scope.Scope {
 		Targets:    scope.Targets{Domains: []string{"example.org"}},
 		Policy: scope.Policy{
 			Passive: true, ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
-			AllowedPorts: []int{80, 443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE"},
-			AllowedCategories: []string{"dns", "http", "tls"},
+			AllowedPorts: []int{80, 443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE", "NUCLEI_HTTP_SAFE"},
+			AllowedCategories: []string{"dns", "http", "tls", "vulnerability"},
 		},
 	}
 }
@@ -78,6 +78,45 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	}
 }
 
+func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
+	for _, test := range []struct {
+		id, category, method string
+	}{
+		{"passive-subdomain-discovery", "dns", "SUBDOMAIN_DISCOVERY"},
+		{"web-template-audit", "vulnerability", "NUCLEI_HTTP_SAFE"},
+	} {
+		category, method := categoryAndMethod(modules.Module{ID: test.id})
+		if category != test.category || method != test.method {
+			t.Errorf("categoryAndMethod(%q) = %q, %q; want %q, %q", test.id, category, method, test.category, test.method)
+		}
+	}
+}
+
+func TestBuildPlanDistributesDiscoveredHostBudgetAcrossScopedDomains(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "passive discovery", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"example.org", "other.example.org"}},
+		Policy:     scope.Policy{Passive: true, MaxRate: 5, MaxConcurrency: 2, MaxHosts: 4, AllowedCategories: []string{"dns"}},
+	}
+	plan, err := BuildPlan("passive-attack-surface", nil, nil, "passive", parsedTargets(t, "example.org", "other.example.org"), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var discoveryTasks []Task
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "passive-subdomain-discovery" {
+			discoveryTasks = append(discoveryTasks, task)
+		}
+	}
+	if len(discoveryTasks) != 2 || discoveryTasks[0].MaxDiscoveredHosts != 1 || discoveryTasks[1].MaxDiscoveredHosts != 1 {
+		t.Fatalf("discovery budget was not split across two domains: %#v", discoveryTasks)
+	}
+}
+
 func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {
@@ -91,7 +130,7 @@ func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	for _, task := range plan.Tasks {
 		got = append(got, task.ModuleID)
 	}
-	if !reflect.DeepEqual(got, []string{"dns-inventory", "tls-audit", "http-analysis"}) {
+	if !reflect.DeepEqual(got, []string{"dns-inventory", "tls-audit", "http-analysis", "web-template-audit"}) {
 		t.Fatalf("built-in web plan = %v", got)
 	}
 }

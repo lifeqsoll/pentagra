@@ -1,0 +1,14 @@
+id: penta-metrics-head
+info:
+  name: Public metrics endpoint
+  author: PENTA
+  severity: low
+  description: The metrics endpoint responded to a metadata-only HEAD request.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/metrics"
+    matchers:
+      - type: status
+        status:
+          - 200

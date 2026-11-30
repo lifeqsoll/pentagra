@@ -20,22 +20,23 @@ type Plan struct {
 }
 
 type Task struct {
-	ID              string
-	ModuleID        string
-	Target          target.Target
-	Port            int
-	Action          scope.Action
-	Method          string
-	Category        string
-	Rate            int
-	Concurrency     int
-	HostsRequested  int
-	Preset          string
-	Timeout         time.Duration
-	Dependencies    []string
-	InitialStatus   report.ExecutionStatus
-	InitialReason   string
-	AuthorizedScope scope.Scope `json:"-"`
+	ID                 string
+	ModuleID           string
+	Target             target.Target
+	Port               int
+	Action             scope.Action
+	Method             string
+	Category           string
+	Rate               int
+	Concurrency        int
+	HostsRequested     int
+	MaxDiscoveredHosts int
+	Preset             string
+	Timeout            time.Duration
+	Dependencies       []string
+	InitialStatus      report.ExecutionStatus
+	InitialReason      string
+	AuthorizedScope    scope.Scope `json:"-"`
 }
 
 type SchedulerLimits struct {

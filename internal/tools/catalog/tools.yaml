@@ -253,7 +253,7 @@ tools:
     profiles: [web, network, server, cloud, enterprise]
     estimated_size_bytes: 125829120
     project_url: https://github.com/projectdiscovery/nuclei
-    warning: Templates can perform network requests; PENTA does not invoke this tool until a scoped module is implemented.
+    warning: PENTA invokes only an explicit workspace-local allowlisted read-only template set; updates and external callbacks are disabled.
     go_source:
       module: github.com/projectdiscovery/nuclei/v3/cmd/nuclei
       version: v3.11.1

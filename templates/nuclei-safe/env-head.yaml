@@ -1,0 +1,14 @@
+id: penta-env-file-head
+info:
+  name: Public environment file path
+  author: PENTA
+  severity: medium
+  description: The environment file path responded to a metadata-only HEAD request; file contents were not requested.
+http:
+  - method: HEAD
+    path:
+      - "{{BaseURL}}/.env"
+    matchers:
+      - type: status
+        status:
+          - 200

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -501,13 +503,18 @@ func TestWriteAuditReportIsPrivateAtomicAndWorkspaceBound(t *testing.T) {
 	}
 	externalDir := t.TempDir()
 	if err := os.Symlink(externalDir, filepath.Join(root, "escape")); err != nil {
-		t.Fatalf("create workspace symlink fixture: %v", err)
-	}
-	if _, err := writeAuditReport("escape/created/report.json", input); err == nil {
-		t.Fatal("writeAuditReport accepted a symlink path outside the workspace")
-	}
-	if _, err := os.Stat(filepath.Join(externalDir, "created")); !os.IsNotExist(err) {
-		t.Fatalf("outside directory was created before path validation: err=%v", err)
+		if errors.Is(err, syscall.EINVAL) || errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EPERM) {
+			t.Logf("symlink containment check unavailable on this filesystem: %v", err)
+		} else {
+			t.Fatalf("create workspace symlink fixture: %v", err)
+		}
+	} else {
+		if _, err := writeAuditReport("escape/created/report.json", input); err == nil {
+			t.Fatal("writeAuditReport accepted a symlink path outside the workspace")
+		}
+		if _, err := os.Stat(filepath.Join(externalDir, "created")); !os.IsNotExist(err) {
+			t.Fatalf("outside directory was created before path validation: err=%v", err)
+		}
 	}
 }
 

@@ -1,0 +1,21 @@
+id: passive-subdomain-discovery
+version: 0.1.0
+description: Discover in-scope subdomains through explicitly configured passive sources.
+status: implemented
+dependencies: []
+applicable_profiles: [passive-attack-surface]
+required_tools: [subfinder]
+permissions: [network:passive]
+risk_level: low
+activity: passive
+timeout: 2m
+rate_limit: 3
+input_schema:
+  type: object
+  required: [target]
+  properties:
+    target: {type: string}
+output_schema:
+  type: object
+  properties:
+    subdomains: {type: array}
