@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net"
 	"net/netip"
 	"net/url"
@@ -21,9 +22,13 @@ import (
 	"penta/internal/security"
 )
 
-const maxRedirects = 5
+const (
+	maxRedirects           = 5
+	maxDiagnosticReadBytes = 4096
+)
 
-var fixedPaths = []string{"/", "/metrics", "/actuator/health", "/health", "/swagger", "/openapi.json", "/graphiql", "/.git/HEAD", "/.env"}
+var fixedPaths = []string{"/", "/metrics", "/actuator", "/actuator/health", "/health", "/swagger", "/openapi.json", "/graphiql", "/.git/HEAD", "/.env"}
+var diagnosticGETPaths = []string{"/metrics", "/actuator", "/actuator/health", "/health", "/swagger", "/openapi.json", "/graphiql", "/.git/HEAD", "/.env"}
 
 type Resolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
@@ -88,29 +93,77 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		return result
 	}
 	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "OPTIONS"); err != nil {
-		result.Reason = "CORS preflight check skipped because OPTIONS is outside the authorized scope"
+		appendReason(&result, "CORS preflight skipped because OPTIONS is outside the authorized scope")
 	} else {
 		optionsIPs, optionsStatus, optionsReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "OPTIONS")
 		if optionsStatus != "" {
-			result.Reason = security.Redact(optionsReason)
+			if optionsStatus == report.ExecutionCancelled {
+				result.Status = optionsStatus
+				appendReason(&result, optionsReason)
+				return result
+			}
+			markPartial(&result, "CORS preflight unavailable: "+security.Redact(optionsReason))
 		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
 			result.Status, result.Reason = report.ExecutionCancelled, "execution cancelled while rate limiting CORS preflight"
 			return result
 		} else {
 			optionsArgs, argsErr := HTTPXOptionsArgs(task, baseURL, optionsIPs)
 			if argsErr != nil {
-				result.Reason = security.Redact(argsErr.Error())
+				markPartial(&result, "CORS preflight could not be prepared: "+security.Redact(argsErr.Error()))
 			} else {
 				optionsProcess := adapter.Runner.Run(ctx, "httpx", optionsArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
 				if optionsProcess.Status != report.ExecutionCompleted {
-					result.Status, result.Reason = optionsProcess.Status, security.Redact(optionsProcess.Reason)
+					if optionsProcess.Status == report.ExecutionCancelled {
+						result.Status = optionsProcess.Status
+						appendReason(&result, "CORS preflight cancelled: "+security.Redact(optionsProcess.Reason))
+						return result
+					}
+					markPartial(&result, fmt.Sprintf("CORS preflight failed (%s): %s", optionsProcess.Status, security.Redact(optionsProcess.Reason)))
+				} else {
+					optionsRecords, optionsParseErr := ParseJSONL(optionsProcess.Stdout)
+					result = mergeResults(result, Normalize(task, optionsRecords))
+					if optionsParseErr != nil {
+						markPartial(&result, "CORS preflight output could not be parsed: "+security.Redact(optionsParseErr.Error()))
+					}
+				}
+			}
+		}
+	}
+	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "GET"); err != nil {
+		appendReason(&result, "diagnostic GET checks skipped because GET is outside the authorized scope")
+	} else {
+		getIPs, getStatus, getReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "GET")
+		if getStatus == report.ExecutionCancelled {
+			result.Status = getStatus
+			appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getReason))
+			return result
+		}
+		if getStatus == report.ExecutionDeniedScope {
+			appendReason(&result, "diagnostic GET skipped: "+security.Redact(getReason))
+		} else if getStatus != "" {
+			markPartial(&result, "diagnostic GET target resolution failed: "+security.Redact(getReason))
+		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
+			result.Status, result.Reason = report.ExecutionCancelled, "execution cancelled while rate limiting diagnostic GET checks"
+			return result
+		} else {
+			getArgs, argsErr := HTTPXDiagnosticGETArgs(task, baseURL, getIPs)
+			if argsErr != nil {
+				markPartial(&result, "diagnostic GET could not be prepared: "+security.Redact(argsErr.Error()))
+			} else {
+				getProcess := adapter.Runner.Run(ctx, "httpx", getArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
+				if getProcess.Status == report.ExecutionCancelled {
+					result.Status = getProcess.Status
+					appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getProcess.Reason))
 					return result
 				}
-				optionsRecords, optionsParseErr := ParseJSONL(optionsProcess.Stdout)
-				result = mergeResults(result, Normalize(task, optionsRecords))
-				if optionsParseErr != nil {
-					result.Status, result.Reason = report.ExecutionFailedParse, security.Redact(optionsParseErr.Error())
-					return result
+				if getProcess.Status != report.ExecutionCompleted {
+					markPartial(&result, fmt.Sprintf("diagnostic GET failed (%s): %s", getProcess.Status, security.Redact(getProcess.Reason)))
+				} else {
+					getRecords, getParseErr := ParseJSONL(getProcess.Stdout)
+					result = mergeResults(result, Normalize(task, getRecords))
+					if getParseErr != nil {
+						markPartial(&result, "diagnostic GET output could not be parsed: "+security.Redact(getParseErr.Error()))
+					}
 				}
 			}
 		}
@@ -126,7 +179,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	for hop := 0; hop < maxRedirects && location != ""; hop++ {
 		nextURL, redirectErr := ScopedRedirect(task, currentURL, location)
 		if redirectErr != nil {
-			result.Reason = "redirect chain stopped at an out-of-scope or unsafe destination"
+			appendReason(&result, "redirect chain stopped at an out-of-scope or unsafe destination")
 			break
 		}
 		parsed, _ := url.Parse(nextURL)
@@ -134,7 +187,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		port := effectivePort(parsed)
 		hopIPs, hopStatus, hopReason := adapter.authorizedIPs(ctx, task, host, port, "HEAD")
 		if hopStatus != "" {
-			result.Reason = "redirect chain stopped: " + security.Redact(hopReason)
+			appendReason(&result, "redirect chain stopped: "+security.Redact(hopReason))
 			break
 		}
 		if err := waitForRequestRate(ctx, task.Rate); err != nil {
@@ -143,7 +196,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		}
 		hopArgs, argsErr := httpxArgs(task, nextURL, hopIPs, "HEAD", false, false)
 		if argsErr != nil {
-			result.Reason = "redirect chain stopped because its destination was invalid"
+			appendReason(&result, "redirect chain stopped because its destination was invalid")
 			break
 		}
 		hopProcess := adapter.Runner.Run(ctx, "httpx", hopArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
@@ -169,6 +222,25 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 
 func HTTPXArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr) ([]string, error) {
 	return httpxArgs(task, rawURL, resolvedIPs, "HEAD", true, false)
+}
+
+func HTTPXDiagnosticGETArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr) ([]string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Hostname() == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
+		return nil, fmt.Errorf("diagnostic GET URL must be a valid http(s) endpoint")
+	}
+	if err := authorizeHTTPMethod(task, parsed.Hostname(), effectivePort(parsed), "GET"); err != nil {
+		return nil, fmt.Errorf("diagnostic GET is not authorized by scope")
+	}
+	if len(resolvedIPs) == 0 {
+		return nil, fmt.Errorf("diagnostic GET requires at least one explicitly scoped resolved address")
+	}
+	for _, address := range resolvedIPs {
+		if !address.IsValid() || authorizeHTTPMethod(task, address.Unmap().String(), effectivePort(parsed), "GET") != nil {
+			return nil, fmt.Errorf("diagnostic GET address is not authorized by scope")
+		}
+	}
+	return httpxArgs(task, rawURL, resolvedIPs, "GET", true, false)
 }
 
 func HTTPXOptionsArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr) ([]string, error) {
@@ -207,15 +279,27 @@ func httpxArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr, metho
 		return nil, fmt.Errorf("httpx requires at least one explicitly scoped resolved address")
 	}
 	sort.Strings(addresses)
-	if method != "HEAD" && method != "OPTIONS" {
+	if method != "HEAD" && method != "OPTIONS" && method != "GET" {
 		return nil, fmt.Errorf("httpx method is not supported by the scoped metadata adapter")
 	}
-	args := []string{"-u", rawURL, "-j", "-sc", "-title", "-location", "-server", "-td", "-irh", "-duc", "-silent", "-nc", "-x", method, "-rl", strconv.Itoa(task.Rate), "-t", strconv.Itoa(task.Concurrency), "-allow", strings.Join(addresses, ",")}
+	if method == "GET" && (!includeFixedPaths || corsHeaders) {
+		return nil, fmt.Errorf("GET is limited to fixed diagnostic paths")
+	}
+	args := []string{"-u", rawURL, "-j", "-sc", "-location", "-irh", "-nfs", "-duc", "-silent", "-nc", "-x", method, "-rl", strconv.Itoa(task.Rate), "-t", strconv.Itoa(task.Concurrency), "-allow", strings.Join(addresses, ",")}
+	if method == "GET" {
+		args = append(args, "-rstr", strconv.Itoa(maxDiagnosticReadBytes))
+	} else {
+		args = append(args, "-title", "-server", "-td")
+	}
 	if corsHeaders {
 		args = append(args, "-H", "Origin: https://penta.invalid", "-H", "Access-Control-Request-Method: GET")
 	}
 	if includeFixedPaths {
-		args = append(args, "-path", strings.Join(fixedPaths, ","))
+		paths := fixedPaths
+		if method == "GET" {
+			paths = diagnosticGETPaths
+		}
+		args = append(args, "-path", strings.Join(paths, ","))
 	}
 	return args, nil
 }
@@ -246,13 +330,17 @@ func ParseJSONL(data []byte) ([]Record, error) {
 		record.Scheme = decodeString("scheme")
 		record.Path = decodeString("path")
 		record.Method = strings.ToUpper(decodeString("method"))
-		record.Title = security.Redact(decodeString("title"))
-		record.WebServer = security.Redact(decodeString("webserver"))
-		record.Location = cleanLocation(decodeString("location"))
+		if record.Method != "GET" {
+			record.Title = security.Redact(decodeString("title"))
+			record.WebServer = security.Redact(decodeString("webserver"))
+			record.Location = cleanLocation(decodeString("location"))
+		}
 		record.Port = jsonInt(value["port"])
 		record.StatusCode = jsonInt(value["status_code"])
-		_ = json.Unmarshal(value["tech"], &record.Tech)
-		record.Tech = safeStrings(record.Tech)
+		if record.Method != "GET" {
+			_ = json.Unmarshal(value["tech"], &record.Tech)
+			record.Tech = safeStrings(record.Tech)
+		}
 		record.Header = safeHeaders(value["header"])
 		if len(record.Header) == 0 {
 			record.Header = safeHeaders(value["raw_header"])
@@ -341,11 +429,15 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		}
 		evidenceID := stableID("evidence", fmt.Sprintf("httpx|%s|%d|%s|%s", host, record.StatusCode, path, method))
 		content := fmt.Sprintf("method=%s; status=%d; url=%s", method, record.StatusCode, safeURL)
-		if record.WebServer != "" {
-			content += "; server=" + security.Redact(record.WebServer)
+		webServer, tech, location := record.WebServer, record.Tech, record.Location
+		if method == "GET" {
+			webServer, tech, location = "", nil, ""
 		}
-		if record.Location != "" {
-			content += "; location=" + record.Location
+		if webServer != "" {
+			content += "; server=" + security.Redact(webServer)
+		}
+		if location != "" {
+			content += "; location=" + location
 		}
 		keys := make([]string, 0, len(record.Header))
 		for key := range record.Header {
@@ -355,13 +447,13 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		for _, key := range keys {
 			content += "; " + key + "=" + security.Redact(record.Header[key])
 		}
-		for _, tech := range record.Tech {
-			content += "; tech=" + tech
+		for _, detectedTech := range tech {
+			content += "; tech=" + detectedTech
 		}
 		result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "http_response_metadata", SourceTool: "httpx", Summary: fmt.Sprintf("HTTP %s returned status %d for %s", method, record.StatusCode, safeURL), Content: security.Redact(content), CollectedAt: time.Now().UTC()})
 		result.Assets = append(result.Assets,
 			report.Asset{ID: hostID, Type: "host", Name: host, Address: host, Source: "httpx", Confidence: 0.99, EvidenceIDs: []string{evidenceID}},
-			report.Asset{ID: serviceID, Type: "web_service", Name: scheme, Address: net.JoinHostPort(host, strconv.Itoa(port)), Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"status_code": record.StatusCode, "server": security.Redact(record.WebServer)}},
+			report.Asset{ID: serviceID, Type: "web_service", Name: scheme, Address: net.JoinHostPort(host, strconv.Itoa(port)), Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"status_code": record.StatusCode, "server": security.Redact(webServer)}},
 			report.Asset{ID: endpointID, Type: "web_endpoint", Name: path, Address: safeURL, Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}},
 		)
 		result.Relations = append(result.Relations, relation(hostID, serviceID, report.RelationExposes, evidenceID), relation(serviceID, endpointID, report.RelationRuns, evidenceID))
@@ -370,12 +462,28 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		} else if path == "/" && method == "OPTIONS" {
 			result.Findings = append(result.Findings, corsFinding(endpointID, evidenceID, record.Header)...)
 		}
-		if fixedDiagnosticPath(path) && record.StatusCode >= 200 && record.StatusCode < 400 {
+		if fixedDiagnosticPath(path) && (method == "HEAD" || method == "GET") && record.StatusCode >= 200 && record.StatusCode < 400 {
 			severity, confidence := "low", 0.7
 			if path == "/.env" || path == "/.git/HEAD" {
 				severity, confidence = "medium", 0.8
 			}
-			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "diagnostic|"+host+"|"+path), Title: "Public diagnostic endpoint responds to HEAD", Description: "A fixed diagnostic or sensitive-path check returned a successful HTTP status. The response body was not collected.", Rationale: "Unauthenticated diagnostic endpoints can reveal operational information; a successful HEAD response confirms reachability but does not establish that sensitive content is readable.", Category: "web-exposure", Severity: severity, Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: confidence, Impact: "The endpoint may disclose operational or repository metadata if its GET response is also accessible.", Remediation: "Restrict diagnostic endpoints to trusted operators and verify sensitive paths are not served."})
+			title := "Public diagnostic endpoint responds to HEAD"
+			description := "A fixed diagnostic or sensitive-path check returned a successful HTTP status. The response body was not collected."
+			rationale := "Unauthenticated diagnostic endpoints can reveal operational information; a successful HEAD response confirms reachability but does not establish that sensitive content is readable."
+			impact := "The endpoint may disclose operational or repository metadata if its GET response is also accessible."
+			if method == "GET" {
+				title = "Public diagnostic endpoint responds to GET"
+				description = "A fixed diagnostic or sensitive-path GET request returned a successful HTTP status. The response body was deliberately not retained."
+				rationale = "An unauthenticated GET request reached a fixed diagnostic or sensitive path. Status and allowlisted headers were recorded, but the response body was not retained, so sensitive content exposure is not confirmed."
+				impact = "The route responds to GET; disclosure of sensitive content remains unconfirmed because the response body was not inspected."
+				if confidence > 0.7 {
+					confidence = 0.7
+				}
+				if severity == "medium" {
+					severity = "low"
+				}
+			}
+			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "diagnostic|"+host+"|"+path+"|"+method), Title: title, Description: description, Rationale: rationale, Category: "web-exposure", Severity: severity, Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: confidence, Impact: impact, Remediation: "Restrict diagnostic endpoints to trusted operators and verify sensitive paths are not served."})
 		}
 		for i := range result.Findings {
 			if result.Findings[i].Asset == endpointID && result.Findings[i].EvidenceID == evidenceID {
@@ -492,6 +600,7 @@ func safeHeaders(raw json.RawMessage) map[string]string {
 		"strict-transport-security": {}, "content-security-policy": {}, "x-frame-options": {},
 		"x-content-type-options": {}, "referrer-policy": {}, "access-control-allow-origin": {},
 		"access-control-allow-credentials": {}, "server": {}, "x-powered-by": {},
+		"content-type": {}, "content-length": {},
 	}
 	var values map[string]json.RawMessage
 	if json.Unmarshal(raw, &values) == nil {
@@ -529,7 +638,22 @@ func addSafeHeader(result map[string]string, allowed map[string]struct{}, key, v
 	if _, ok := allowed[strings.ToLower(canonical)]; !ok {
 		return
 	}
-	value = security.Redact(strings.TrimSpace(value))
+	value = strings.TrimSpace(value)
+	switch strings.ToLower(canonical) {
+	case "content-type":
+		mediaType, _, err := mime.ParseMediaType(value)
+		if err != nil {
+			return
+		}
+		value = mediaType
+	case "content-length":
+		length, err := strconv.ParseUint(value, 10, 64)
+		if err != nil {
+			return
+		}
+		value = strconv.FormatUint(length, 10)
+	}
+	value = security.Redact(value)
 	if value == "" {
 		return
 	}
@@ -569,14 +693,34 @@ func mergeResults(first, next scanner.ModuleResult) scanner.ModuleResult {
 	return deduplicate(first)
 }
 
+func appendReason(result *scanner.ModuleResult, reason string) {
+	reason = security.Redact(strings.TrimSpace(reason))
+	if reason == "" {
+		return
+	}
+	if result.Reason == "" {
+		result.Reason = reason
+		return
+	}
+	result.Reason += "; " + reason
+}
+
+func markPartial(result *scanner.ModuleResult, reason string) {
+	if result.Status == report.ExecutionCompleted || result.Status == report.ExecutionPartial || result.Status == "" {
+		result.Status = report.ExecutionPartial
+	}
+	appendReason(result, reason)
+}
+
 func deduplicate(result scanner.ModuleResult) scanner.ModuleResult {
-	assetSeen := make(map[string]struct{})
-	assets := result.Assets[:0]
+	assetIndices := make(map[string]int)
+	assets := make([]report.Asset, 0, len(result.Assets))
 	for _, asset := range result.Assets {
-		if _, exists := assetSeen[asset.ID]; exists {
+		if index, exists := assetIndices[asset.ID]; exists {
+			assets[index].EvidenceIDs = mergeEvidenceIDs(assets[index].EvidenceIDs, asset.EvidenceIDs)
 			continue
 		}
-		assetSeen[asset.ID] = struct{}{}
+		assetIndices[asset.ID] = len(assets)
 		assets = append(assets, asset)
 	}
 	result.Assets = assets
@@ -600,17 +744,35 @@ func deduplicate(result scanner.ModuleResult) scanner.ModuleResult {
 		evidence = append(evidence, item)
 	}
 	result.Evidence = evidence
-	relationSeen := make(map[string]struct{})
-	relations := result.Relations[:0]
+	relationIndices := make(map[string]int)
+	relations := make([]report.Relation, 0, len(result.Relations))
 	for _, item := range result.Relations {
-		if _, exists := relationSeen[item.ID]; exists {
+		if index, exists := relationIndices[item.ID]; exists {
+			relations[index].EvidenceIDs = mergeEvidenceIDs(relations[index].EvidenceIDs, item.EvidenceIDs)
 			continue
 		}
-		relationSeen[item.ID] = struct{}{}
+		relationIndices[item.ID] = len(relations)
 		relations = append(relations, item)
 	}
 	result.Relations = relations
 	return result
+}
+
+func mergeEvidenceIDs(existing, incoming []string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	merged := make([]string, 0, len(existing)+len(incoming))
+	for _, id := range append(append([]string(nil), existing...), incoming...) {
+		if strings.TrimSpace(id) == "" {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		merged = append(merged, id)
+	}
+	sort.Strings(merged)
+	return merged
 }
 
 func relation(from, to string, relationType report.RelationType, evidenceID string) report.Relation {
@@ -702,7 +864,7 @@ func schemeForPort(port int) string {
 }
 
 func fixedDiagnosticPath(path string) bool {
-	for _, fixed := range fixedPaths[1:] {
+	for _, fixed := range diagnosticGETPaths {
 		if path == fixed {
 			return true
 		}

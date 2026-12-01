@@ -45,6 +45,20 @@ func TestFirewallSaveToolVersionMarkersMatchCommandOutput(t *testing.T) {
 	}
 }
 
+func TestHTTPXVersionMarkerMatchesPinnedCommandOutput(t *testing.T) {
+	registry, err := LoadFS(Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tool, ok := registry.Get("httpx")
+	if !ok {
+		t.Fatal("httpx is missing from the tool catalog")
+	}
+	if version, ok := versionFromOutput("[INF] Current Version: v1.12.0\n", tool.VersionMarker); !ok || version != "v1.12.0" {
+		t.Fatalf("httpx version marker %q parsed %q, %t; want v1.12.0", tool.VersionMarker, version, ok)
+	}
+}
+
 type runnerCall struct {
 	executable string
 	args       []string

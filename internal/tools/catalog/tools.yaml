@@ -170,7 +170,7 @@ tools:
     description: HTTP metadata and service probing utility.
     executable: httpx
     version_args: [-version]
-    version_marker: httpx
+    version_marker: Current Version
     supported_os: [linux]
     supported_arch: [amd64, arm64]
     presets: [core, web, full]

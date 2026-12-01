@@ -13,7 +13,7 @@ These modules currently have adapters registered in the planner/orchestrator:
 | `mail-starttls-audit` | SMTP checks follow MX records (or implicit-MX fallback when no MX exists); IMAP/POP3 use the explicitly supplied host. Each MX name and resolved address is scope-checked before a paced, unauthenticated metadata probe. |
 | `passive-subdomain-discovery` | Passive subdomain collection through `subfinder`. |
 | `tls-audit` | A verified TLS baseline, per-version TLS 1.0–1.3 probes, and five selected TLS 1.2 cipher probes. Each connection is reauthorized and paced. |
-| `http-analysis` | Scoped HTTP metadata and fixed-path checks through `httpx`. |
+| `http-analysis` | Scoped HTTP metadata through `httpx`, including fixed-path HEAD checks and scope-authorized diagnostic GET metadata. |
 | `web-template-audit` | Workspace-pinned Nuclei templates using the configured read-only request set. |
 | `network-service-audit` | Scoped TCP connect and service/version checks plus a fixed set of SSH, SMB, and RDP NSE metadata checks through Nmap XML output. |
 | `linux-inventory`, `network-inventory`, `proxy-inventory`, `vpn-inventory`, `core-inventory` | Read-only, module-scoped local inventory. Optional commands and unreadable sources report per-source status. |
@@ -38,6 +38,7 @@ Every `penta scan` profile uses the planner and orchestrator, including single-t
 - Mail transport checks cap MX expansion at four hosts and four resolved addresses per task. SMTP checks do not submit mail or authenticate. Every expanded MX name and each resolved address must independently be in scope; excluded destinations are reported and not probed.
 - `container-inventory` audits Docker and Podman metadata only on a local Linux target. Runtime tools are optional; missing or failed runtimes produce per-runtime status and a partial module result. Inspect is bounded to 32 containers per runtime and batched in groups of eight. Kubernetes API inventory, image-layer scanning, and Windows containers are not implemented.
 - `kubernetes-inventory` reads only bounded, regular YAML manifests directly under `/etc/kubernetes/manifests`; it rejects symlinks and YAML aliases, omits raw manifests and host paths, and reports partial status for malformed or unreadable files. It does not load kubeconfig credentials or connect to a Kubernetes API. RBAC/API inventory, non-static workload discovery, image-layer scanning, and Windows containers are not implemented.
+- HTTP diagnostic GET checks run only when GET is explicitly allowed by scope and only against the fixed paths `/metrics`, `/actuator`, `/actuator/health`, `/health`, `/swagger`, `/openapi.json`, `/graphiql`, `/.git/HEAD`, and `/.env`. httpx is limited to reading 4 KiB per response; only status and allowlisted headers are normalized, and response bodies are not stored. GET redirects are not followed. A successful status confirms that a route responds, not that sensitive content is readable.
 - Nuclei sends HEAD requests only. Its local template set is bounded and is not a substitute for a general-purpose vulnerability template catalog.
 - `compare` and `update` are unavailable commands. No differential scan or plugin workflow is implemented.
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -15,7 +17,7 @@ import (
 	"penta/internal/tools"
 )
 
-const httpxFixture = `{"url":"https://example.org/","input":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200,"title":"Example","webserver":"nginx/1.25","location":"","tech":["nginx"],"header":{"Server":"nginx/1.25","X-Powered-By":"Express/4.17.1","Access-Control-Allow-Origin":"*","Access-Control-Allow-Credentials":"true","Set-Cookie":"session=private-token"}}`
+const httpxFixture = `{"url":"https://example.org/","input":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200,"title":"Example","webserver":"nginx/1.25","location":"","tech":["nginx"],"header":{"Server":"nginx/1.25","X-Powered-By":"Express/4.17.1","Access-Control-Allow-Origin":"*","Access-Control-Allow-Credentials":"true","Content-Type":"text/html; charset=utf-8; boundary=private-response-body","Content-Length":"128","Set-Cookie":"session=private-token"},"body":"private-response-body"}`
 
 func TestParseHTTPXJSONLRetainsValidLinesAndRedactsHeaders(t *testing.T) {
 	input := httpxFixture + "\ninvalid-json\n{\"url\":\"https://api.example.org/\",\"status_code\":204}\n"
@@ -26,8 +28,25 @@ func TestParseHTTPXJSONLRetainsValidLinesAndRedactsHeaders(t *testing.T) {
 	if records[0].StatusCode != 200 || records[0].Header["Access-Control-Allow-Origin"] != "*" {
 		t.Fatalf("HTTP record was not parsed: %#v", records[0])
 	}
+	if records[0].Header["Content-Type"] != "text/html" || records[0].Header["Content-Length"] != "128" {
+		t.Fatalf("allowlisted content metadata was not retained: %#v", records[0].Header)
+	}
 	if _, exists := records[0].Header["Set-Cookie"]; exists {
 		t.Fatalf("sensitive response header was retained: %#v", records[0].Header)
+	}
+}
+
+func TestParseHTTPXGETDropsBodyDerivedSummaryFields(t *testing.T) {
+	input := `{"url":"https://example.org/metrics","host":"example.org","scheme":"https","port":"443","path":"/metrics","method":"GET","status_code":200,"title":"Private page title","webserver":"nginx/1.25","location":"https://example.org/private?token=private-token","tech":["PrivateFramework:9.9"],"words":12,"lines":4,"header":{"Content-Type":"text/plain; charset=utf-8","Server":"nginx/1.25","Set-Cookie":"session=private-token"},"body":"private-response-body"}`
+	records, err := ParseJSONL([]byte(input))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("ParseJSONL() records=%#v err=%v", records, err)
+	}
+	if records[0].Title != "" || records[0].WebServer != "" || records[0].Location != "" || len(records[0].Tech) != 0 {
+		t.Fatalf("GET parser retained body-derived summaries: %#v", records[0])
+	}
+	if records[0].Header["Content-Type"] != "text/plain" || records[0].Header["Set-Cookie"] != "" {
+		t.Fatalf("GET parser should keep only sanitized allowlisted headers: %#v", records[0].Header)
 	}
 }
 
@@ -52,7 +71,7 @@ func TestHTTPXBuildArgsUsesJSONMetadataAndDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
-	for _, expected := range []string{"-u https://example.org/", "-j", "-sc", "-title", "-location", "-server", "-td", "-irh", "-duc", "-x HEAD", "-rl 4", "-t 2", "-allow 192.0.2.10"} {
+	for _, expected := range []string{"-u https://example.org/", "-j", "-sc", "-title", "-location", "-server", "-td", "-irh", "-nfs", "-duc", "-x HEAD", "-rl 4", "-t 2", "-allow 192.0.2.10"} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("httpx args %q missing %q", joined, expected)
 		}
@@ -78,6 +97,202 @@ func TestHTTPXOptionsArgsUsesOnlyScopedMetadataPreflight(t *testing.T) {
 	if strings.Contains(joined, "-path") || strings.Contains(joined, "-fr") || strings.Contains(joined, "-irr") {
 		t.Fatalf("CORS check should be one bodyless request without redirect following: %s", joined)
 	}
+}
+
+func TestHTTPXDiagnosticGETArgsUsesBoundedFixedPathMetadata(t *testing.T) {
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	task.AuthorizedScope.Policy.AllowedMethods = append(task.AuthorizedScope.Policy.AllowedMethods, "GET")
+	args, err := HTTPXDiagnosticGETArgs(task, "https://example.org/", []netip.Addr{netip.MustParseAddr("192.0.2.10")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(args, " ")
+	for _, expected := range []string{"-x GET", "-rstr 4096", "-path /metrics,/actuator,/actuator/health,/health,/swagger,/openapi.json,/graphiql,/.git/HEAD,/.env", "-irh", "-nfs", "-allow 192.0.2.10"} {
+		if !strings.Contains(joined, expected) {
+			t.Errorf("diagnostic GET args %q missing %q", joined, expected)
+		}
+	}
+	for _, forbidden := range []string{"-title", "-td", "-irr", "-irrb", "-bp", "-sr", "-fr", "-body"} {
+		if strings.Contains(joined, forbidden) {
+			t.Errorf("diagnostic GET args must not collect body-derived output or follow redirects: %s", joined)
+		}
+	}
+}
+
+func TestHTTPXDiagnosticGETArgsRequiresAuthorizedMethodAndResolvedAddress(t *testing.T) {
+	address := netip.MustParseAddr("192.0.2.10")
+	task := httpTask()
+	if _, err := HTTPXDiagnosticGETArgs(task, "https://example.org/", []netip.Addr{address}); err == nil {
+		t.Fatal("GET args accepted a method outside the authorized scope")
+	}
+	task.AuthorizedScope.Policy.AllowedMethods = append(task.AuthorizedScope.Policy.AllowedMethods, "GET")
+	if _, err := HTTPXDiagnosticGETArgs(task, "https://example.org/", []netip.Addr{address}); err == nil {
+		t.Fatal("GET args accepted an address not listed in scope")
+	}
+	task.AuthorizedScope.Targets.IPs = []string{address.String()}
+	if _, err := HTTPXDiagnosticGETArgs(task, "https://example.org/", []netip.Addr{netip.MustParseAddr("198.51.100.22")}); err == nil {
+		t.Fatal("GET args accepted a resolved address outside the authorized scope")
+	}
+}
+
+func TestNormalizeDiagnosticGETFindingKeepsMetadataButNotResponseBody(t *testing.T) {
+	record := Record{
+		URL: "https://example.org/metrics", Host: "example.org", Scheme: "https", Path: "/metrics", Port: 443,
+		Method: "GET", StatusCode: 200, Header: map[string]string{"Content-Type": "text/plain", "Content-Length": "128"},
+	}
+	result := Normalize(httpTask(), []Record{record})
+	if len(result.Findings) != 1 || !strings.Contains(result.Findings[0].Title, "GET") {
+		t.Fatalf("GET diagnostic response should produce a method-specific finding: %#v", result.Findings)
+	}
+	if !strings.Contains(result.Findings[0].Description, "body") || !strings.Contains(result.Evidence[0].Content, "Content-Type=text/plain") {
+		t.Fatalf("GET finding should explain the response-body limit and retain safe metadata: %#v", result)
+	}
+	for _, evidence := range result.Evidence {
+		if strings.Contains(evidence.Content+evidence.Summary, "private-response-body") {
+			t.Fatalf("response body was retained: %#v", evidence)
+		}
+	}
+}
+
+func TestNormalizeGETDoesNotPersistBodyDerivedSummaryFields(t *testing.T) {
+	record := Record{
+		URL: "https://example.org/metrics", Host: "example.org", Scheme: "https", Path: "/metrics", Port: 443,
+		Method: "GET", StatusCode: 200, Title: "Private page title", WebServer: "nginx/1.25", Location: "https://example.org/private?token=private-token", Tech: []string{"PrivateFramework:9.9"},
+	}
+	result := Normalize(httpTask(), []Record{record})
+	if strings.Contains(result.Evidence[0].Content, "Private page title") || strings.Contains(result.Evidence[0].Content, "PrivateFramework") || strings.Contains(result.Evidence[0].Content, "nginx/1.25") || strings.Contains(result.Evidence[0].Content, "private-token") {
+		t.Fatalf("GET body-derived summary fields leaked into evidence: %#v", result.Evidence)
+	}
+	for _, asset := range result.Assets {
+		if asset.Type == "web_service" && asset.Metadata["server"] != "" {
+			t.Fatalf("GET web-service metadata retained a server summary: %#v", asset.Metadata)
+		}
+	}
+}
+
+func TestNormalizeMergesEvidenceForSameDiagnosticEndpointAcrossMethods(t *testing.T) {
+	records := []Record{
+		{URL: "https://example.org/metrics", Host: "example.org", Scheme: "https", Path: "/metrics", Port: 443, Method: "HEAD", StatusCode: 200},
+		{URL: "https://example.org/metrics", Host: "example.org", Scheme: "https", Path: "/metrics", Port: 443, Method: "GET", StatusCode: 200},
+	}
+	result := Normalize(httpTask(), records)
+	var endpoint *report.Asset
+	for i := range result.Assets {
+		if result.Assets[i].Type == "web_endpoint" {
+			endpoint = &result.Assets[i]
+		}
+	}
+	if endpoint == nil || len(endpoint.EvidenceIDs) != 2 {
+		t.Fatalf("same endpoint should retain evidence for HEAD and GET: %#v", result.Assets)
+	}
+	var exposed *report.Relation
+	for i := range result.Relations {
+		if result.Relations[i].Type == report.RelationRuns && result.Relations[i].ToID == endpoint.ID {
+			exposed = &result.Relations[i]
+		}
+	}
+	if exposed == nil || len(exposed.EvidenceIDs) != 2 {
+		t.Fatalf("endpoint relation should retain evidence for both methods: %#v", result.Relations)
+	}
+	if len(result.Findings) != 2 || result.Findings[0].ID == result.Findings[1].ID {
+		t.Fatalf("HEAD and GET findings should remain distinct: %#v", result.Findings)
+	}
+}
+
+func TestHTTPAdapterRunsDiagnosticGETOnlyWhenExplicitlyAuthorized(t *testing.T) {
+	for _, allowGET := range []bool{false, true} {
+		name := "scope_without_get"
+		if allowGET {
+			name = "scope_with_get"
+		}
+		t.Run(name, func(t *testing.T) {
+			tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+			toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+			script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case " $* " in
+  *" -x GET "*) printf '%%s\n' '{"url":"https://example.org/metrics","host":"example.org","scheme":"https","port":"443","path":"/metrics","method":"GET","status_code":200,"header":{"Content-Type":"text/plain"},"body":"private-response-body"}' ;;
+  *) printf '%%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200,"header":{"Strict-Transport-Security":"max-age=31536000"}}' ;;
+esac
+`, tracePath)
+			if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			task := httpTask()
+			task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+			if allowGET {
+				task.AuthorizedScope.Policy.AllowedMethods = append(task.AuthorizedScope.Policy.AllowedMethods, "GET")
+			}
+			resolver := staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
+			runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+			result := (Adapter{Runner: runner, Resolver: resolver}).Run(context.Background(), task)
+			if result.Status != report.ExecutionCompleted {
+				t.Fatalf("HTTP adapter status=%s reason=%q", result.Status, result.Reason)
+			}
+			invocations, err := os.ReadFile(tracePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotGET := strings.Contains(string(invocations), "-x GET")
+			if gotGET != allowGET {
+				t.Fatalf("GET invocation=%t, scope allows GET=%t; calls=%q", gotGET, allowGET, invocations)
+			}
+			if !allowGET && !strings.Contains(result.Reason, "GET is outside the authorized scope") {
+				t.Fatalf("scope-denied GET skip reason is missing: %q", result.Reason)
+			}
+			for _, evidence := range result.Evidence {
+				if strings.Contains(evidence.Content+evidence.Summary, "private-response-body") {
+					t.Fatalf("response body leaked into evidence: %#v", evidence)
+				}
+			}
+			if allowGET {
+				found := false
+				for _, finding := range result.Findings {
+					found = found || strings.Contains(finding.Title, "GET")
+				}
+				if !found {
+					t.Fatalf("authorized GET result was not normalized: %#v", result)
+				}
+			}
+		})
+	}
+}
+
+func TestHTTPAdapterReportsDiagnosticGETFailureWithoutDroppingHEADEvidence(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case " $* " in
+  *" -x GET "*) exit 7 ;;
+  *) printf '%%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200}' ;;
+esac
+`, tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	task.AuthorizedScope.Policy.AllowedMethods = append(task.AuthorizedScope.Policy.AllowedMethods, "GET")
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	adapter := Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	result := adapter.Run(context.Background(), task)
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "diagnostic GET failed (failed_exit)") {
+		t.Fatalf("GET process failure should remain visible as a partial result: %#v", result)
+	}
+	if len(result.Evidence) == 0 {
+		t.Fatalf("successful HEAD evidence was lost after GET failure: %#v", result)
+	}
+}
+
+type httpToolResolver struct{ path string }
+
+func (resolver httpToolResolver) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
+	if len(ids) != 1 || ids[0] != "httpx" {
+		return nil, fmt.Errorf("unexpected Tool Manager IDs: %v", ids)
+	}
+	return []tools.ToolStatus{{ToolID: "httpx", Status: tools.StatusInstalled, Version: "fixture-1.0", Path: resolver.path}}, nil
 }
 
 func TestHTTPAdapterPropagatesMissingToolStatusFromToolManager(t *testing.T) {
