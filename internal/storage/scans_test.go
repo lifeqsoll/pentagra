@@ -74,3 +74,31 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 		t.Fatalf("GetScan() scope/plan not preserved: %#v, %v", storedScan, err)
 	}
 }
+
+func TestUpdateScanStatusAcceptsPartialOutcome(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	started := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	scan := ScanRecord{
+		ID: "scan-partial-status-1", EngagementID: "eng-partial-status-1", EngagementName: "authorized test",
+		ProfileID: "postgresql", Status: "running", ScopeYAML: "engagement:\n  authorized: true\n",
+		StartedAt: started,
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	if err := store.UpdateScanStatus(ctx, scan.ID, "partial", started.Add(time.Minute), []byte(`{"incomplete_modules":1}`)); err != nil {
+		t.Fatalf("UpdateScanStatus(partial): %v", err)
+	}
+	stored, err := store.GetScan(ctx, scan.ID)
+	if err != nil {
+		t.Fatalf("GetScan(): %v", err)
+	}
+	if stored.Status != "partial" {
+		t.Fatalf("stored scan status = %q, want partial", stored.Status)
+	}
+}

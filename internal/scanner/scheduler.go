@@ -289,7 +289,7 @@ func taskResult(task Task, status report.ExecutionStatus, reason string, started
 
 func validTaskStatus(status report.ExecutionStatus) bool {
 	switch status {
-	case report.ExecutionCompleted, report.ExecutionSkippedMissingTool, report.ExecutionSkippedUnverifiedTool,
+	case report.ExecutionCompleted, report.ExecutionPartial, report.ExecutionSkippedConfiguration, report.ExecutionSkippedMissingTool, report.ExecutionSkippedUnverifiedTool,
 		report.ExecutionDeniedScope, report.ExecutionFailedStart, report.ExecutionFailedTimeout,
 		report.ExecutionFailedExit, report.ExecutionFailedOutputLimit, report.ExecutionFailedParse,
 		report.ExecutionCancelled, report.ExecutionBlockedDependency:

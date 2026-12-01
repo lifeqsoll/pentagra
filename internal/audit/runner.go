@@ -568,6 +568,12 @@ func postgresExternalFindings(observation PostgresObservation, evidenceID, servi
 	return findings
 }
 
+// PostgresExternalFindings converts a passwordless protocol observation into
+// evidence-backed transport findings for module adapters.
+func PostgresExternalFindings(observation PostgresObservation, evidenceID, serviceID string) []report.Finding {
+	return postgresExternalFindings(observation, evidenceID, serviceID)
+}
+
 func (r Runner) localReport(profile profiles.Profile, snapshot LocalSnapshot, authorized scope.Scope) report.Report {
 	content, _ := json.Marshal(snapshot)
 	auditReport := r.baseReport(profile, []string{"local"}, authorized, "Allowlisted local read-only OS, kernel, interface, listener, process, service, firewall, container, and service-configuration inventory with per-source status.")

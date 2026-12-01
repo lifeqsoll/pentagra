@@ -289,6 +289,44 @@ func TestBuildPlanDistributesDiscoveredHostBudgetAcrossScopedDomains(t *testing.
 	}
 }
 
+func TestBuildPostgreSQLPlanDistributesResolvedAddressBudgetAcrossDomains(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains := []string{"a.db.example.org", "b.db.example.org", "c.db.example.org"}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "PostgreSQL address budget", Authorized: true},
+		Targets:    scope.Targets{Domains: domains},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 5,
+			AllowedPorts: []int{5432}, AllowedMethods: []string{"DNS_QUERY", "PG_SSL_REQUEST", "PG_GSSENC_REQUEST", "PG_TLS_NEGOTIATION", "PG_STARTUP_PROBE", "PG_AUTH_READONLY"},
+			AllowedCategories: []string{"dns", "postgresql"},
+		},
+	}
+	plan, err := BuildPlan("postgresql", nil, nil, "standard", parsedTargets(t, domains...), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgets := make(map[string]int)
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "postgres-capability" || task.ModuleID == "postgres-inventory" {
+			budgets[task.ModuleID+"|"+task.Target.Host] = task.MaxResolvedAddresses
+		}
+	}
+	for _, moduleID := range []string{"postgres-capability", "postgres-inventory"} {
+		for index, domain := range domains {
+			want := 1
+			if index < 2 {
+				want = 2
+			}
+			if got := budgets[moduleID+"|"+domain]; got != want {
+				t.Errorf("%s resolved address budget for %s = %d, want %d", moduleID, domain, got, want)
+			}
+		}
+	}
+}
+
 func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {

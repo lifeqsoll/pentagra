@@ -8,7 +8,7 @@ required_tools: []
 permissions: [network:connect, database:read-only, scope:explicit]
 risk_level: medium
 activity: active
-timeout: 10s
+timeout: 5m
 rate_limit: 1
 input_schema:
   type: object

@@ -159,3 +159,16 @@ func TestJSONAcceptsOutputLimitExecutionStatus(t *testing.T) {
 		t.Fatalf("WriteJSON() rejected output-limit status: %v", err)
 	}
 }
+
+func TestJSONAcceptsPartialAndConfigurationSkippedExecutionStatuses(t *testing.T) {
+	for _, status := range []ExecutionStatus{ExecutionPartial, ExecutionSkippedConfiguration} {
+		input := sampleReport()
+		input.ModuleExecutions = []ModuleExecution{{
+			ID: "execution-1", ModuleID: "postgres-inventory", Status: status,
+			Reason: "catalog results are partial or explicit credentials are unavailable",
+		}}
+		if err := WriteJSON(&bytes.Buffer{}, input); err != nil {
+			t.Errorf("WriteJSON() rejected status %q: %v", status, err)
+		}
+	}
+}

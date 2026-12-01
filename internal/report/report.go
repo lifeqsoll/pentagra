@@ -132,6 +132,8 @@ type ExecutionStatus string
 
 const (
 	ExecutionCompleted             ExecutionStatus = "completed"
+	ExecutionPartial               ExecutionStatus = "partial"
+	ExecutionSkippedConfiguration  ExecutionStatus = "skipped_configuration"
 	ExecutionSkippedMissingTool    ExecutionStatus = "skipped_missing_tool"
 	ExecutionSkippedUnverifiedTool ExecutionStatus = "skipped_unverified_tool"
 	ExecutionDeniedScope           ExecutionStatus = "denied_scope"
@@ -356,7 +358,7 @@ func validRelationType(value RelationType) bool {
 
 func validExecutionStatus(value ExecutionStatus) bool {
 	switch value {
-	case ExecutionCompleted, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope,
+	case ExecutionCompleted, ExecutionPartial, ExecutionSkippedConfiguration, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope,
 		ExecutionFailedStart, ExecutionFailedTimeout, ExecutionFailedExit, ExecutionFailedOutputLimit, ExecutionFailedParse,
 		ExecutionCancelled, ExecutionBlockedDependency:
 		return true

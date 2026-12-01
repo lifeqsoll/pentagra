@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -130,6 +131,52 @@ func TestPostgresResolutionFiltersOutOfScopeAddresses(t *testing.T) {
 	}
 	if len(addresses) != 1 || addresses[0] != netip.MustParseAddr("192.0.2.10") {
 		t.Fatalf("resolved addresses = %v, want only the explicitly scoped IP", addresses)
+	}
+}
+
+func TestPostgresResolutionHonorsScopeMaxHostBudget(t *testing.T) {
+	port := 5432
+	authorized := postgresScope(port)
+	authorized.Targets.Domains = []string{"db.example.org"}
+	authorized.Targets.IPs = []string{"192.0.2.10", "192.0.2.11"}
+	authorized.Policy.Passive = true
+	authorized.Policy.MaxHosts = 1
+	authorized.Policy.AllowedCategories = []string{"dns", "postgresql"}
+	endpoint := target.Target{Kind: target.KindDomain, Host: "db.example.org"}
+	probe := PostgresProbe{Resolver: postgresIPResolver{
+		{IP: net.ParseIP("192.0.2.10")},
+		{IP: net.ParseIP("192.0.2.11")},
+	}}
+	addresses, err := probe.resolve(context.Background(), endpoint, port, authorized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(addresses) != 1 || addresses[0] != netip.MustParseAddr("192.0.2.10") {
+		t.Fatalf("resolved addresses = %v; want the first address within max_hosts=1", addresses)
+	}
+}
+
+func TestPostgresProbeReportsResolvedAddressesOmittedByScopeHostBudget(t *testing.T) {
+	port := 5432
+	authorized := postgresScope(port)
+	authorized.Targets.Domains = []string{"db.example.org"}
+	authorized.Targets.IPs = []string{"192.0.2.10", "192.0.2.11"}
+	authorized.Policy.Passive = true
+	authorized.Policy.MaxHosts = 1
+	authorized.Policy.AllowedCategories = []string{"dns", "postgresql"}
+	probe := PostgresProbe{
+		Resolver: postgresIPResolver{{IP: net.ParseIP("192.0.2.10")}, {IP: net.ParseIP("192.0.2.11")}},
+		Dialer: dialerFunc(func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("fixture dial stopped")
+		}),
+		Pacer: immediatePacer{},
+	}
+	observations, err := probe.Check(context.Background(), target.Target{Kind: target.KindDomain, Host: "db.example.org"}, authorized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(observations) != 1 || len(observations[0].Limitations) == 0 || !strings.Contains(observations[0].Limitations[0], "max_hosts") {
+		t.Fatalf("observations = %#v; want one probe and an explicit max_hosts limitation", observations)
 	}
 }
 

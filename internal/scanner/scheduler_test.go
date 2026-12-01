@@ -219,6 +219,21 @@ func TestSchedulerCarriesAdapterAssetsEvidenceAndRelations(t *testing.T) {
 	}
 }
 
+func TestSchedulerPreservesPartialAndConfigurationSkippedStatuses(t *testing.T) {
+	for _, status := range []report.ExecutionStatus{report.ExecutionPartial, report.ExecutionSkippedConfiguration} {
+		t.Run(string(status), func(t *testing.T) {
+			plan := Plan{MaxConcurrency: 1, MaxRate: 1, Tasks: []Task{simpleTask("task-"+string(status), "postgres-inventory")}}
+			adapter := adapterFunc(func(context.Context, Task) ModuleResult {
+				return ModuleResult{Status: status, Reason: "fixture outcome"}
+			})
+			result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"postgres-inventory": adapter}, SchedulerLimits{Concurrency: 1, Rate: 1}, nil)
+			if len(result.Tasks) != 1 || result.Tasks[0].Status != status {
+				t.Fatalf("scheduler result = %#v, want status %q", result.Tasks, status)
+			}
+		})
+	}
+}
+
 func TestSchedulerRejectsDuplicateTaskIDs(t *testing.T) {
 	plan := Plan{MaxConcurrency: 1, MaxRate: 1, Tasks: []Task{simpleTask("duplicate", "probe"), simpleTask("duplicate", "probe")}}
 	called := atomic.Int32{}

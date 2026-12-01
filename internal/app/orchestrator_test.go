@@ -2,18 +2,127 @@ package app
 
 import (
 	"context"
+	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
 
+	"github.com/spf13/cobra"
 	"penta/internal/audit"
+	"penta/internal/report"
 	"penta/internal/scanner"
 	localadapter "penta/internal/scanner/adapters/local"
 	"penta/internal/scanner/adapters/nuclei"
+	postgresadapter "penta/internal/scanner/adapters/postgres"
 	"penta/internal/storage"
+	"penta/internal/target"
 )
+
+func TestPostgreSQLProfileUsesOrchestratorByDefault(t *testing.T) {
+	if !shouldUseOrchestrator(&cobra.Command{}, "postgresql", []string{"db.example.test"}, "", nil, nil, nil, false, false) {
+		t.Fatal("postgresql profile should use the resumable module orchestrator by default")
+	}
+}
+
+func TestScanStatusReflectsPartialModuleOutcomes(t *testing.T) {
+	got := scanStatus(context.Background(), map[string]scanner.TaskResult{
+		"postgres-inventory": {ModuleID: "postgres-inventory", Status: report.ExecutionPartial, Reason: "catalog queries were incomplete"},
+	})
+	if got != "partial" {
+		t.Fatalf("scanStatus() = %q, want partial", got)
+	}
+}
+
+func TestPostgreSQLCLIUsesAdaptersAndDoesNotPersistRuntimePassword(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	const secret = "fixture-postgres-secret"
+	const scanID = "scan-20261201-0123456789abcdef01234567"
+	t.Setenv("PG_TEST_SECRET", secret)
+	scopePath := writeOrchestratedPostgresScope(t)
+	var calls int
+	adapter := scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+		calls++
+		return scanner.ModuleResult{Status: report.ExecutionCompleted}
+	})
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"dns-inventory": adapter, "postgres-capability": adapter, "postgres-inventory": adapter,
+			}, nil
+		},
+		OpenStore: storage.Open,
+		NewScanID: func() (string, error) { return scanID, nil },
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	var output strings.Builder
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{
+		"--profile", "postgresql", "--target", "db.example.test", "--scope", scopePath, "--ack-authorized", "--json",
+		"--pg-user", "audit_reader", "--pg-database", "inventory", "--pg-password-env", "PG_TEST_SECRET",
+	})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("PostgreSQL orchestrated scan: %v; output=%s", err, output.String())
+	}
+	if calls != 3 {
+		t.Fatalf("PostgreSQL profile dispatched %d adapter(s), want dns, capability, and catalog modules", calls)
+	}
+	if strings.Contains(output.String(), secret) {
+		t.Fatalf("command output leaked runtime password: %s", output.String())
+	}
+	storePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	store, err := storage.Open(storePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	scan, err := store.GetScan(context.Background(), scanID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storedTasks, err := store.GetScanTasks(context.Background(), scan.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(struct {
+		Plan  json.RawMessage `json:"plan"`
+		Tasks any             `json:"tasks"`
+	}{Plan: scan.PlanJSON, Tasks: storedTasks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), secret) || strings.Contains(string(encoded), "password") {
+		t.Fatalf("saved scan plan or task data contains runtime credentials: %s", encoded)
+	}
+}
+
+func writeOrchestratedPostgresScope(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "postgres-scope.yaml")
+	contents := "engagement:\n" +
+		"  name: orchestrated PostgreSQL fixture\n" +
+		"  authorized: true\n" +
+		"targets:\n" +
+		"  domains: [db.example.test]\n" +
+		"policy:\n" +
+		"  passive: true\n" +
+		"  active_scanning: true\n" +
+		"  authenticated_audit: true\n" +
+		"  max_rate: 1\n" +
+		"  max_concurrency: 1\n" +
+		"  max_hosts: 4\n" +
+		"  allowed_ports: [5432]\n" +
+		"  allowed_methods: [DNS_QUERY, PG_SSL_REQUEST, PG_GSSENC_REQUEST, PG_TLS_NEGOTIATION, PG_STARTUP_PROBE, PG_AUTH_READONLY]\n" +
+		"  allowed_categories: [dns, postgresql]\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
 
 func TestBuildScanAdaptersUseWorkspaceAbsoluteNucleiTemplatePath(t *testing.T) {
 	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
@@ -57,6 +166,51 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 				t.Errorf("local command runner has type %T, want Tool Manager managed runner", collector.Commands)
 			}
 		}
+	}
+}
+
+func TestBuildScanAdaptersRegisterPostgreSQLModulesWithRuntimeCredentials(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	secret := "fixture-postgres-secret"
+	adapters, err := buildScanAdapters(scanDependencies{
+		PostgresStartupUser: "audit_reader", PostgresStartupDatabase: "inventory",
+		PostgresCredentials: &audit.PostgresCredentials{User: "audit_reader", Database: "inventory", Password: secret},
+	}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	capability, ok := adapters["postgres-capability"].(postgresadapter.CapabilityAdapter)
+	if !ok || capability.StartupUser != "audit_reader" || capability.StartupDatabase != "inventory" {
+		t.Fatalf("postgres-capability adapter/config = %T/%#v", adapters["postgres-capability"], capability)
+	}
+	protocolProbe, ok := capability.Probe.(postgresadapter.ProtocolProbe)
+	if !ok || !protocolProbe.Probe.TLSMetadata || !protocolProbe.Probe.CheckTLSVersions || !protocolProbe.Probe.CheckCipherSuites || !protocolProbe.Probe.CheckGSSENC {
+		t.Fatalf("postgres-capability probe did not enable the configured TLS/GSS checks: %#v", capability.Probe)
+	}
+	inventory, ok := adapters["postgres-inventory"].(postgresadapter.InventoryAdapter)
+	if !ok || inventory.Credentials == nil || inventory.Credentials.Password != secret {
+		t.Fatalf("postgres-inventory adapter/config = %T/%#v", adapters["postgres-inventory"], inventory)
+	}
+	if _, err := json.Marshal(scanner.Task{ModuleID: "postgres-inventory"}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPostgreSQLRuntimeCredentialsDoNotEnterTaskJSON(t *testing.T) {
+	secret := "fixture-postgres-secret"
+	dependencies, err := configurePostgresRuntime(scanDependencies{}, "audit_reader", "inventory", "PG_TEST_SECRET", true, func(string) string { return secret })
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(scanner.Task{ModuleID: "postgres-inventory", Target: target.Target{Host: "db.example.test"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dependencies.PostgresCredentials == nil || dependencies.PostgresCredentials.Password != secret || strings.Contains(string(encoded), secret) {
+		t.Fatalf("runtime credential injection or task redaction failed: deps=%#v task=%s", dependencies, encoded)
+	}
+	if strings.Contains(string(encoded), "password") || strings.Contains(string(encoded), "fixture-postgres-secret") {
+		t.Fatalf("task JSON contains credentials: %s", encoded)
 	}
 }
 

@@ -451,7 +451,7 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 
 func validScanStatus(status string) bool {
 	switch status {
-	case "running", "paused", "completed", "cancelled", "failed":
+	case "running", "paused", "completed", "partial", "cancelled", "failed":
 		return true
 	default:
 		return false

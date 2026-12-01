@@ -28,6 +28,7 @@ import (
 	localadapter "penta/internal/scanner/adapters/local"
 	"penta/internal/scanner/adapters/nmap"
 	"penta/internal/scanner/adapters/nuclei"
+	postgresadapter "penta/internal/scanner/adapters/postgres"
 	tlsadapter "penta/internal/scanner/adapters/tls"
 	"penta/internal/scope"
 	"penta/internal/security"
@@ -39,9 +40,12 @@ import (
 const maxScanTargetFile = 1 << 20
 
 type scanDependencies struct {
-	Adapters  func(workspace string) (map[string]scanner.Adapter, error)
-	OpenStore func(path string) (*storage.Store, error)
-	NewScanID func() (string, error)
+	Adapters                func(workspace string) (map[string]scanner.Adapter, error)
+	OpenStore               func(path string) (*storage.Store, error)
+	NewScanID               func() (string, error)
+	PostgresStartupUser     string
+	PostgresStartupDatabase string
+	PostgresCredentials     *audit.PostgresCredentials
 }
 
 func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDependencies) *cobra.Command {
@@ -59,6 +63,13 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun, localMode) {
+				if profileID == "postgresql" {
+					configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, !dryRun, os.Getenv)
+					if err != nil {
+						return err
+					}
+					dependencies = configured
+				}
 				return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
 			}
 			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
@@ -164,7 +175,7 @@ func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []strin
 		}
 	}
 	switch profileID {
-	case "mail-security", "passive-attack-surface", "network-service-audit":
+	case "mail-security", "passive-attack-surface", "network-service-audit", "postgresql":
 		return true
 	}
 	if len(targets) > 1 || targetFile != "" || len(included) > 0 || len(excluded) > 0 || len(ports) > 0 || dryRun {
@@ -329,6 +340,7 @@ func newResumeCommand() *cobra.Command {
 
 func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
 	var scopeFile, outputPath string
+	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
 	var ackAuthorized, jsonOutput bool
@@ -349,6 +361,11 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 			if cmd.Flags().Changed("threads") && threads == 0 || cmd.Flags().Changed("rate") && rate == 0 || cmd.Flags().Changed("timeout") && timeout == 0 {
 				return errors.New("resume --threads, --rate, and --timeout must be positive when specified")
 			}
+			configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, true, os.Getenv)
+			if err != nil {
+				return err
+			}
+			dependencies = configured
 			return resumeScan(cmd, dependencies, args[0], scopeFile, threads, rate, timeout, jsonOutput, outputPath)
 		},
 	}
@@ -357,6 +374,9 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	command.Flags().IntVar(&threads, "threads", 0, "Максимальная параллельность (не выше обоих scope)")
 	command.Flags().IntVar(&rate, "rate", 0, "Максимальная скорость запросов в секунду (не выше обоих scope)")
 	command.Flags().DurationVar(&timeout, "timeout", 0, "Таймаут задачи (не выше сохранённого лимита)")
+	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Явная роль PostgreSQL для passwordless StartupMessage и read-only audit")
+	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Явная база PostgreSQL для StartupMessage и read-only audit")
+	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Имя переменной окружения с паролем PostgreSQL; значение пароля не сохраняется")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
 	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить JSON-отчёт внутри workspace")
 	return command
@@ -592,7 +612,32 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
 		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
 		"network-service-audit":       nmap.Adapter{Runner: runner},
+		"postgres-capability": postgresadapter.CapabilityAdapter{
+			Probe: postgresadapter.ProtocolProbe{Probe: audit.PostgresProbe{
+				TLSMetadata: true, CheckTLSVersions: true, CheckCipherSuites: true, CheckGSSENC: true,
+			}},
+			StartupUser: dependencies.PostgresStartupUser, StartupDatabase: dependencies.PostgresStartupDatabase,
+		},
+		"postgres-inventory": postgresadapter.InventoryAdapter{Credentials: dependencies.PostgresCredentials},
 	}, nil
+}
+
+func configurePostgresRuntime(dependencies scanDependencies, user, database, passwordEnv string, loadPassword bool, lookup func(string) string) (scanDependencies, error) {
+	if !validEnvironmentName(passwordEnv) {
+		return scanDependencies{}, errors.New("--pg-password-env must name a valid environment variable")
+	}
+	dependencies.PostgresStartupUser = user
+	dependencies.PostgresStartupDatabase = database
+	dependencies.PostgresCredentials = nil
+	if loadPassword && user != "" && database != "" {
+		if lookup == nil {
+			lookup = os.Getenv
+		}
+		if password := lookup(passwordEnv); password != "" {
+			dependencies.PostgresCredentials = &audit.PostgresCredentials{User: user, Database: database, Password: password}
+		}
+	}
+	return dependencies, nil
 }
 
 func requiresAdapters(plan scanner.Plan) bool {
@@ -954,10 +999,17 @@ func scanStatus(ctx context.Context, results map[string]scanner.TaskResult) stri
 	if ctx.Err() != nil {
 		return "cancelled"
 	}
+	partial := false
 	for _, result := range results {
 		if result.Status == report.ExecutionCancelled {
 			return "cancelled"
 		}
+		if result.Status != report.ExecutionCompleted {
+			partial = true
+		}
+	}
+	if partial {
+		return "partial"
 	}
 	return "completed"
 }

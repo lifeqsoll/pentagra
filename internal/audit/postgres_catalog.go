@@ -131,6 +131,18 @@ func postgresCatalogQueries() []PostgresCatalogQuery {
 	}
 }
 
+// PostgresCatalogQueryIDs returns a copy of the fixed read-only catalog query
+// identifiers accepted by the PostgreSQL catalog reader.
+func PostgresCatalogQueryIDs() []string {
+	queries := postgresCatalogQueries()
+	ids := make([]string, 0, len(queries))
+	for _, query := range queries {
+		ids = append(ids, query.ID)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
 func validatePostgresCatalogQueries(queries []PostgresCatalogQuery) error {
 	allowed := make(map[string]string)
 	for _, query := range postgresCatalogQueries() {
@@ -516,6 +528,12 @@ func postgresCatalogFindings(result PostgresCatalogResult, evidenceBySection map
 		}
 	}
 	return findings
+}
+
+// PostgresCatalogFindings converts read-only catalog observations into
+// evidence-backed findings for module adapters.
+func PostgresCatalogFindings(result PostgresCatalogResult, evidenceBySection map[string]string, serviceID string) []report.Finding {
+	return postgresCatalogFindings(result, evidenceBySection, serviceID)
 }
 
 func postgresCipherSettingHasWeakSuites(value string) bool {

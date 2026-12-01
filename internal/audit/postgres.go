@@ -98,6 +98,7 @@ type PostgresProbe struct {
 	CheckGSSENC       bool
 	StartupUser       string
 	StartupDatabase   string
+	MaxTargets        int
 }
 
 func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, authorized scope.Scope) ([]PostgresObservation, error) {
@@ -115,16 +116,24 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 		return nil, fmt.Errorf("scope engagement is not marked authorized")
 	}
 
-	addresses, err := p.resolve(ctx, endpoint, port, authorized)
+	addresses, scopeOmitted, err := p.resolveWithLimit(ctx, endpoint, port, authorized)
 	if err != nil {
 		return nil, err
 	}
-	addressLimitMessage := ""
+	var limitMessages []string
+	if scopeOmitted > 0 {
+		limitName := "scope max_hosts"
+		if p.MaxTargets > 0 && p.MaxTargets < authorized.Policy.MaxHosts {
+			limitName = "planner max_resolved_addresses"
+		}
+		limitMessages = append(limitMessages, fmt.Sprintf("%s limited PostgreSQL checks to %d of %d explicitly scoped DNS addresses; %d address(es) were omitted", limitName, len(addresses), len(addresses)+scopeOmitted, scopeOmitted))
+	}
 	if len(addresses) > maxPostgresTargets {
 		resolvedCount := len(addresses)
 		addresses = addresses[:maxPostgresTargets]
-		addressLimitMessage = fmt.Sprintf("PostgreSQL checks were limited to %d of %d resolved addresses.", maxPostgresTargets, resolvedCount)
+		limitMessages = append(limitMessages, fmt.Sprintf("PostgreSQL checks were limited to %d of %d resolved addresses", maxPostgresTargets, resolvedCount))
 	}
+	addressLimitMessage := strings.Join(limitMessages, "; ")
 	observations := make([]PostgresObservation, 0, len(addresses))
 	pacer := p.Pacer
 	if pacer == nil {
@@ -235,18 +244,23 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 }
 
 func (p PostgresProbe) resolve(ctx context.Context, endpoint target.Target, port int, authorized scope.Scope) ([]netip.Addr, error) {
+	addresses, _, err := p.resolveWithLimit(ctx, endpoint, port, authorized)
+	return addresses, err
+}
+
+func (p PostgresProbe) resolveWithLimit(ctx context.Context, endpoint target.Target, port int, authorized scope.Scope) ([]netip.Addr, int, error) {
 	if endpoint.Kind == target.KindAddress {
 		address, err := netip.ParseAddr(endpoint.Host)
 		if err != nil {
-			return nil, fmt.Errorf("invalid PostgreSQL IP target")
+			return nil, 0, fmt.Errorf("invalid PostgreSQL IP target")
 		}
 		if address.IsUnspecified() || address.IsMulticast() {
-			return nil, fmt.Errorf("PostgreSQL target IP address is not usable")
+			return nil, 0, fmt.Errorf("PostgreSQL target IP address is not usable")
 		}
-		return []netip.Addr{address.Unmap()}, nil
+		return []netip.Addr{address.Unmap()}, 0, nil
 	}
 	if err := authorized.Authorize(scope.Request{Host: endpoint.Host, Action: scope.ActionPassive, Category: "dns", HostsRequested: 1}); err != nil {
-		return nil, fmt.Errorf("authorize PostgreSQL target resolution: %w", err)
+		return nil, 0, fmt.Errorf("authorize PostgreSQL target resolution: %w", err)
 	}
 	resolver := p.Resolver
 	if resolver == nil {
@@ -256,7 +270,7 @@ func (p PostgresProbe) resolve(ctx context.Context, endpoint target.Target, port
 	defer cancel()
 	answers, err := resolver.LookupIPAddr(resolveCtx, endpoint.Host)
 	if err != nil {
-		return nil, fmt.Errorf("resolve PostgreSQL target: %s", safeError(err))
+		return nil, 0, fmt.Errorf("resolve PostgreSQL target: %s", safeError(err))
 	}
 	addresses := make([]netip.Addr, 0, len(answers))
 	for _, answer := range answers {
@@ -280,10 +294,19 @@ func (p PostgresProbe) resolve(ctx context.Context, endpoint target.Target, port
 			unique = append(unique, address)
 		}
 	}
-	if len(unique) == 0 {
-		return nil, fmt.Errorf("PostgreSQL target resolved to no explicitly scoped IP addresses")
+	omitted := 0
+	maxTargets := authorized.Policy.MaxHosts
+	if p.MaxTargets > 0 && p.MaxTargets < maxTargets {
+		maxTargets = p.MaxTargets
 	}
-	return unique, nil
+	if maxTargets > 0 && len(unique) > maxTargets {
+		omitted = len(unique) - maxTargets
+		unique = unique[:maxTargets]
+	}
+	if len(unique) == 0 {
+		return nil, omitted, fmt.Errorf("PostgreSQL target resolved to no explicitly scoped IP addresses")
+	}
+	return unique, omitted, nil
 }
 
 func (p PostgresProbe) authorize(authorized scope.Scope, host string, address netip.Addr, port int) error {
