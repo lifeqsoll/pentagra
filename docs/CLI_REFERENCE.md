@@ -77,7 +77,7 @@ Supported presets are `passive`, `standard`, and `deep`; the default is `standar
 
 Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
 
-All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
+All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL and MySQL/MariaDB checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
 Every scan profile creates resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
 
@@ -101,6 +101,15 @@ Every scan profile creates resumable SQLite task records. For exact profile/modu
 | `--output PATH` | Save a private report inside the workspace; existing files are not overwritten. |
 
 The PostgreSQL profile accepts `--pg-user`, `--pg-database`, and `--pg-password-env`. The password is read from the named environment variable and is not placed in argv or report output. Authenticated checks require explicit scope permission and use catalog-only read-only transactions.
+
+The `mysql` profile checks a MySQL/MariaDB endpoint only on a port explicitly selected by the target or `--ports` and authorized by the scope. It performs a passwordless protocol check; it has no credential flags and does not issue SQL.
+
+```sh
+penta scan --profile mysql --target AUTHORIZED_DB:3306 --ports 3306 \
+  --preset standard --scope SCOPE.yaml --ack-authorized --json
+```
+
+The scope must allow category `mysql`, method `MYSQL_CAPABILITY`, and port `3306` (or the selected port). A domain target also needs its resolved destination IPs listed in scope for the active connection.
 
 ## Resume and reports
 

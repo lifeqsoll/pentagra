@@ -103,6 +103,7 @@ func TestLocalAndDatabaseModulesAreCatalogued(t *testing.T) {
 	wantStatus := map[string]Status{
 		"linux-inventory": StatusImplemented, "container-inventory": StatusImplemented, "kubernetes-inventory": StatusImplemented, "network-inventory": StatusImplemented,
 		"postgres-capability": StatusImplemented, "postgres-inventory": StatusImplemented, "vpn-inventory": StatusImplemented,
+		"mysql-capability": StatusImplemented,
 		"proxy-inventory": StatusImplemented,
 	}
 	for id, status := range wantStatus {

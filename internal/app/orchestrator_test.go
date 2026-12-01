@@ -17,6 +17,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	localadapter "penta/internal/scanner/adapters/local"
+	mysqladapter "penta/internal/scanner/adapters/mysql"
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
@@ -230,6 +231,9 @@ func TestBuildScanAdaptersRegisterPostgreSQLModulesWithRuntimeCredentials(t *tes
 	inventory, ok := adapters["postgres-inventory"].(postgresadapter.InventoryAdapter)
 	if !ok || inventory.Credentials == nil || inventory.Credentials.Password != secret {
 		t.Fatalf("postgres-inventory adapter/config = %T/%#v", adapters["postgres-inventory"], inventory)
+	}
+	if _, ok := adapters["mysql-capability"].(mysqladapter.Adapter); !ok {
+		t.Fatalf("mysql-capability adapter has type %T", adapters["mysql-capability"])
 	}
 	if _, err := json.Marshal(scanner.Task{ModuleID: "postgres-inventory"}); err != nil {
 		t.Fatal(err)

@@ -1,0 +1,9 @@
+id: mysql
+name: MySQL and MariaDB
+description: Scoped MySQL/MariaDB protocol checks with optional TLS negotiation and a passwordless empty-user authentication probe.
+category: databases
+status: implemented
+modules:
+  - dns-inventory
+  - mysql-capability
+tags: [database, mysql, mariadb]

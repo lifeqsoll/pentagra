@@ -28,6 +28,12 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - Local PostgreSQL checks use known paths, inspect file permissions, and record secret presence without storing secret values.
 - Findings use observed evidence. PENTAGRA does not invent CVEs, CVSS scores, or affected versions.
 
+## MySQL and MariaDB
+
+- The `mysql` profile requires an explicitly selected port allowed by scope; no default port is inferred. The adapter parses one bounded greeting and, when TLS is advertised, attempts TLS 1.2 or 1.3 before continuing. It does not validate certificate identity; run the separately scoped `tls-audit` profile against the same endpoint for certificate inspection.
+- It sends one protocol handshake response with an empty username and zero-length authentication data, then reads one server reply. It does not send a password, SQL statement, database command, or plaintext fallback after failed TLS negotiation.
+- Evidence keeps only a validated server version, an allowlisted authentication plugin label (`other` for unknown names), TLS negotiation metadata, and a categorical login result. Server error text and authentication challenge bytes are discarded. A finding is emitted only for a valid OK reply and is limited to acceptance of the empty-user handshake; it does not establish access to database contents.
+
 ## Local inventory and secret handling
 
 - Linux inventory reads allowlisted OS, network, process, systemd, firewall, container, and service-configuration metadata. Optional sources have independent statuses so one unavailable command does not abort the inventory.

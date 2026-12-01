@@ -26,6 +26,7 @@ import (
 	"penta/internal/scanner/adapters/email"
 	httpadapter "penta/internal/scanner/adapters/http"
 	localadapter "penta/internal/scanner/adapters/local"
+	mysqladapter "penta/internal/scanner/adapters/mysql"
 	"penta/internal/scanner/adapters/nmap"
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
@@ -536,6 +537,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 			StartupUser: dependencies.PostgresStartupUser, StartupDatabase: dependencies.PostgresStartupDatabase,
 		},
 		"postgres-inventory": postgresadapter.InventoryAdapter{Credentials: dependencies.PostgresCredentials},
+		"mysql-capability":   mysqladapter.Adapter{},
 	}, nil
 }
 

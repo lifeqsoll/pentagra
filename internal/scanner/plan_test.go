@@ -206,6 +206,44 @@ func TestBuildPlanWithPortsRestrictsTasksAndStillAppliesScope(t *testing.T) {
 	}
 }
 
+func TestMySQLProfilePlansOnlyExplicitAuthorizedPort(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "MySQL planner test", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{3306}, AllowedMethods: []string{"DNS_QUERY", "MYSQL_CAPABILITY"},
+			AllowedCategories: []string{"dns", "mysql"},
+		},
+	}
+	plan, err := BuildPlan("mysql", nil, nil, "standard", parsedTargets(t, "127.0.0.1:3306"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(mysql): %v", err)
+	}
+	var mysqlTask *Task
+	for index := range plan.Tasks {
+		if plan.Tasks[index].ModuleID == "mysql-capability" {
+			mysqlTask = &plan.Tasks[index]
+		}
+	}
+	if mysqlTask == nil || mysqlTask.Port != 3306 || mysqlTask.InitialStatus != "" {
+		t.Fatalf("MySQL profile plan = %#v, want an authorized explicit-port capability check", plan.Tasks)
+	}
+	denied, err := BuildPlan("mysql", nil, nil, "standard", parsedTargets(t, "127.0.0.1:3307"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(out-of-scope MySQL port): %v", err)
+	}
+	for _, task := range denied.Tasks {
+		if task.ModuleID == "mysql-capability" && task.InitialStatus != report.ExecutionDeniedScope {
+			t.Fatalf("out-of-scope MySQL port task = %#v, want explicit scope denial", task)
+		}
+	}
+}
+
 func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 	for _, test := range []struct {
 		id, category, method string
@@ -214,6 +252,7 @@ func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 		{"web-template-audit", "vulnerability", "NUCLEI_HTTP_SAFE"},
 		{"email-dns-audit", "email", "EMAIL_DNS"},
 		{"mail-starttls-audit", "email", "MAIL_STARTTLS_METADATA"},
+		{"mysql-capability", "mysql", "MYSQL_CAPABILITY"},
 	} {
 		category, method := categoryAndMethod(modules.Module{ID: test.id})
 		if category != test.category || method != test.method {

@@ -1,0 +1,24 @@
+id: mysql-capability
+version: 0.1.0
+description: Perform a scoped MySQL/MariaDB protocol greeting, optional TLS negotiation, and a single passwordless empty-user authentication check.
+status: implemented
+dependencies: []
+applicable_profiles: [mysql]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 5s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    server_version: {type: string}
+    tls_negotiated: {type: boolean}
+    anonymous_login_status: {type: string}
