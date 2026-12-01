@@ -129,7 +129,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
 	}
 	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
-	postgresAddressBudgets := resolvedPostgresAddressBudgets(selectedTargets, totalHosts, authorized.Policy.MaxHosts)
+	addressBudgets := resolvedAddressBudgets(selectedTargets, totalHosts, authorized.Policy.MaxHosts)
 	for _, module := range moduleList {
 		action, ok := actionForModule(module)
 		if !ok {
@@ -158,8 +158,8 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				if module.ID == "passive-subdomain-discovery" {
 					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
 				}
-				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory") && endpoint.Kind == target.KindDomain {
-					task.MaxResolvedAddresses = postgresAddressBudgets[endpointKey(endpoint)]
+				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "panel-fingerprint") && endpoint.Kind == target.KindDomain {
+					task.MaxResolvedAddresses = addressBudgets[endpointKey(endpoint)]
 				}
 				task.ID = taskID(module.ID, endpoint, port)
 				if _, skip := excluded[module.ID]; skip {
@@ -270,7 +270,7 @@ func discoveredHostBudgets(targets []target.Target, budget int) map[string]int {
 	return result
 }
 
-func resolvedPostgresAddressBudgets(targets []target.Target, totalHosts, maxHosts int) map[string]int {
+func resolvedAddressBudgets(targets []target.Target, totalHosts, maxHosts int) map[string]int {
 	domainTargets := make([]target.Target, 0, len(targets))
 	for _, endpoint := range targets {
 		if endpoint.Kind == target.KindDomain {

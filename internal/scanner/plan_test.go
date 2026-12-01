@@ -327,6 +327,42 @@ func TestBuildPostgreSQLPlanDistributesResolvedAddressBudgetAcrossDomains(t *tes
 	}
 }
 
+func TestBuildProxyVPNPlanBudgetsPanelResolvedAddresses(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains := []string{"one.proxy.example.org", "two.proxy.example.org", "three.proxy.example.org"}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "Proxy/VPN address budget", Authorized: true},
+		Targets:    scope.Targets{Domains: domains},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 5,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE"},
+			AllowedCategories: []string{"dns", "http", "tls"},
+		},
+	}
+	plan, err := BuildPlan("proxy-vpn", []string{"panel-fingerprint"}, nil, "standard", parsedTargets(t, domains...), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budgets := make(map[string]int)
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "panel-fingerprint" {
+			budgets[task.Target.Host] = task.MaxResolvedAddresses
+		}
+	}
+	for index, domain := range domains {
+		want := 1
+		if index < 2 {
+			want = 2
+		}
+		if got := budgets[domain]; got != want {
+			t.Errorf("panel resolved address budget for %s = %d, want %d", domain, got, want)
+		}
+	}
+}
+
 func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {

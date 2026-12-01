@@ -17,6 +17,7 @@ import (
 	localadapter "penta/internal/scanner/adapters/local"
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
+	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	"penta/internal/storage"
 	"penta/internal/target"
 )
@@ -166,6 +167,21 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 				t.Errorf("local command runner has type %T, want Tool Manager managed runner", collector.Commands)
 			}
 		}
+	}
+}
+
+func TestBuildScanAdaptersRegisterPanelFingerprintAndExistingCoreInventory(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	if _, ok := adapters["panel-fingerprint"].(proxyvpnadapter.PanelAdapter); !ok {
+		t.Fatalf("panel-fingerprint adapter = %T, want proxyvpn.PanelAdapter", adapters["panel-fingerprint"])
+	}
+	core, ok := adapters["core-inventory"].(localadapter.Adapter)
+	if !ok || core.Collector == nil || core.ToolStatus == nil {
+		t.Fatalf("core-inventory adapter = %T/%#v, want existing module-scoped local adapter", adapters["core-inventory"], core)
 	}
 }
 

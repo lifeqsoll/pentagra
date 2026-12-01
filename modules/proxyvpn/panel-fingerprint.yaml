@@ -9,7 +9,7 @@ required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low
 activity: active
-timeout: 10s
+timeout: 20s
 rate_limit: 1
 input_schema:
   type: object
