@@ -101,7 +101,7 @@ func TestPhaseFourModulesAreCatalogued(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantStatus := map[string]Status{
-		"linux-inventory": StatusImplemented, "network-inventory": StatusImplemented,
+		"linux-inventory": StatusImplemented, "container-inventory": StatusImplemented, "network-inventory": StatusImplemented,
 		"postgres-capability": StatusImplemented, "postgres-inventory": StatusImplemented, "vpn-inventory": StatusImplemented,
 		"proxy-inventory": StatusImplemented,
 	}

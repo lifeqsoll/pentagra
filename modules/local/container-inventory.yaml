@@ -1,0 +1,15 @@
+id: container-inventory
+version: 0.1.0
+description: Audit local Docker and Podman container security metadata in read-only mode; omit environment variables, raw inspect output, and host mount paths.
+status: implemented
+dependencies: []
+applicable_profiles: [linux-vps]
+target_kinds: [local]
+required_tools: []
+permissions: [local:inventory, scope:explicit]
+risk_level: low
+activity: passive
+timeout: 45s
+rate_limit: 1
+input_schema: {type: object}
+output_schema: {type: object}

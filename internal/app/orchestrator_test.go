@@ -6,7 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"testing/fstest"
 
@@ -144,7 +146,7 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildScanAdapters(): %v", err)
 	}
-	for _, id := range []string{"linux-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory"} {
+	for _, id := range []string{"linux-inventory", "container-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory"} {
 		adapter, ok := adapters[id].(localadapter.Adapter)
 		if !ok {
 			t.Errorf("%s adapter = %T, want local.Adapter", id, adapters[id])
@@ -153,7 +155,7 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 		if adapter.Collector == nil || adapter.ToolStatus == nil {
 			t.Errorf("%s adapter dependencies were not registered: %#v", id, adapter)
 		}
-		if id == "linux-inventory" {
+		if id == "linux-inventory" || id == "container-inventory" {
 			collector, ok := adapter.Collector.(audit.LinuxCollector)
 			if !ok {
 				t.Fatalf("local collector has type %T, want audit.LinuxCollector", adapter.Collector)
@@ -257,6 +259,7 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 	t.Setenv("PENTA_ROOT", root)
 	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
 	var commandCalls []string
+	var commandCallsMu sync.Mutex
 	collector := &recordingAuditLocalCollector{collector: audit.LinuxCollector{
 		FS: fstest.MapFS{
 			"etc/os-release":            {Data: []byte("ID=fixture\nNAME=Fixture Linux\n")},
@@ -271,14 +274,16 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 			return []audit.InterfaceInfo{{Name: "lo", Addresses: []string{"127.0.0.1/8"}}}, nil
 		},
 		Commands: appLocalCommandFunc(func(_ context.Context, name string, _ []string) ([]byte, error) {
+			commandCallsMu.Lock()
 			commandCalls = append(commandCalls, name)
+			commandCallsMu.Unlock()
 			return nil, &exec.Error{Name: name, Err: exec.ErrNotFound}
 		}),
 	}}
 	local := localadapter.Adapter{Collector: collector}
 	dependencies := scanDependencies{
 		Adapters: func(string) (map[string]scanner.Adapter, error) {
-			return map[string]scanner.Adapter{"linux-inventory": local, "network-inventory": local}, nil
+			return map[string]scanner.Adapter{"linux-inventory": local, "network-inventory": local, "container-inventory": local}, nil
 		},
 		OpenStore: storage.Open,
 	}
@@ -290,13 +295,18 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatalf("local orchestrator integration: %v; output=%s", err, output.String())
 	}
-	if len(collector.modules) != 2 || collector.modules[0] != "linux-inventory" || collector.modules[1] != "network-inventory" {
-		t.Fatalf("collected module sequence = %#v", collector.modules)
+	collectedModules := collector.Modules()
+	sort.Strings(collectedModules)
+	if strings.Join(collectedModules, ",") != "container-inventory,linux-inventory,network-inventory" {
+		t.Fatalf("collected modules = %#v", collectedModules)
 	}
-	if len(commandCalls) == 0 {
+	commandCallsMu.Lock()
+	collectedCommands := append([]string(nil), commandCalls...)
+	commandCallsMu.Unlock()
+	if len(collectedCommands) == 0 {
 		t.Fatal("linux inventory did not query optional local command sources")
 	}
-	for _, name := range commandCalls {
+	for _, name := range collectedCommands {
 		if strings.Contains(name, "/") {
 			t.Errorf("local collector passed a binary path instead of a Tool Manager ID: %q", name)
 		}
@@ -308,12 +318,21 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 
 type recordingAuditLocalCollector struct {
 	collector audit.LinuxCollector
+	mu        sync.Mutex
 	modules   []string
 }
 
 func (collector *recordingAuditLocalCollector) CollectModule(ctx context.Context, moduleID string) (audit.LocalSnapshot, error) {
+	collector.mu.Lock()
 	collector.modules = append(collector.modules, moduleID)
+	collector.mu.Unlock()
 	return collector.collector.CollectModule(ctx, moduleID)
+}
+
+func (collector *recordingAuditLocalCollector) Modules() []string {
+	collector.mu.Lock()
+	defer collector.mu.Unlock()
+	return append([]string(nil), collector.modules...)
 }
 
 type appLocalCommandFunc func(context.Context, string, []string) ([]byte, error)

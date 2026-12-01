@@ -2,6 +2,7 @@ package audit
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os/exec"
@@ -108,6 +109,7 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 		allowed map[string]bool
 	}{
 		{module: "linux-inventory", allowed: map[string]bool{"os-release": true, "kernel": true, "processes": true, "systemd": true, "service-configs": true, "postgres/local-permissions": true, "postgres/secret-indicators": true, "orchestration/kubernetes": true}},
+		{module: "container-inventory", allowed: map[string]bool{"containers/docker": true, "containers/podman": true}},
 		{module: "network-inventory", allowed: map[string]bool{"interfaces": true, "listeners": true}},
 		{module: "proxy-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},
 		{module: "vpn-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},
@@ -149,7 +151,7 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 				t.Fatalf("CollectModule(): %v", err)
 			}
 			for _, source := range snapshot.Sources {
-				if !test.allowed[source.Source] && !(test.module == "linux-inventory" && (strings.HasPrefix(source.Source, "firewall/") || strings.HasPrefix(source.Source, "containers/"))) {
+				if !test.allowed[source.Source] && !(test.module == "linux-inventory" && strings.HasPrefix(source.Source, "firewall/")) {
 					t.Errorf("module collected undeclared source %q (%s)", source.Source, source.Status)
 				}
 			}
@@ -159,7 +161,7 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 			if interfaceCalls != boolCount(test.module == "network-inventory") {
 				t.Errorf("interface calls = %d, module %s", interfaceCalls, test.module)
 			}
-			if test.module != "linux-inventory" && test.module != "proxy-inventory" && test.module != "vpn-inventory" && len(commandCalls) != 0 {
+			if test.module != "linux-inventory" && test.module != "proxy-inventory" && test.module != "vpn-inventory" && test.module != "container-inventory" && len(commandCalls) != 0 {
 				t.Errorf("module %s invoked optional commands: %v", test.module, commandCalls)
 			}
 			if test.module == "network-inventory" || test.module == "core-inventory" {
@@ -213,8 +215,18 @@ func TestModuleCollectionSkipsUnmanagedOptionalCommands(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CollectModule(): %v", err)
 	}
-	for _, source := range []string{"systemd", "firewall/nftables", "containers/docker"} {
+	for _, source := range []string{"systemd", "firewall/nftables"} {
 		status, ok := localStatus(snapshot.Sources, source)
+		if !ok || status.Status != "skipped" || status.Reason == "" {
+			t.Errorf("unmanaged source %q status = %#v, found=%v; want explicit skip", source, status, ok)
+		}
+	}
+	containerSnapshot, err := collector.CollectModule(context.Background(), "container-inventory")
+	if err != nil {
+		t.Fatalf("container-inventory CollectModule(): %v", err)
+	}
+	for _, source := range []string{"containers/docker", "containers/podman"} {
+		status, ok := localStatus(containerSnapshot.Sources, source)
 		if !ok || status.Status != "skipped" || status.Reason == "" {
 			t.Errorf("unmanaged source %q status = %#v, found=%v; want explicit skip", source, status, ok)
 		}
@@ -369,13 +381,179 @@ func TestLocalParsersNormalizeSystemdFirewallAndContainerMetadata(t *testing.T) 
 	if !firewallOK || !firewall.Active || firewall.Summary == "" {
 		t.Fatalf("firewall state = %#v", firewall)
 	}
-	containers, containersOK := parseContainerList([]byte("{\"ID\":\"c1\",\"Names\":\"api\",\"Image\":\"example/api:1\",\"Ports\":\"0.0.0.0:8080->80/tcp\"}\n"))
+	containers, containersOK := parseContainerList([]byte("{\"ID\":\"abcdef012345\",\"Names\":\"api\",\"Image\":\"example/api:1\",\"Ports\":\"0.0.0.0:8080->80/tcp\"}\n"))
 	if !containersOK || len(containers) != 1 || containers[0].Name != "api" || !strings.Contains(containers[0].Ports, "8080") {
 		t.Fatalf("containers = %#v", containers)
 	}
 	mounts := parseContainerMounts([]byte(`[{"Type":"bind","Source":"/var/run/docker.sock","Destination":"/var/run/docker.sock","RW":true},{"Type":"volume","Source":"db-data","Destination":"/var/lib/postgresql/data","RW":true}]`))
-	if len(mounts) != 2 || !mounts[0].Sensitive || !mounts[1].ReadWrite {
+	if len(mounts) != 2 || !mounts[0].Sensitive || !mounts[0].RuntimeSocket || !mounts[1].ReadWrite {
 		t.Fatalf("container mounts = %#v", mounts)
+	}
+	userSocket := parseContainerMounts([]byte(`[{"type":"bind","source":"/run/user/1000/podman/podman.sock","destination":"/run/user/1000/podman/podman.sock","read_write":false}]`))
+	if len(userSocket) != 1 || !userSocket[0].RuntimeSocket || !userSocket[0].Sensitive {
+		t.Fatalf("user Podman socket mount = %#v", userSocket)
+	}
+}
+
+func TestContainerInventoryNormalizesSafeDockerAndPodmanMetadata(t *testing.T) {
+	commands := &containerCommandFixture{
+		lists: map[string][]byte{
+			"docker": []byte("{\"ID\":\"abcdef012345\",\"Names\":\"api\",\"Image\":\"example/api:1\",\"State\":\"running\",\"Ports\":\"0.0.0.0:8443->443/tcp\"}\n"),
+			"podman": []byte("[{\"Id\":\"fedcba543210\",\"Names\":[\"worker\"],\"Image\":\"example/worker:1\",\"Status\":\"Up\",\"Ports\":\"\"}]"),
+		},
+		inspects: map[string][]byte{
+			"abcdef012345": []byte(`[{"Id":"abcdef012345","Config":{"User":"0:0","Env":["API_TOKEN=inspect-secret"]},"HostConfig":{"Privileged":true,"PidMode":"host","NetworkMode":"host","ReadonlyRootfs":false,"CapAdd":["SYS_ADMIN","NET_BIND_SERVICE"],"SecurityOpt":["seccomp=unconfined"]},"Mounts":[{"Type":"bind","Source":"/run/docker.sock","Destination":"/var/run/docker.sock","RW":true}]}]`),
+			"fedcba543210": []byte(`[{"Id":"fedcba543210","Config":{"User":"worker"},"HostConfig":{"Privileged":false,"PidMode":"private","NetworkMode":"bridge","ReadonlyRootfs":true,"CapAdd":[],"SecurityOpt":[]},"Mounts":[{"Type":"volume","Source":"private-volume-name","Destination":"/data","RW":false}]}]`),
+		},
+	}
+	collector := LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: commands}
+	snapshot, err := collector.CollectModule(context.Background(), "container-inventory")
+	if err != nil {
+		t.Fatalf("CollectModule(): %v", err)
+	}
+	if len(snapshot.Containers) != 2 {
+		t.Fatalf("containers = %#v, want Docker and Podman records", snapshot.Containers)
+	}
+	if !hasContainerArgument(commands.calls, "podman", "--no-trunc") {
+		t.Errorf("Podman list invocation did not request complete container IDs: %v", commands.calls)
+	}
+	for _, runtimeName := range []string{"docker", "podman"} {
+		status, ok := localStatus(snapshot.Sources, "containers/"+runtimeName)
+		if !ok || status.Status != "completed" {
+			t.Errorf("%s source = %#v (exists=%v), want completed", runtimeName, status, ok)
+		}
+	}
+	encoded, err := json.Marshal(snapshot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"inspect-secret", "/run/docker.sock", "private-volume-name", "/home/alice"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Errorf("container evidence retained %q: %s", forbidden, encoded)
+		}
+	}
+	var value map[string]any
+	if err := json.Unmarshal(encoded, &value); err != nil {
+		t.Fatal(err)
+	}
+	containers, ok := value["containers"].([]any)
+	if !ok || len(containers) != 2 {
+		t.Fatalf("normalized container JSON = %s", encoded)
+	}
+	first := containers[0].(map[string]any)
+	for field, want := range map[string]bool{
+		"privileged": true, "host_pid": true, "host_network": true,
+		"runs_as_root": true, "writable_rootfs": true,
+		"unconfined_security_profile": true, "published_on_all_interfaces": true,
+	} {
+		if got, exists := first[field].(bool); !exists || got != want {
+			t.Errorf("Docker field %s = %v, want %v", field, first[field], want)
+		}
+	}
+	if !strings.Contains(string(encoded), "SYS_ADMIN") || !strings.Contains(string(encoded), "runtime_socket") || !strings.Contains(string(encoded), "sensitive_path") {
+		t.Errorf("safe Docker risk indicators were not preserved: %s", encoded)
+	}
+}
+
+func hasContainerArgument(calls []string, runtimeName, expected string) bool {
+	for _, call := range calls {
+		if strings.HasPrefix(call, runtimeName+" ") && strings.Contains(call, expected) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestContainerInventoryKeepsRuntimeFailuresIndependent(t *testing.T) {
+	commands := &containerCommandFixture{
+		lists:    map[string][]byte{"podman": []byte("[]")},
+		inspects: map[string][]byte{},
+		failures: map[string]error{"docker": &exec.Error{Name: "docker", Err: exec.ErrNotFound}},
+	}
+	snapshot, err := (LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: commands}).CollectModule(context.Background(), "container-inventory")
+	if err != nil {
+		t.Fatalf("Docker absence aborted Podman collection: %v", err)
+	}
+	docker, dockerOK := localStatus(snapshot.Sources, "containers/docker")
+	podman, podmanOK := localStatus(snapshot.Sources, "containers/podman")
+	if !dockerOK || docker.Status != "skipped" || docker.Reason == "" {
+		t.Errorf("Docker status = %#v, exists=%v; want explicit skip", docker, dockerOK)
+	}
+	if !podmanOK || podman.Status != "completed" {
+		t.Errorf("Podman status = %#v, exists=%v; want completed", podman, podmanOK)
+	}
+}
+
+func TestContainerInventoryNeverPassesUntrustedContainerIDsAsArguments(t *testing.T) {
+	commands := &containerCommandFixture{
+		lists:    map[string][]byte{"docker": []byte("{\"ID\":\"--help\",\"Names\":\"untrusted-id\",\"Image\":\"example/api:1\"}\n")},
+		inspects: map[string][]byte{},
+		failures: map[string]error{"podman": &exec.Error{Name: "podman", Err: exec.ErrNotFound}},
+	}
+	snapshot, err := (LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: commands}).CollectModule(context.Background(), "container-inventory")
+	if err != nil {
+		t.Fatalf("CollectModule(): %v", err)
+	}
+	for _, call := range commands.calls {
+		if strings.Contains(call, " inspect ") {
+			t.Fatalf("untrusted container ID reached an argument vector: %q", call)
+		}
+	}
+	status, ok := localStatus(snapshot.Sources, "containers/docker")
+	if !ok || status.Status != "partial" || status.Reason == "" {
+		t.Fatalf("invalid container ID status = %#v (exists=%v), want explicit partial status", status, ok)
+	}
+}
+
+func TestContainerInventoryBatchesAndCapsInspectRequests(t *testing.T) {
+	list := strings.Builder{}
+	inspects := make(map[string][]byte)
+	for index := 1; index <= maxContainerInspects+1; index++ {
+		id := fmt.Sprintf("%012x", index)
+		fmt.Fprintf(&list, "{\"ID\":%q,\"Names\":%q,\"Image\":\"example/api:1\"}\n", id, fmt.Sprintf("container-%d", index))
+		inspects[id] = []byte(fmt.Sprintf(`[{"Id":%q,"Config":{"User":"app"},"HostConfig":{"ReadonlyRootfs":true},"Mounts":[]}]`, id))
+	}
+	commands := &containerCommandFixture{
+		lists:    map[string][]byte{"docker": []byte(list.String())},
+		inspects: inspects,
+		failures: map[string]error{"podman": &exec.Error{Name: "podman", Err: exec.ErrNotFound}},
+	}
+	snapshot, err := (LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: commands}).CollectModule(context.Background(), "container-inventory")
+	if err != nil {
+		t.Fatalf("CollectModule(): %v", err)
+	}
+	if len(snapshot.Containers) != maxContainerInspects+1 {
+		t.Fatalf("container count = %d, want %d", len(snapshot.Containers), maxContainerInspects+1)
+	}
+	inspected := 0
+	for _, container := range snapshot.Containers {
+		if container.Inspected {
+			inspected++
+		}
+	}
+	if inspected != maxContainerInspects {
+		t.Fatalf("inspected containers = %d, want bounded maximum %d", inspected, maxContainerInspects)
+	}
+	docker, ok := localStatus(snapshot.Sources, "containers/docker")
+	if !ok || docker.Status != "partial" || docker.Reason == "" {
+		t.Fatalf("Docker source status = %#v (exists=%v), want partial with reason", docker, ok)
+	}
+	inspectCalls, largestBatch := 0, 0
+	for _, call := range commands.calls {
+		if !strings.HasPrefix(call, "docker ") || !strings.Contains(call, " inspect ") {
+			continue
+		}
+		fields := strings.Fields(call)
+		for index, field := range fields {
+			if field == "inspect" {
+				inspectCalls++
+				largestBatch = max(largestBatch, len(fields)-index-1)
+				break
+			}
+		}
+	}
+	if inspectCalls != 4 || largestBatch > containerInspectBatch {
+		t.Fatalf("Docker inspect batches = %d calls, max batch %d; want 4 calls of at most %d: %v", inspectCalls, largestBatch, containerInspectBatch, commands.calls)
 	}
 }
 
@@ -461,6 +639,43 @@ type recordingLocalCommands struct{ calls *[]string }
 func (commands recordingLocalCommands) Run(_ context.Context, name string, _ []string) ([]byte, error) {
 	*commands.calls = append(*commands.calls, name)
 	return nil, fmt.Errorf("unexpected local command %q", name)
+}
+
+type containerCommandFixture struct {
+	lists    map[string][]byte
+	inspects map[string][]byte
+	failures map[string]error
+	calls    []string
+}
+
+func (fixture *containerCommandFixture) Run(ctx context.Context, name string, args []string) ([]byte, error) {
+	fixture.calls = append(fixture.calls, name+" "+strings.Join(args, " "))
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if err := fixture.failures[name]; err != nil {
+		return nil, err
+	}
+	for index, arg := range args {
+		if arg != "ps" && arg != "inspect" {
+			continue
+		}
+		if arg == "ps" {
+			return fixture.lists[name], nil
+		}
+		if index+1 >= len(args) {
+			return nil, fmt.Errorf("inspect ID missing")
+		}
+		rows := make([]json.RawMessage, 0, len(args)-index-1)
+		for _, id := range args[index+1:] {
+			var records []json.RawMessage
+			if json.Unmarshal(fixture.inspects[id], &records) == nil {
+				rows = append(rows, records...)
+			}
+		}
+		return json.Marshal(rows)
+	}
+	return nil, fmt.Errorf("unsupported fixture invocation for %s", name)
 }
 
 type deniedLocalFS struct {

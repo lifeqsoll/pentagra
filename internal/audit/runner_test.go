@@ -91,7 +91,7 @@ func TestLocalReportIncludesGraphEntitiesAndEvidenceBackedConfigFindings(t *test
 		Processes:  []LocalProcess{{PID: 123, Name: "xray", Binary: "/usr/bin/xray", Arguments: []string{"xray", "--token=[REDACTED]"}}},
 		Services:   []LocalService{{Name: "xray.service", Active: "active", State: "running"}},
 		Listeners:  []LocalListener{{Protocol: "tcp", Port: 443}},
-		Containers: []LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", Image: "example/api:1", Mounts: []LocalContainerMount{{Source: "/var/run/docker.sock", Destination: "/var/run/docker.sock", Sensitive: true}}}},
+		Containers: []LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", Image: "example/api:1", Mounts: []LocalContainerMount{{Sensitive: true, RuntimeSocket: true, ReadWrite: true}}}},
 		Configs:    []LocalConfig{{Path: "etc/ssh/sshd_config", Issues: []LocalConfigIssue{{ID: "root-login", Title: "SSH permits direct root login", Description: "PermitRootLogin is set to yes.", Severity: "medium", Remediation: "Disable direct root login."}}}},
 		Postgres:   []LocalPostgresCheck{{Path: "var/lib/postgresql/16/main/server.key", Mode: "0644", Status: "review", Reason: "server.key permissions differ from 0600"}},
 	}}

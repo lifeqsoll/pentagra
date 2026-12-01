@@ -515,6 +515,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 	return map[string]scanner.Adapter{
 		"dns-inventory":               dns.DNSXAdapter{Runner: runner},
 		"linux-inventory":             localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
+		"container-inventory":         localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"network-inventory":           localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"proxy-inventory":             localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"vpn-inventory":               localadapter.Adapter{Collector: localCollector, ToolStatus: manager},

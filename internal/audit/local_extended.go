@@ -24,16 +24,18 @@ import (
 )
 
 const (
-	maxLocalCommandBytes = 1 << 20
-	maxLocalConfigBytes  = 128 << 10
-	maxLocalProcesses    = 512
-	maxLocalContainers   = 128
-	maxContainerInspects = 32
+	maxLocalCommandBytes  = 1 << 20
+	maxLocalConfigBytes   = 128 << 10
+	maxLocalProcesses     = 512
+	maxLocalContainers    = 128
+	maxContainerInspects  = 32
+	containerInspectBatch = 8
 )
 
 var (
 	localMajorVersionRE = regexp.MustCompile(`^[0-9]{1,2}$`)
 	localNumericPIDRE   = regexp.MustCompile(`^[0-9]+$`)
+	localContainerIDRE  = regexp.MustCompile(`^[a-fA-F0-9]{12,64}$`)
 	localConfigPaths    = map[string]struct{}{
 		"etc/ssh/sshd_config": {}, "etc/nginx/nginx.conf": {}, "etc/apache2/apache2.conf": {},
 		"etc/haproxy/haproxy.cfg": {}, "etc/postgresql/postgresql.conf": {},
@@ -426,7 +428,7 @@ func firewallSummaryLines(lines []string) string {
 
 func collectContainers(ctx context.Context, commands LocalCommandRunner, snapshot *LocalSnapshot) {
 	collectContainerRuntime(ctx, commands, snapshot, "docker", []string{"--host", "unix:///var/run/docker.sock", "ps", "--all", "--no-trunc", "--format", "{{json .}}"})
-	collectContainerRuntime(ctx, commands, snapshot, "podman", []string{"--remote=false", "ps", "--all", "--format=json"})
+	collectContainerRuntime(ctx, commands, snapshot, "podman", []string{"--remote=false", "ps", "--all", "--no-trunc", "--format=json"})
 }
 
 func collectContainerRuntime(ctx context.Context, commands LocalCommandRunner, snapshot *LocalSnapshot, runtimeName string, args []string) {
@@ -448,22 +450,62 @@ func collectContainerRuntime(ctx context.Context, commands LocalCommandRunner, s
 	for index := range containers {
 		container := &containers[index]
 		container.Runtime = runtimeName
+		container.PublishedOnAllInterfaces = publishedPortsOnAllInterfaces(container.Ports)
 		if index >= maxContainerInspects || container.ID == "" {
 			partial = true
-			continue
 		}
-		var inspectArgs []string
+	}
+	inspectable := make([]int, 0, min(len(containers), maxContainerInspects))
+	for index := range containers {
+		if index >= maxContainerInspects {
+			break
+		}
+		if containers[index].ID != "" {
+			inspectable = append(inspectable, index)
+		}
+	}
+	for start := 0; start < len(inspectable); start += containerInspectBatch {
+		end := min(start+containerInspectBatch, len(inspectable))
+		indexes := inspectable[start:end]
+		inspectArgs := make([]string, 0, len(indexes)+3)
 		if runtimeName == "docker" {
-			inspectArgs = []string{"--host", "unix:///var/run/docker.sock", "inspect", container.ID}
+			inspectArgs = append(inspectArgs, "--host", "unix:///var/run/docker.sock")
 		} else {
-			inspectArgs = []string{"--remote=false", "inspect", container.ID}
+			inspectArgs = append(inspectArgs, "--remote=false")
+		}
+		inspectArgs = append(inspectArgs, "inspect")
+		ids := make([]string, 0, len(indexes))
+		for _, index := range indexes {
+			ids = append(ids, containers[index].ID)
+			inspectArgs = append(inspectArgs, containers[index].ID)
 		}
 		inspect, inspectErr := commands.Run(ctx, runtimeName, inspectArgs)
 		if inspectErr != nil {
 			partial = true
 			continue
 		}
-		container.Mounts = parseContainerMounts(inspect)
+		metadata, parsed := parseContainerInspectBatch(inspect, ids)
+		if !parsed {
+			partial = true
+			continue
+		}
+		for _, index := range indexes {
+			container := &containers[index]
+			inspected, ok := metadata[strings.ToLower(container.ID)]
+			if !ok {
+				partial = true
+				continue
+			}
+			container.Inspected = true
+			container.Privileged = inspected.Privileged
+			container.HostPID = inspected.HostPID
+			container.HostNetwork = inspected.HostNetwork
+			container.RunsAsRoot = inspected.RunsAsRoot
+			container.WritableRootFS = inspected.WritableRootFS
+			container.UnconfinedSecurityProfile = inspected.UnconfinedSecurityProfile
+			container.DangerousCapabilities = inspected.DangerousCapabilities
+			container.Mounts = inspected.Mounts
+		}
 	}
 	snapshot.Containers = append(snapshot.Containers, containers...)
 	if partial {
@@ -487,7 +529,18 @@ func parseContainerList(data []byte) ([]LocalContainer, bool) {
 		get := func(keys ...string) string {
 			for _, key := range keys {
 				if v, ok := value[key]; ok {
-					return fmt.Sprint(v)
+					switch typed := v.(type) {
+					case string:
+						return typed
+					case []any:
+						parts := make([]string, 0, len(typed))
+						for _, item := range typed {
+							parts = append(parts, fmt.Sprint(item))
+						}
+						return strings.Join(parts, ",")
+					default:
+						return fmt.Sprint(v)
+					}
 				}
 			}
 			return ""
@@ -496,6 +549,9 @@ func parseContainerList(data []byte) ([]LocalContainer, bool) {
 		id := get("ID", "Id", "id", "ContainerID", "container_id")
 		if len(id) > 128 {
 			id = id[:128]
+		}
+		if !localContainerIDRE.MatchString(id) {
+			id = ""
 		}
 		if name == "" && id == "" {
 			return true
@@ -536,6 +592,165 @@ func parseContainerList(data []byte) ([]LocalContainer, bool) {
 		}
 	}
 	return containers, true
+}
+
+type containerInspectMetadata struct {
+	Privileged                bool
+	HostPID                   bool
+	HostNetwork               bool
+	RunsAsRoot                bool
+	WritableRootFS            *bool
+	UnconfinedSecurityProfile bool
+	DangerousCapabilities     []string
+	Mounts                    []LocalContainerMount
+}
+
+func parseContainerInspectBatch(data []byte, expectedIDs []string) (map[string]containerInspectMetadata, bool) {
+	var rows []json.RawMessage
+	if json.Unmarshal(data, &rows) != nil || len(rows) == 0 {
+		return nil, false
+	}
+	wanted := make(map[string]bool, len(expectedIDs))
+	for _, id := range expectedIDs {
+		wanted[strings.ToLower(id)] = true
+	}
+	result := make(map[string]containerInspectMetadata, len(expectedIDs))
+	for _, raw := range rows {
+		var record struct {
+			ID      string `json:"Id"`
+			LowerID string `json:"id"`
+			Config  struct {
+				User string `json:"User"`
+			} `json:"Config"`
+			HostConfigRaw      json.RawMessage `json:"HostConfig"`
+			LowerHostConfigRaw json.RawMessage `json:"hostconfig"`
+			LowerConfig        struct {
+				User string `json:"user"`
+			} `json:"config"`
+			Mounts      json.RawMessage `json:"Mounts"`
+			LowerMounts json.RawMessage `json:"mounts"`
+		}
+		if json.Unmarshal(raw, &record) != nil {
+			continue
+		}
+		id := record.ID
+		if id == "" {
+			id = record.LowerID
+		}
+		if id == "" || !wanted[strings.ToLower(id)] {
+			continue
+		}
+		hostConfigRaw := record.HostConfigRaw
+		if len(hostConfigRaw) == 0 || string(hostConfigRaw) == "null" {
+			hostConfigRaw = record.LowerHostConfigRaw
+		}
+		if len(hostConfigRaw) == 0 || string(hostConfigRaw) == "null" {
+			continue
+		}
+		var hostConfig struct {
+			Privileged   bool     `json:"Privileged"`
+			PIDMode      string   `json:"PidMode"`
+			NetworkMode  string   `json:"NetworkMode"`
+			ReadonlyRoot *bool    `json:"ReadonlyRootfs"`
+			CapAdd       []string `json:"CapAdd"`
+			SecurityOpt  []string `json:"SecurityOpt"`
+		}
+		var lowerHostConfig struct {
+			Privileged   bool     `json:"privileged"`
+			PIDMode      string   `json:"pid_mode"`
+			NetworkMode  string   `json:"network_mode"`
+			ReadonlyRoot *bool    `json:"read_only"`
+			CapAdd       []string `json:"cap_add"`
+			SecurityOpt  []string `json:"security_opt"`
+		}
+		if json.Unmarshal(hostConfigRaw, &hostConfig) != nil || json.Unmarshal(hostConfigRaw, &lowerHostConfig) != nil {
+			continue
+		}
+		if hostConfig.PIDMode == "" {
+			hostConfig.PIDMode = lowerHostConfig.PIDMode
+		}
+		if hostConfig.NetworkMode == "" {
+			hostConfig.NetworkMode = lowerHostConfig.NetworkMode
+		}
+		if hostConfig.ReadonlyRoot == nil {
+			hostConfig.ReadonlyRoot = lowerHostConfig.ReadonlyRoot
+		}
+		if len(hostConfig.CapAdd) == 0 {
+			hostConfig.CapAdd = lowerHostConfig.CapAdd
+		}
+		if len(hostConfig.SecurityOpt) == 0 {
+			hostConfig.SecurityOpt = lowerHostConfig.SecurityOpt
+		}
+		hostConfig.Privileged = hostConfig.Privileged || lowerHostConfig.Privileged
+		user := record.Config.User
+		mounts := record.Mounts
+		if user == "" {
+			user = record.LowerConfig.User
+		}
+		if len(mounts) == 0 {
+			mounts = record.LowerMounts
+		}
+		var writableRootFS *bool
+		if hostConfig.ReadonlyRoot != nil {
+			value := !*hostConfig.ReadonlyRoot
+			writableRootFS = &value
+		}
+		result[strings.ToLower(id)] = containerInspectMetadata{
+			Privileged:                hostConfig.Privileged,
+			HostPID:                   strings.EqualFold(hostConfig.PIDMode, "host"),
+			HostNetwork:               strings.EqualFold(hostConfig.NetworkMode, "host"),
+			RunsAsRoot:                isExplicitRootUser(user),
+			WritableRootFS:            writableRootFS,
+			UnconfinedSecurityProfile: hasUnconfinedSecurityProfile(hostConfig.SecurityOpt),
+			DangerousCapabilities:     dangerousContainerCapabilities(hostConfig.CapAdd),
+			Mounts:                    parseContainerMounts(mounts),
+		}
+	}
+	return result, true
+}
+
+func isExplicitRootUser(user string) bool {
+	user = strings.TrimSpace(strings.ToLower(user))
+	if user == "" {
+		return false
+	}
+	parts := strings.SplitN(user, ":", 2)
+	return parts[0] == "root" || parts[0] == "0"
+}
+
+func dangerousContainerCapabilities(values []string) []string {
+	known := map[string]bool{
+		"ALL": true, "SYS_ADMIN": true, "SYS_PTRACE": true, "SYS_MODULE": true,
+		"SYS_RAWIO": true, "SYS_BOOT": true, "DAC_OVERRIDE": true,
+		"DAC_READ_SEARCH": true, "NET_ADMIN": true,
+	}
+	result := make([]string, 0, len(values))
+	seen := make(map[string]bool)
+	for _, value := range values {
+		name := strings.ToUpper(strings.TrimSpace(value))
+		name = strings.TrimPrefix(name, "CAP_")
+		if known[name] && !seen[name] {
+			seen[name] = true
+			result = append(result, name)
+		}
+	}
+	sort.Strings(result)
+	return result
+}
+
+func hasUnconfinedSecurityProfile(values []string) bool {
+	for _, value := range values {
+		lower := strings.ToLower(strings.TrimSpace(value))
+		if lower == "seccomp=unconfined" || lower == "apparmor=unconfined" {
+			return true
+		}
+	}
+	return false
+}
+
+func publishedPortsOnAllInterfaces(ports string) bool {
+	lower := strings.ToLower(ports)
+	return strings.Contains(lower, "0.0.0.0:") || strings.Contains(lower, "[::]:") || strings.Contains(lower, ":::")
 }
 
 func parseContainerMounts(data []byte) []LocalContainerMount {
@@ -590,15 +805,21 @@ func parseContainerMounts(data []byte) []LocalContainerMount {
 			continue
 		}
 		result = append(result, LocalContainerMount{
-			Type: boundedLocalValue(typ, 64), Source: boundedLocalValue(src, 1024),
-			Destination: boundedLocalValue(dest, 1024), ReadWrite: rw,
-			Sensitive: isSensitiveMountPath(src) || isSensitiveMountPath(dest),
+			Type: boundedLocalValue(typ, 64), ReadWrite: rw,
+			Sensitive:     isSensitiveMountPath(src) || isSensitiveMountPath(dest),
+			RuntimeSocket: isContainerRuntimeSocket(src) || isContainerRuntimeSocket(dest),
 		})
 		if len(result) >= 128 {
 			break
 		}
 	}
 	return result
+}
+
+func isContainerRuntimeSocket(path string) bool {
+	path = filepath.Clean(strings.TrimSpace(path))
+	base := strings.ToLower(filepath.Base(path))
+	return base == "docker.sock" || base == "podman.sock"
 }
 
 func isSensitiveMountPath(path string) bool {

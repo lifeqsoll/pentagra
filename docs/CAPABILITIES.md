@@ -16,7 +16,8 @@ These modules currently have adapters registered in the planner/orchestrator:
 | `http-analysis` | Scoped HTTP metadata and fixed-path checks through `httpx`. |
 | `web-template-audit` | Workspace-pinned Nuclei templates using the configured read-only request set. |
 | `network-service-audit` | Scoped TCP connect and service/version checks through Nmap XML output. |
-| `linux-inventory`, `network-inventory`, `proxy-inventory`, `vpn-inventory`, `core-inventory` | Read-only local inventory. Optional commands and unreadable sources report per-source partial status. |
+| `linux-inventory`, `network-inventory`, `proxy-inventory`, `vpn-inventory`, `core-inventory` | Read-only, module-scoped local inventory. Optional commands and unreadable sources report per-source status. |
+| `container-inventory` | Read-only local Docker/Podman inspection. Reports confirmed privileged mode, host namespaces, explicit root users, selected dangerous capabilities, unconfined profiles, sensitive mounts/runtime sockets, and wildcard-published ports. Environment values, raw inspect output, and host mount paths are omitted. |
 | `panel-fingerprint` | Scoped HTTP fingerprint checks for supported management panels. |
 | `postgres-capability` | External passwordless PostgreSQL capability probe. |
 | `postgres-inventory` | Authenticated read-only catalog audit when credentials are configured; never reads user tables. |
@@ -34,6 +35,7 @@ Every `penta scan` profile uses the planner and orchestrator, including single-t
 - The TLS adapter chooses one deterministic in-scope IP per task and tests four protocol versions and five selected TLS 1.2 cipher suites with the Go TLS runtime, up to ten paced connections per task. Additional authorized DNS addresses are reported as omitted, so the task status is `partial`. A failed handshake is recorded as `not_negotiated`; it does not prove that the server categorically disables that version or suite. The selected cipher set is bounded and is not exhaustive enumeration.
 - `deep` raises Nmap version intensity and allows the pinned Nuclei set's additional medium-severity HEAD checks. `standard` limits Nuclei to info/low templates. Both use the same workspace-pinned, validated read-only template set.
 - Mail transport checks cap MX expansion at four hosts and four resolved addresses per task. SMTP checks do not submit mail or authenticate. Every expanded MX name and each resolved address must independently be in scope; excluded destinations are reported and not probed.
+- `container-inventory` audits Docker and Podman metadata only on a local Linux target. Runtime tools are optional; missing or failed runtimes produce per-runtime status and a partial module result. Inspect is bounded to 32 containers per runtime and batched in groups of eight. Kubernetes API inventory, image-layer scanning, and Windows containers are not implemented.
 - Nuclei sends HEAD requests only. Its local template set is bounded and is not a substitute for a general-purpose vulnerability template catalog.
 - `compare` and `update` are unavailable commands. No differential scan or plugin workflow is implemented.
 

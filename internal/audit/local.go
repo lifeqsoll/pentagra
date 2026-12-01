@@ -80,9 +80,13 @@ func (c LinuxCollector) CollectModule(ctx context.Context, moduleID string) (Loc
 			return LocalSnapshot{}, err
 		}
 		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{
-			processes: true, systemd: true, firewalls: true, containers: true, kubernetes: true,
+			processes: true, systemd: true, firewalls: true, kubernetes: true,
 			configs: localConfigPathsList(c.FS), postgres: true,
 		}); err != nil {
+			return LocalSnapshot{}, err
+		}
+	case "container-inventory":
+		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{containers: true}); err != nil {
 			return LocalSnapshot{}, err
 		}
 	case "network-inventory":

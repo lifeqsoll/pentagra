@@ -22,7 +22,7 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 		OS: map[string]string{"ID": "example"}, Kernel: "6.1-test",
 		Processes:  []audit.LocalProcess{{PID: 42, Name: "xray", Binary: "/usr/bin/xray", Arguments: []string{"xray", "--token=top-secret", "123e4567-e89b-12d3-a456-426614174000"}}},
 		Services:   []audit.LocalService{{Name: "xray.service", Active: "active", State: "running"}},
-		Containers: []audit.LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", State: "running", Mounts: []audit.LocalContainerMount{{Source: "/run/token=mount-secret", Destination: "/data", Sensitive: true}}}},
+		Containers: []audit.LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", State: "running", Mounts: []audit.LocalContainerMount{{Sensitive: true, ReadWrite: true}}}},
 		Configs:    []audit.LocalConfig{{Path: "etc/ssh/sshd_config", Mode: "0600", Issues: []audit.LocalConfigIssue{{ID: "root-login", Title: "SSH permits root login", Description: "PermitRootLogin yes", Severity: "medium", Remediation: "Disable direct root login"}}}},
 		Sources:    []audit.LocalSourceStatus{{Source: "processes", Status: "completed"}, {Source: "systemd", Status: "completed"}},
 	}}

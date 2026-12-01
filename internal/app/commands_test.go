@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -707,13 +708,16 @@ func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
 	t.Setenv("PENTA_ROOT", root)
 	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
 	var collected []scanner.Task
+	var collectedMu sync.Mutex
 	dependencies := scanDependencies{
 		Adapters: func(string) (map[string]scanner.Adapter, error) {
 			adapter := scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+				collectedMu.Lock()
 				collected = append(collected, task)
+				collectedMu.Unlock()
 				return scanner.ModuleResult{Status: report.ExecutionCompleted}
 			})
-			return map[string]scanner.Adapter{"linux-inventory": adapter, "network-inventory": adapter}, nil
+			return map[string]scanner.Adapter{"linux-inventory": adapter, "network-inventory": adapter, "container-inventory": adapter}, nil
 		},
 		OpenStore: storage.Open,
 	}
@@ -722,10 +726,13 @@ func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatalf("default local profile planner run: %v", err)
 	}
-	if len(collected) != 2 {
-		t.Fatalf("default local profile dispatched %d tasks, want linux and network modules: %#v", len(collected), collected)
+	collectedMu.Lock()
+	collectedTasks := append([]scanner.Task(nil), collected...)
+	collectedMu.Unlock()
+	if len(collectedTasks) != 3 {
+		t.Fatalf("default local profile dispatched %d tasks, want Linux, network, and container modules: %#v", len(collectedTasks), collectedTasks)
 	}
-	for _, task := range collected {
+	for _, task := range collectedTasks {
 		if task.Target.Kind != target.KindLocal || task.Target.Host != "local" {
 			t.Errorf("adapter received non-local target: %#v", task.Target)
 		}

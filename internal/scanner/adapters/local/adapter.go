@@ -135,6 +135,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{evidence}}
 	result.Reason = sourceDegradationReason(snapshot.Sources)
+	if task.ModuleID == "container-inventory" && result.Reason != "" {
+		result.Status = report.ExecutionPartial
+	}
 	addSnapshotGraph(&result, snapshot, task.ModuleID, source, evidenceID)
 	if task.ModuleID == "core-inventory" {
 		statusEvidence, statusReason := adapter.coreToolEvidence(ctx, now)
@@ -151,7 +154,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 
 func knownLocalModule(moduleID string) bool {
 	switch moduleID {
-	case "linux-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory":
+	case "linux-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory", "container-inventory":
 		return true
 	default:
 		return false
@@ -281,8 +284,19 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 		mounts, _ = redactJSON(mounts)
 		var safeMounts any
 		_ = json.Unmarshal(mounts, &safeMounts)
-		result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "container", Name: security.Redact(container.Name), Description: security.Redact(container.Runtime + " container " + container.State), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"image": security.Redact(container.Image), "ports": security.Redact(container.Ports), "mounts": safeMounts}})
+		result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "container", Name: security.Redact(container.Name), Description: security.Redact(container.Runtime + " container " + container.State), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+			"image": security.Redact(container.Image), "ports": security.Redact(container.Ports), "mounts": safeMounts,
+			"inspected": container.Inspected, "privileged": container.Privileged,
+			"host_pid": container.HostPID, "host_network": container.HostNetwork,
+			"runs_as_root": container.RunsAsRoot, "writable_rootfs": container.WritableRootFS,
+			"unconfined_security_profile": container.UnconfinedSecurityProfile,
+			"dangerous_capabilities":      container.DangerousCapabilities,
+			"published_on_all_interfaces": container.PublishedOnAllInterfaces,
+		}})
 		result.Relations = append(result.Relations, localRelation(hostID, containerID, report.RelationRuns, source, evidenceID, 0.99))
+		if moduleID == "container-inventory" && container.Inspected {
+			addContainerFindings(result, container, containerID, evidenceID, moduleID, source)
+		}
 	}
 	for _, config := range snapshot.Configs {
 		configID := stableID("local-config", config.Path)
@@ -300,6 +314,64 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-orchestrator", "kubernetes"), Type: "orchestrator", Name: "Kubernetes", Description: "local Kubernetes configuration marker present", Source: source, Confidence: 0.8, EvidenceIDs: []string{evidenceID}})
 	}
 	result.Assets = append([]report.Asset{host}, result.Assets...)
+}
+
+func addContainerFindings(result *scanner.ModuleResult, container audit.LocalContainer, containerID, evidenceID, moduleID, source string) {
+	add := func(rule, title, observation, severity, remediation string) {
+		result.Findings = append(result.Findings, report.Finding{
+			ID:    stableID("container-finding", moduleID, container.Runtime, container.ID, rule),
+			Title: title, Description: observation, Rationale: observation,
+			Category: "container_configuration", Severity: severity, Asset: containerID,
+			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
+			Confidence: 0.95, Remediation: remediation,
+		})
+	}
+	name := security.Redact(container.Name)
+	if name == "" {
+		name = "unnamed container"
+	}
+	if container.Privileged {
+		add("privileged", "Container runs in privileged mode", fmt.Sprintf("%s reports privileged mode enabled for %s.", container.Runtime, name), "high", "Remove privileged mode and grant only the specific capabilities and device access the workload requires.")
+	}
+	if container.HostPID {
+		add("host-pid", "Container shares the host PID namespace", fmt.Sprintf("%s reports host PID namespace mode for %s.", container.Runtime, name), "high", "Use a private PID namespace unless host process visibility is explicitly required and approved.")
+	}
+	if container.HostNetwork {
+		add("host-network", "Container shares the host network namespace", fmt.Sprintf("%s reports host network namespace mode for %s.", container.Runtime, name), "medium", "Use an isolated container network and publish only the required ports.")
+	}
+	if container.RunsAsRoot {
+		add("root-user", "Container explicitly runs as the root user", fmt.Sprintf("%s reports user root for %s.", container.Runtime, name), "medium", "Configure a dedicated non-root user in the image or runtime when the application supports it.")
+	}
+	if container.WritableRootFS != nil && *container.WritableRootFS {
+		add("writable-rootfs", "Container root filesystem is writable", fmt.Sprintf("%s reports a writable root filesystem for %s, which can allow runtime changes to persist for the lifetime of the container.", container.Runtime, name), "low", "Use a read-only root filesystem and provide explicit writable volumes for required application data.")
+	}
+	for _, capability := range container.DangerousCapabilities {
+		add("capability-"+strings.ToLower(capability), "Container adds dangerous capability: "+capability, fmt.Sprintf("%s adds Linux capability %s to %s, expanding the container's kernel access.", container.Runtime, capability, name), "high", "Remove the added capability unless the workload has a documented need; prefer the smallest capability set.")
+	}
+	if container.UnconfinedSecurityProfile {
+		add("unconfined-profile", "Container uses an unconfined security profile", fmt.Sprintf("%s reports seccomp or AppArmor set to unconfined for %s.", container.Runtime, name), "high", "Use the runtime's default seccomp and AppArmor profiles or a narrowly reviewed custom profile.")
+	}
+	for index, mount := range container.Mounts {
+		if mount.RuntimeSocket {
+			title := "Container mounts a container runtime socket"
+			if mount.ReadWrite {
+				title = "Container has writable access to a container runtime socket"
+			}
+			add(fmt.Sprintf("runtime-socket-%d", index), title, fmt.Sprintf("%s reports a runtime socket mount in %s; the mounted socket may expose host-level runtime operations and host paths are omitted from evidence.", container.Runtime, name), "high", "Remove the runtime socket mount. If orchestration access is required, use a restricted API proxy with narrowly scoped permissions.")
+			continue
+		}
+		if mount.Sensitive {
+			severity := "medium"
+			access := "read-only"
+			if mount.ReadWrite {
+				severity, access = "high", "writable"
+			}
+			add(fmt.Sprintf("sensitive-mount-%d", index), "Container mounts a sensitive host path", fmt.Sprintf("%s reports a %s sensitive host mount in %s; the host path is omitted from evidence.", container.Runtime, access, name), severity, "Remove broad host mounts and expose only the minimum required files or directories with read-only access.")
+		}
+	}
+	if container.PublishedOnAllInterfaces {
+		add("wildcard-publish", "Container publishes a port on all network interfaces", fmt.Sprintf("%s reports a container port published on wildcard host interfaces for %s.", container.Runtime, name), "medium", "Bind published ports to the intended interface or restrict access with host firewall rules.")
+	}
 }
 
 func localFinding(path string, issue audit.LocalConfigIssue, hostID, evidenceID, moduleID, source string) report.Finding {

@@ -541,6 +541,29 @@ func TestBuildPlanRecordsScopeDenialAndEnforcesHostCount(t *testing.T) {
 	})
 }
 
+func TestLinuxVPSLocalPlanIncludesContainerAuditModule(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := plannerScope()
+	authorized.Targets = scope.Targets{IPs: []string{"127.0.0.1"}}
+	authorized.Policy.AllowedCategories = []string{"local_inventory"}
+	plan, err := BuildPlan("linux-vps", nil, nil, "standard", parsedTargets(t, "local"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(): %v", err)
+	}
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "container-inventory" {
+			if task.Target.Kind != target.KindLocal || task.Action != scope.ActionConfigRead || task.Category != "local_inventory" {
+				t.Fatalf("container task authorization = %#v", task)
+			}
+			return
+		}
+	}
+	t.Fatalf("linux-vps local plan omitted container-inventory: %#v", plan.Tasks)
+}
+
 func TestBuildPlanAuthorizesLocalInventoryAndAuthenticatedAuditActions(t *testing.T) {
 	t.Run("local config read", func(t *testing.T) {
 		authorized := plannerScope()

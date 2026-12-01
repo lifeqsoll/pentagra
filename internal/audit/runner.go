@@ -94,21 +94,29 @@ type FirewallState struct {
 }
 
 type LocalContainer struct {
-	Runtime string                `json:"runtime"`
-	ID      string                `json:"id"`
-	Name    string                `json:"name,omitempty"`
-	Image   string                `json:"image,omitempty"`
-	State   string                `json:"state,omitempty"`
-	Ports   string                `json:"ports,omitempty"`
-	Mounts  []LocalContainerMount `json:"mounts,omitempty"`
+	Runtime                   string                `json:"runtime"`
+	ID                        string                `json:"id"`
+	Name                      string                `json:"name,omitempty"`
+	Image                     string                `json:"image,omitempty"`
+	State                     string                `json:"state,omitempty"`
+	Ports                     string                `json:"ports,omitempty"`
+	Inspected                 bool                  `json:"inspected"`
+	Privileged                bool                  `json:"privileged,omitempty"`
+	HostPID                   bool                  `json:"host_pid,omitempty"`
+	HostNetwork               bool                  `json:"host_network,omitempty"`
+	RunsAsRoot                bool                  `json:"runs_as_root,omitempty"`
+	WritableRootFS            *bool                 `json:"writable_rootfs,omitempty"`
+	UnconfinedSecurityProfile bool                  `json:"unconfined_security_profile,omitempty"`
+	DangerousCapabilities     []string              `json:"dangerous_capabilities,omitempty"`
+	PublishedOnAllInterfaces  bool                  `json:"published_on_all_interfaces,omitempty"`
+	Mounts                    []LocalContainerMount `json:"mounts,omitempty"`
 }
 
 type LocalContainerMount struct {
-	Type        string `json:"type,omitempty"`
-	Source      string `json:"source,omitempty"`
-	Destination string `json:"destination,omitempty"`
-	ReadWrite   bool   `json:"read_write"`
-	Sensitive   bool   `json:"sensitive_path"`
+	Type          string `json:"type,omitempty"`
+	ReadWrite     bool   `json:"read_write"`
+	Sensitive     bool   `json:"sensitive_path"`
+	RuntimeSocket bool   `json:"runtime_socket,omitempty"`
 }
 
 type LocalConfig struct {
