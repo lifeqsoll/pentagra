@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os/exec"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -94,6 +95,14 @@ func TestLinuxCollectorCollectsAndRedactsProcesses(t *testing.T) {
 	}
 	if snapshot.Processes[0].Name != "xray" || snapshot.Processes[0].Binary != "/usr/bin/xray" {
 		t.Fatalf("process identity = %#v", snapshot.Processes[0])
+	}
+}
+
+func TestProcessArgumentRedactionCoversShortPasswordAliases(t *testing.T) {
+	got := redactProcessArguments([]string{"service", "--pass", "first-secret", "--pwd=second-secret"})
+	want := []string{"service", "--pass", "[REDACTED]", "--pwd=[REDACTED]"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("redactProcessArguments() = %#v, want %#v", got, want)
 	}
 }
 

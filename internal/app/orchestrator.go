@@ -542,7 +542,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
-		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: "templates/nuclei-safe"},
+		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
 		"network-service-audit":       nmap.Adapter{Runner: runner},
 	}, nil
 }

@@ -225,7 +225,7 @@ func redactProcessArguments(args []string) []string {
 func localSensitiveArg(value string) bool {
 	value = strings.ToLower(strings.TrimLeft(strings.TrimSpace(value), "-"))
 	value = strings.NewReplacer("_", "", "-", "").Replace(value)
-	if value == "p" || value == "w" || value == "k" {
+	if value == "p" || value == "w" || value == "k" || value == "pass" || value == "pwd" {
 		return true
 	}
 	for _, marker := range []string{"password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "uuid", "credential", "subscription", "authorization", "auth"} {
