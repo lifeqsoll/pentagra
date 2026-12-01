@@ -34,7 +34,7 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 		t.Fatalf("iterate table names: %v", err)
 	}
 	required := []string{
-		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "relationships", "graph_snapshots", "scan_reports",
+		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "note_versions", "note_attachments", "relationships", "graph_snapshots", "scan_reports",
 	}
 	for _, name := range required {
 		if !got[name] {
@@ -45,8 +45,8 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 4 {
+		t.Fatalf("schema version = %d, want 4", version)
 	}
 }
 
@@ -68,8 +68,8 @@ func TestOpenIsIdempotent(t *testing.T) {
 	if err := second.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("schema version = %d, want 2", version)
+	if version != 4 {
+		t.Fatalf("schema version = %d, want 4", version)
 	}
 }
 

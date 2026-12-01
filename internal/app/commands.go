@@ -45,8 +45,6 @@ func addCommands(root *cobra.Command) {
 		name  string
 		phase int
 	}{
-		{name: "graph", phase: 7},
-		{name: "notes", phase: 7},
 		{name: "compare", phase: 9},
 		{name: "update", phase: 9},
 	} {

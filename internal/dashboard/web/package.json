@@ -1,0 +1,16 @@
+{
+  "name": "pentagra-dashboard",
+  "private": true,
+  "version": "1.0.0",
+  "scripts": {
+    "build": "node node_modules/esbuild/bin/esbuild src/app.js --bundle --minify --legal-comments=external --outfile=dist/app.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "graphology": "0.26.0",
+    "sigma": "4.0.4"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2"
+  }
+}

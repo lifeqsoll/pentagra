@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>PENTAGRA — Audit Workspace</title>
+    <link rel="stylesheet" href="/style.css">
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <aside class="sidebar">
+      <a class="brand" href="/" aria-label="PENTAGRA dashboard home"><span class="brand-mark">P</span><span><strong>PENTAGRA</strong><small>Audit &amp; Graph</small></span></a>
+      <nav id="navigation" aria-label="Workspace views">
+        <button data-view="overview" class="nav-item">Overview</button>
+        <button data-view="infrastructure" class="nav-item">Infrastructure map</button>
+        <button data-view="graph" class="nav-item">Knowledge graph</button>
+        <button data-view="findings" class="nav-item">Findings</button>
+        <button data-view="notes" class="nav-item">Notes</button>
+        <button data-view="evidence" class="nav-item">Evidence</button>
+        <button data-view="scans" class="nav-item">Scan history</button>
+        <button data-view="timeline" class="nav-item">Timeline</button>
+        <button data-view="reports" class="nav-item">Reports</button>
+      </nav>
+      <div class="sidebar-bottom"><span class="status-dot"></span><span>Local workspace</span><small>127.0.0.1 only</small></div>
+    </aside>
+    <main class="main">
+      <header class="topbar"><div><p class="eyebrow">PENTEST AUDIT &amp; GRAPH</p><h1 id="page-title">Overview</h1></div><div class="top-actions"><span id="updated-at" class="muted">Offline workspace</span><button id="refresh" class="button quiet">Refresh</button></div></header>
+      <section id="auth-state" class="auth-state" hidden><div class="empty-icon">⌑</div><h2>Dashboard session is locked</h2><p>Open the one-time localhost URL printed by <code>penta ui</code>.</p></section>
+      <section id="view-overview" class="view">
+        <div id="kpis" class="kpi-grid"></div>
+        <div class="columns"><article class="panel"><div class="panel-heading"><div><p class="eyebrow">ACTIVITY</p><h2>Recent scans</h2></div><button class="text-button" data-open-view="scans">View history ↗</button></div><div id="recent-scans" class="list"></div></article><article class="panel"><div class="panel-heading"><div><p class="eyebrow">FINDINGS</p><h2>Severity summary</h2></div></div><div id="severity-summary" class="severity-list"></div></article></div>
+      </section>
+      <section id="view-graph" class="view" hidden><div class="graph-toolbar"><input id="graph-search" type="search" placeholder="Search assets, services, findings…" aria-label="Search graph"><select id="type-filter" aria-label="Filter graph by type"><option value="">All node types</option></select><button id="fit-graph" class="button quiet">Fit graph</button><button id="show-all" class="button quiet">Show all</button><div class="export-menu"><select id="graph-export" aria-label="Graph export format"><option value="">Export…</option><option value="json">JSON</option><option value="graphml">GraphML</option><option value="csv">CSV</option><option value="mermaid">Mermaid</option><option value="dot">DOT</option><option value="svg">SVG image</option><option value="png">PNG image</option></select></div></div><div class="graph-layout"><div id="graph-container" class="graph-canvas"><div id="sigma-container"></div><div id="graph-empty" class="graph-empty" hidden><h2>No graph data yet</h2><p>Run a scoped audit and its assets, findings, and evidence will appear here.</p><code>penta scan --profile PROFILE --target TARGET --scope SCOPE.yaml --ack-authorized</code></div><div class="graph-legend" id="graph-legend"></div><div class="mini-map" id="mini-map" aria-label="Graph overview"></div></div><aside class="details panel" id="details"><div class="empty-icon">⌖</div><h2>Select a node or edge</h2><p>Details, provenance, relationships, and linked evidence will appear here.</p></aside></div></section>
+      <section id="view-scans" class="view" hidden><article class="panel"><div class="panel-heading"><div><p class="eyebrow">AUDIT SESSIONS</p><h2>Scan history</h2></div></div><div id="scans-list" class="table-wrap"></div></article></section>
+      <section id="view-timeline" class="view" hidden><article class="panel"><div class="panel-heading"><div><p class="eyebrow">CHANGES OVER TIME</p><h2>Audit timeline</h2></div><span class="muted">Saved assets, evidence links, findings, and scans</span></div><div id="timeline-list" class="timeline-list"></div></article></section>
+      <section id="view-findings" class="view" hidden><div class="findings-toolbar"><input id="finding-search" type="search" placeholder="Search findings…"><select id="severity-filter"><option value="">All severities</option><option>critical</option><option>high</option><option>medium</option><option>low</option><option>info</option></select></div><div id="findings-list" class="finding-grid"></div></section>
+      <section id="view-evidence" class="view" hidden><article class="panel"><div class="panel-heading"><div><p class="eyebrow">COLLECTED PROOF</p><h2>Evidence</h2></div></div><div id="evidence-list" class="list"></div></article></section>
+      <section id="view-notes" class="view" hidden><div class="notes-layout"><article class="panel notes-index"><div class="panel-heading"><div><p class="eyebrow">RESEARCH NOTES</p><h2>Notes</h2></div><div><button id="export-notes" class="button quiet">Export vault</button> <button id="new-note" class="button primary">New note</button></div></div><input id="note-search" type="search" placeholder="Search notes…"><div id="notes-list" class="list"></div></article><article class="panel note-editor"><div class="editor-heading"><input id="note-title" maxlength="512" placeholder="Note title"><span id="save-state" class="muted">Saved locally</span></div><div class="editor-actions"><button id="delete-note" class="button quiet" disabled>Delete note</button></div><label class="field-label" for="note-tags">Tags, separated by commas</label><input id="note-tags" placeholder="database, security"><label class="field-label" for="note-content">Markdown</label><textarea id="note-content" spellcheck="false" placeholder="# Audit notes&#10;&#10;Use [[asset name]] to link to an audited asset or another note."></textarea><div class="preview-heading"><h3>Safe preview</h3><span>Markdown is rendered as text and basic structure.</span></div><div id="note-preview" class="markdown-preview"></div><div class="note-links"><div><h3>Links</h3><div id="note-links" class="tag-list"></div></div><div><h3>Backlinks</h3><div id="note-backlinks" class="tag-list"></div></div></div><div class="attachment-heading"><h3>Attachments</h3><label class="button quiet" for="note-attachment">Attach a file</label><input id="note-attachment" type="file" hidden accept=".txt,.md,.csv,.json,.yaml,.yml,.log,.png,.jpg,.jpeg,.gif,.webp,.pdf"></div><div id="note-attachments" class="list"></div><details class="history-panel"><summary>Note history</summary><div id="note-history"></div></details></article></div></section>
+      <section id="view-infrastructure" class="view" hidden><div class="panel-heading"><div><p class="eyebrow">OBSERVED RELATIONSHIPS</p><h2>Infrastructure map</h2></div><p class="muted">Only recorded, evidence-backed links are shown.</p></div><div id="infrastructure-content" class="graph-layout"></div></section>
+      <section id="view-reports" class="view" hidden><article class="panel"><div class="panel-heading"><div><p class="eyebrow">PORTABLE DATA</p><h2>Export graph and notes</h2></div></div><p>Download the current graph in common interchange formats. Each export is generated locally from saved audit records.</p><div class="export-cards"><button class="export-card" data-export="json"><b>JSON</b><span>Complete nodes and relationships</span></button><button class="export-card" data-export="graphml"><b>GraphML</b><span>Graph exchange and Gephi import</span></button><button class="export-card" data-export="csv"><b>CSV</b><span>Node and edge tables</span></button><button class="export-card" data-export="mermaid"><b>Mermaid</b><span>Markdown diagrams</span></button><button class="export-card" data-export="dot"><b>DOT</b><span>Graphviz source</span></button><button class="export-card" data-export="svg"><b>SVG image</b><span>Vector graph overview</span></button><button class="export-card" data-export="png"><b>PNG image</b><span>Raster graph overview</span></button><button class="export-card" data-export="notes"><b>Markdown vault</b><span>Obsidian-compatible notes archive</span></button></div></article></section>
+      <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    </main>
+  </body>
+</html>

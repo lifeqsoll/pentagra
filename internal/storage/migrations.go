@@ -254,6 +254,40 @@ var schemaMigrations = []migration{{
 			updated_at TEXT NOT NULL
 		)`,
 	},
+}, {
+	version: 3,
+	statements: []string{
+		`CREATE TABLE note_versions (
+			note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+			revision INTEGER NOT NULL CHECK (revision > 0),
+			title TEXT NOT NULL,
+			content TEXT NOT NULL,
+			tags_json TEXT NOT NULL DEFAULT '[]',
+			updated_at TEXT NOT NULL,
+			PRIMARY KEY(note_id, revision)
+		)`,
+		`CREATE INDEX idx_graph_nodes_scan_type ON graph_nodes(scan_id, type)`,
+		`CREATE INDEX idx_graph_edges_source ON graph_edges(source_id)`,
+		`CREATE INDEX idx_graph_edges_target ON graph_edges(target_id)`,
+		`CREATE INDEX idx_findings_scan_severity ON findings(scan_id, severity)`,
+		`CREATE INDEX idx_notes_updated ON notes(updated_at DESC)`,
+	},
+}, {
+	version: 4,
+	statements: []string{
+		`CREATE TABLE note_attachments (
+			id TEXT PRIMARY KEY NOT NULL,
+			note_id TEXT NOT NULL REFERENCES notes(id) ON DELETE CASCADE,
+			filename TEXT NOT NULL,
+			content_type TEXT NOT NULL,
+			size INTEGER NOT NULL CHECK (size BETWEEN 1 AND 5242880),
+			sha256 TEXT NOT NULL,
+			content BLOB NOT NULL,
+			created_at TEXT NOT NULL,
+			UNIQUE(note_id, filename)
+		)`,
+		`CREATE INDEX idx_note_attachments_note ON note_attachments(note_id, created_at)`,
+	},
 }}
 
 func applyMigrations(db *sql.DB, migrations []migration) error {

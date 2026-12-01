@@ -25,7 +25,7 @@ func TestRootCommandShowsHelp(t *testing.T) {
 	}
 }
 
-func TestUICommandIsAnAliasForInteractiveHomeScreen(t *testing.T) {
+func TestUICommandOpensLocalDashboard(t *testing.T) {
 	command := NewRootCommand("test-version")
 	var output bytes.Buffer
 	command.SetOut(&output)
@@ -34,8 +34,24 @@ func TestUICommandIsAnAliasForInteractiveHomeScreen(t *testing.T) {
 	if err := command.Execute(); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(output.String(), "PENTAGRA") && !strings.Contains(output.String(), "interactive") {
+	if !strings.Contains(output.String(), "PENTAGRA") || !strings.Contains(output.String(), "dashboard") {
 		t.Fatalf("ui command help is missing: %q", output.String())
+	}
+}
+
+func TestGraphAndNotesCommandsOpenDashboardViews(t *testing.T) {
+	for _, name := range []string{"graph", "notes"} {
+		command := NewRootCommand("test-version")
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{name, "--help"})
+		if err := command.Execute(); err != nil {
+			t.Fatalf("%s --help: %v", name, err)
+		}
+		if !strings.Contains(output.String(), "dashboard") || strings.Contains(output.String(), "not available yet") {
+			t.Errorf("%s is not wired to the dashboard: %q", name, output.String())
+		}
 	}
 }
 

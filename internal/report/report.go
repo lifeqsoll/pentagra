@@ -105,6 +105,16 @@ const (
 	RelationDependsOn        RelationType = "DEPENDS_ON"
 	RelationReverseProxiedBy RelationType = "REVERSE_PROXIED_BY"
 	RelationTerminatesTLS    RelationType = "TERMINATES_TLS"
+	RelationUsesProtocol     RelationType = "USES_PROTOCOL"
+	RelationRoutesTo         RelationType = "ROUTES_TO"
+	RelationAssociatedWith   RelationType = "ASSOCIATED_WITH"
+	RelationFoundBy          RelationType = "FOUND_BY"
+	RelationEvidencedBy      RelationType = "EVIDENCED_BY"
+	RelationDocumentedIn     RelationType = "DOCUMENTED_IN"
+	RelationFixedBy          RelationType = "FIXED_BY"
+	RelationAffects          RelationType = "AFFECTS"
+	RelationBelongsToScope   RelationType = "BELONGS_TO_SCOPE"
+	RelationRelatedTo        RelationType = "RELATED_TO"
 )
 
 // Relation connects normalized report entities with evidence-backed provenance.
@@ -334,7 +344,10 @@ func validateEvidenceReferences(field string, references []string, available map
 func validRelationType(value RelationType) bool {
 	switch value {
 	case RelationExposes, RelationRuns, RelationConnectsTo, RelationResolvesTo, RelationHostedOn,
-		RelationManagedBy, RelationDependsOn, RelationReverseProxiedBy, RelationTerminatesTLS:
+		RelationManagedBy, RelationDependsOn, RelationReverseProxiedBy, RelationTerminatesTLS,
+		RelationUsesProtocol, RelationRoutesTo, RelationAssociatedWith, RelationFoundBy,
+		RelationEvidencedBy, RelationDocumentedIn, RelationFixedBy, RelationAffects,
+		RelationBelongsToScope, RelationRelatedTo:
 		return true
 	default:
 		return false

@@ -53,7 +53,10 @@ func NewRootCommand(version string) *cobra.Command {
 			return err
 		},
 	})
-	root.AddCommand(&cobra.Command{Use: "ui", Short: "Open the interactive PENTAGRA terminal interface", Args: cobra.NoArgs, RunE: runHome})
+	root.AddCommand(newDashboardCommand("ui"))
+	root.AddCommand(newDashboardCommand("graph"))
+	root.AddCommand(newDashboardCommand("notes"))
+	root.AddCommand(&cobra.Command{Use: "tui", Short: "Open the interactive PENTAGRA terminal interface", Args: cobra.NoArgs, RunE: runHome})
 	addCommands(root)
 	return root
 }

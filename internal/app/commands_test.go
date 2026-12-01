@@ -49,7 +49,7 @@ func TestRootCommandsAreRegistered(t *testing.T) {
 	}
 	for _, name := range []string{
 		"scan", "detect", "profiles", "modules", "tools", "setup", "doctor", "report",
-		"resume", "compare", "config", "scope", "graph", "notes", "ui", "update", "version",
+		"resume", "compare", "config", "scope", "graph", "notes", "ui", "tui", "update", "version",
 	} {
 		if !got[name] {
 			t.Errorf("root command %q is not registered", name)
@@ -983,7 +983,6 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 		name  string
 		phase string
 	}{
-		{"graph", "Phase 7"}, {"notes", "Phase 7"},
 		{"compare", "Phase 9"}, {"update", "Phase 9"},
 	} {
 		output, err := runCommand(t, item.name)

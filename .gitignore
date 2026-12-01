@@ -6,6 +6,7 @@ bin/
 *.db-shm
 *.db-wal
 frontend/node_modules/
+internal/dashboard/web/node_modules/
 *.log
 coverage.out
 

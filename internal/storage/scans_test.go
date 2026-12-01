@@ -62,7 +62,7 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 			t.Fatalf("count rows: %v", err)
 		}
 	}
-	if tasks != 1 || nodes != 3 || edges != 1 || evidence != 1 || findings != 1 || reports != 1 {
+	if tasks != 1 || nodes != 4 || edges != 4 || evidence != 1 || findings != 1 || reports != 1 {
 		t.Fatalf("upsert counts tasks/nodes/edges/evidence/findings/reports = %d/%d/%d/%d/%d/%d", tasks, nodes, edges, evidence, findings, reports)
 	}
 	storedTasks, err := store.GetScanTasks(ctx, scan.ID)

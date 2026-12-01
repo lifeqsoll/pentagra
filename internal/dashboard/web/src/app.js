@@ -1,0 +1,512 @@
+import Graph from "graphology";
+import Sigma from "sigma";
+import { resetGraphView } from "./graph-controls.mjs";
+import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
+
+const $ = (selector) => document.querySelector(selector);
+const state = { csrf: "", note: null, notes: [], graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
+const palette = { domain: "#69d8c6", subdomain: "#69d8c6", ip: "#79a9ff", ip_address: "#79a9ff", host: "#71d8a5", server: "#71d8a5", service: "#eebd73", port: "#eebd73", finding: "#ff758b", evidence: "#b9a4ff", note: "#ef91c9", certificate: "#6bc7ed", container: "#8da3b3", default: "#99aabd" };
+
+function toast(message, isError = false) {
+  const target = $("#toast");
+  target.textContent = message;
+  target.classList.toggle("error", isError);
+  target.classList.add("visible");
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => target.classList.remove("visible"), 2800);
+}
+
+async function api(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  headers.set("Accept", "application/json");
+  if (options.body !== undefined) {
+    headers.set("Content-Type", "application/json");
+    if (options.method && !["GET", "HEAD"].includes(options.method.toUpperCase())) headers.set("X-CSRF-Token", state.csrf);
+  }
+  const response = await fetch(path, { ...options, headers, credentials: "same-origin", cache: "no-store" });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    throw new Error(payload.error || `Request failed (${response.status})`);
+  }
+  if (response.status === 204) return null;
+  return response.json();
+}
+
+function nodeColor(type) { return palette[String(type || "").toLowerCase()] || palette.default; }
+function number(value) { return new Intl.NumberFormat().format(Number(value || 0)); }
+function addText(parent, tag, value, className = "") {
+  const item = document.createElement(tag);
+  if (className) item.className = className;
+  item.textContent = value == null ? "" : String(value);
+  parent.append(item);
+  return item;
+}
+
+function setView(view, reloadGraph = true) {
+  const supported = ["overview", "infrastructure", "graph", "findings", "notes", "evidence", "scans", "timeline", "reports"];
+  if (!supported.includes(view)) view = "overview";
+  state.activeView = view;
+  document.querySelectorAll(".view").forEach((section) => { section.hidden = section.id !== `view-${view}`; });
+  document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
+  const titles = { overview: "Overview", infrastructure: "Infrastructure map", graph: "Knowledge graph", findings: "Findings", notes: "Notes", evidence: "Evidence", scans: "Scan history", timeline: "Audit timeline", reports: "Reports" };
+  $("#page-title").textContent = titles[view];
+  const query = new URLSearchParams(location.search);
+  query.set("view", view);
+  history.replaceState(null, "", `/?${query.toString()}`);
+  if (view === "overview") loadOverview();
+  if ((view === "graph" || view === "infrastructure") && reloadGraph) loadGraph();
+  if (view === "scans") loadScans();
+  if (view === "timeline") loadTimeline();
+  if (view === "findings") loadFindings();
+  if (view === "evidence") loadEvidence();
+  if (view === "notes") loadNotes();
+}
+
+async function loadOverview() {
+  try {
+    const data = await api("/api/overview");
+    const kpis = [
+      ["Assets", data.assets, "Recorded graph entities"], ["Domains", data.domains, "Domains and subdomains"],
+      ["IP addresses", data.ips, "Resolved or observed"], ["Hosts", data.hosts, "Systems in audit data"],
+      ["Services", data.services, "Ports and services"], ["Management panels", data.panels, "Detected candidates"],
+      ["VPN / proxy nodes", data.vpn_nodes, "Observed components"], ["Findings", data.findings, "Evidence-backed results"],
+    ];
+    const grid = $("#kpis");
+    grid.replaceChildren();
+    for (const [label, value, sub] of kpis) {
+      const card = document.createElement("article"); card.className = "kpi";
+      addText(card, "div", label, "kpi-label"); addText(card, "div", number(value), "kpi-value"); addText(card, "div", sub, "kpi-sub"); grid.append(card);
+    }
+    const scans = $("#recent-scans"); scans.replaceChildren();
+    if (!data.recent_scans.length) addText(scans, "p", "No scans have been saved yet.", "muted");
+    for (const scan of data.recent_scans) {
+      const row = document.createElement("div"); row.className = "scan-row";
+      const detail = document.createElement("div"); addText(detail, "strong", scan.profile); addText(detail, "small", `${scan.targets.join(", ")} · ${new Date(scan.started_at).toLocaleString()}`); row.append(detail);
+      addText(row, "span", scan.status, `badge ${scan.status}`); scans.append(row);
+    }
+    const severity = $("#severity-summary"); severity.replaceChildren();
+    const levels = ["critical", "high", "medium", "low", "info"];
+    const max = Math.max(1, ...levels.map((level) => Number(data.by_severity[level] || 0)));
+    for (const level of levels) {
+      const count = Number(data.by_severity[level] || 0); const row = document.createElement("div"); row.className = `severity-row ${level}`;
+      addText(row, "span", level); const track = document.createElement("div"); track.className = "severity-track"; const fill = document.createElement("div"); fill.className = "severity-fill"; fill.style.width = `${count / max * 100}%`; track.append(fill); row.append(track); addText(row, "span", number(count)); severity.append(row);
+    }
+    $("#updated-at").textContent = `Updated ${new Date(data.updated_at).toLocaleTimeString()}`;
+  } catch (error) { toast(error.message, true); }
+}
+
+function graphLayout(nodes) {
+  const groups = new Map();
+  for (const node of nodes) { const key = node.type || "other"; if (!groups.has(key)) groups.set(key, []); groups.get(key).push(node); }
+  const ordered = [...groups.entries()].sort(([left], [right]) => left.localeCompare(right));
+  const result = new Map();
+  ordered.forEach(([type, members], groupIndex) => {
+    const groupAngle = 2 * Math.PI * groupIndex / Math.max(1, ordered.length);
+    const groupRadius = ordered.length < 2 ? 0 : Math.min(3.4, 0.9 + ordered.length * 0.11);
+    members.sort((a, b) => a.label.localeCompare(b.label));
+    members.forEach((node, index) => {
+      const angle = 2 * Math.PI * index / Math.max(1, members.length);
+      const localRadius = Math.max(0.5, Math.sqrt(members.length) * 0.36);
+      result.set(node.id, { x: Math.cos(groupAngle) * groupRadius + Math.cos(angle) * localRadius, y: Math.sin(groupAngle) * groupRadius + Math.sin(angle) * localRadius, group: type });
+    });
+  });
+  return result;
+}
+
+function renderLegend(nodes) {
+  const legend = $("#graph-legend"); legend.replaceChildren();
+  const counts = new Map();
+  for (const node of nodes) counts.set(node.type, (counts.get(node.type) || 0) + 1);
+  for (const [type, count] of [...counts].sort(([a], [b]) => a.localeCompare(b))) {
+    const item = document.createElement("span"); item.className = "legend-item"; const dot = document.createElement("i"); dot.style.backgroundColor = nodeColor(type); item.append(dot); item.append(document.createTextNode(`${type} ${count}`)); legend.append(item);
+  }
+  const select = $("#type-filter"); const selected = select.value; select.replaceChildren(new Option("All node types", ""));
+  for (const type of [...counts.keys()].sort()) select.add(new Option(type, type));
+  select.value = counts.has(selected) ? selected : "";
+}
+
+function graphReducer(nodeKey, attributes) {
+  const attrs = { ...attributes };
+  const query = $("#graph-search").value.trim().toLowerCase();
+  const type = $("#type-filter").value;
+  if (type && attrs.type !== type) attrs.hidden = true;
+  if (query && !String(attrs.label).toLowerCase().includes(query)) { attrs.color = "#3b4651"; attrs.label = ""; }
+  if (state.selected && nodeKey !== state.selected && !state.graph?.hasEdge(state.selected, nodeKey) && !state.graph?.hasEdge(nodeKey, state.selected)) attrs.color = "#2e3943";
+  if (nodeKey === state.selected) { attrs.color = "#ffffff"; attrs.size = Math.max(attrs.size || 4, 7); }
+  return attrs;
+}
+
+function showNodeDetails(id) {
+  const node = state.nodes.find((item) => item.id === id); if (!node) return;
+  state.selected = id; if (state.renderer) state.renderer.refresh();
+  const panel = $("#details"); panel.replaceChildren();
+  addText(panel, "div", node.type, "detail-type"); addText(panel, "div", node.label, "detail-title");
+  const fields = [["Confidence", node.confidence == null ? "Not recorded" : `${Math.round(node.confidence * 100)}%`], ["Severity", node.severity], ["CVSS", node.cvss], ["Source tool", node.source_tool], ["First seen", node.first_seen], ["Last seen", node.last_seen]];
+  if (node.scan_id) fields.push(["Scan", node.scan_id]);
+  for (const [key, value] of Object.entries(node.metadata || {})) fields.push([key.replaceAll("_", " "), Array.isArray(value) ? value.join(", ") : typeof value === "object" && value !== null ? JSON.stringify(value) : value]);
+  const grid = document.createElement("div"); grid.className = "detail-grid";
+  for (const [label, value] of fields) { if (value === undefined || value === null || value === "") continue; const item = document.createElement("div"); item.className = "detail-field"; addText(item, "small", label); addText(item, "div", value); grid.append(item); }
+  panel.append(grid);
+  const adjacent = state.graph?.neighbors(id) || [];
+  if (adjacent.length) {
+    addText(panel, "h3", "Connected nodes", "eyebrow"); const list = document.createElement("div"); list.className = "neighbor-list";
+    for (const neighborID of adjacent.slice(0, 50)) { const neighbor = state.nodes.find((item) => item.id === neighborID); if (!neighbor) continue; const button = addText(list, "button", `${neighbor.type}: ${neighbor.label}`, "neighbor-button"); button.type = "button"; button.addEventListener("click", () => showNodeDetails(neighborID)); }
+    panel.append(list);
+  }
+  const evidenceIDs = new Set();
+  for (const edge of state.edges) if ((edge.source === id || edge.target === id) && edge.evidence_id) evidenceIDs.add(edge.evidence_id);
+  if (Array.isArray(node.metadata?.evidence_ids)) for (const evidenceID of node.metadata.evidence_ids) evidenceIDs.add(evidenceID);
+  if (evidenceIDs.size) {
+    addText(panel, "h3", "Evidence", "eyebrow"); const list = document.createElement("div"); list.className = "neighbor-list";
+    for (const evidenceID of [...evidenceIDs].slice(0, 20)) { const button = addText(list, "button", `Open evidence · ${evidenceID.slice(0, 13)}`, "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(evidenceID, panel)); }
+    panel.append(list);
+  }
+}
+
+function showEdgeDetails(id) {
+  const edge = state.edges.find((item) => item.id === id); if (!edge) return;
+  const source = state.nodes.find((node) => node.id === edge.source); const target = state.nodes.find((node) => node.id === edge.target);
+  const panel = $("#details"); panel.replaceChildren(); addText(panel, "div", "RELATIONSHIP", "detail-type"); addText(panel, "div", edge.type, "detail-title");
+  const details = [["From", source ? `${source.type}: ${source.label}` : edge.source], ["To", target ? `${target.type}: ${target.label}` : edge.target], ["Confidence", edge.confidence == null ? "Not recorded" : `${Math.round(edge.confidence * 100)}%`], ["Provenance", edge.metadata?.source || "Recorded graph relation"]];
+  for (const [label, value] of details) { const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field); }
+  if (edge.evidence_id) { const button = addText(panel, "button", "Open linked evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(edge.evidence_id, panel)); }
+}
+
+async function openEvidence(id, panel = $("#details")) {
+  try {
+    const evidence = await api(`/api/evidence/${encodeURIComponent(id)}`); panel.replaceChildren();
+    addText(panel, "div", "COLLECTED EVIDENCE", "detail-type"); addText(panel, "div", evidence.kind, "detail-title");
+    for (const [label, value] of [["Source", evidence.source_tool], ["Collected", new Date(evidence.created_at).toLocaleString()], ["SHA-256", evidence.sha256]]) {
+      if (!value) continue; const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field);
+    }
+    const pre = addText(panel, "pre", evidence.content || "No inline content was stored.", "evidence-content"); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.fontSize = "10px"; pre.style.color = "#bfccd8";
+  } catch (error) { toast(error.message, true); }
+}
+
+function createGraph(nodes, edges) {
+  const graph = new Graph({ type: "directed", multi: true, allowSelfLoops: false });
+  const positions = graphLayout(nodes);
+  for (const node of nodes) {
+    const position = positions.get(node.id) || { x: 0, y: 0 };
+    graph.addNode(node.id, { label: node.label, type: node.type, x: position.x, y: position.y, size: node.type === "finding" ? 6 : node.type === "evidence" ? 3.5 : 4.5, color: nodeColor(node.type), confidence: node.confidence, severity: node.severity, nodeId: node.id });
+  }
+  for (const edge of edges) {
+    if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
+    graph.addEdgeWithKey(edge.id, edge.source, edge.target, { label: edge.type, size: 1, color: "#455565", edgeId: edge.id });
+  }
+  return { graph, positions };
+}
+
+async function loadGraph() {
+  try {
+    const query = new URLSearchParams(); query.set("limit", "50000");
+    const data = await api(`/api/graph?${query.toString()}`);
+    state.nodes = data.nodes || []; state.edges = data.edges || [];
+    $("#graph-empty").hidden = state.nodes.length !== 0;
+    if (data.more) toast("Graph display is capped at 50,000 nodes. Use filters to focus the view.");
+    if (state.renderer) { state.renderer.kill(); state.renderer = null; }
+    const built = createGraph(state.nodes, state.edges);
+    state.graph = built.graph;
+    const positions = built.positions;
+    renderLegend(state.nodes);
+    $("#graph-container").querySelector("#sigma-container")?.remove();
+    const container = document.createElement("div"); container.id = "sigma-container"; $("#graph-container").prepend(container);
+    state.renderer = new Sigma(state.graph, container, { renderEdgeLabels: false, labelDensity: 0.08, labelGridCellSize: 90, labelRenderedSizeThreshold: 7, defaultNodeColor: palette.default, defaultEdgeColor: "#455565", nodeReducer: graphReducer, minCameraRatio: 0.08, maxCameraRatio: 8, stagePadding: 40 });
+    state.renderer.on("clickNode", ({ node }) => showNodeDetails(node));
+    state.renderer.on("clickEdge", ({ edge }) => showEdgeDetails(edge));
+    state.renderer.on("downNode", ({ node, event }) => { state.moving = node; event.preventSigmaDefault(); });
+    state.renderer.on("upNode", () => { state.moving = ""; });
+    container.addEventListener("pointermove", (event) => {
+      if (!state.moving || !state.renderer) return;
+      const rect = container.getBoundingClientRect();
+      const point = state.renderer.viewportToGraph({ x: event.clientX - rect.left, y: event.clientY - rect.top });
+      state.graph.setNodeAttribute(state.moving, "x", point.x); state.graph.setNodeAttribute(state.moving, "y", point.y);
+      state.renderer.scheduleRefresh({ partialGraph: { nodes: [state.moving] } });
+    });
+    container.addEventListener("pointerup", () => { state.moving = ""; });
+    drawMinimap(positions);
+    if (state.activeView === "infrastructure") renderInfrastructureSummary();
+  } catch (error) { toast(error.message, true); }
+}
+
+function drawMinimap(positions) {
+  const host = $("#mini-map"); host.replaceChildren(); const canvas = document.createElement("canvas"); canvas.width = 240; canvas.height = 144; canvas.style.width = "100%"; canvas.style.height = "100%"; host.append(canvas);
+  const context = canvas.getContext("2d"); if (!context) return;
+  const points = [...positions.entries()]; if (!points.length) return;
+  const xs = points.map(([, point]) => point.x), ys = points.map(([, point]) => point.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  for (const [id, point] of points) { const node = state.nodes.find((item) => item.id === id); context.fillStyle = nodeColor(node?.type); const x = 8 + (point.x - minX) / Math.max(.01, maxX - minX) * 224; const y = 8 + (point.y - minY) / Math.max(.01, maxY - minY) * 128; context.fillRect(x, y, 3, 3); }
+}
+
+function renderInfrastructureSummary() {
+  const target = $("#infrastructure-content"); target.replaceChildren();
+  const details = document.createElement("article"); details.className = "panel details";
+  addText(details, "h2", "Observed map"); addText(details, "p", `${state.nodes.length} entities and ${state.edges.length} evidence-backed relationships are shown in the graph view. Select any node to inspect its source, confidence, connected systems, and attached evidence.`);
+  const button = addText(details, "button", "Open interactive graph", "button primary"); button.type = "button"; button.addEventListener("click", () => setView("graph")); target.append(details);
+  const list = document.createElement("article"); list.className = "panel"; addText(list, "h2", "Entity groups");
+  const counts = new Map(); for (const node of state.nodes) counts.set(node.type, (counts.get(node.type) || 0) + 1);
+  for (const [type, count] of [...counts].sort(([a], [b]) => a.localeCompare(b))) { const row = document.createElement("div"); row.className = "scan-row"; addText(row, "strong", type); addText(row, "span", number(count), "badge"); list.append(row); }
+  target.append(list);
+}
+
+function applyGraphFilters() { if (state.renderer) state.renderer.refresh(); }
+
+async function loadScans() {
+  try {
+    const data = await api("/api/scans?limit=100"); const target = $("#scans-list"); target.replaceChildren();
+    if (!data.length) { addText(target, "p", "No saved audit sessions.", "muted"); return; }
+    const table = document.createElement("table"); const head = document.createElement("thead"); const row = document.createElement("tr");
+    for (const title of ["Profile", "Targets", "Preset", "Status", "Started", "Completed"]) addText(row, "th", title);
+    head.append(row); table.append(head); const body = document.createElement("tbody");
+    for (const scan of data) { const tr = document.createElement("tr"); for (const value of [scan.profile, scan.targets.join(", "), scan.preset || "—", scan.status, new Date(scan.started_at).toLocaleString(), scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "—"]) addText(tr, "td", value); body.append(tr); }
+    table.append(body); target.append(table);
+  } catch (error) { toast(error.message, true); }
+}
+
+async function loadTimeline() {
+  try {
+    const data = await api("/api/timeline?limit=500"); const target = $("#timeline-list"); target.replaceChildren();
+    if (!data.length) { addText(target, "p", "No scan events have been recorded yet.", "muted"); return; }
+    for (const event of data) {
+      const row = document.createElement("article"); row.className = `timeline-event ${event.event_type}`;
+      addText(row, "strong", `${event.event_type.replaceAll("_", " ")} · ${event.label}`);
+      addText(row, "small", `${new Date(event.timestamp).toLocaleString()} · ${event.entity_type}${event.scan_id ? ` · ${event.scan_id}` : ""}`);
+      if (event.details) addText(row, "p", event.details);
+      target.append(row);
+    }
+  } catch (error) { toast(error.message, true); }
+}
+
+async function loadFindings() {
+  try {
+    const data = await api("/api/graph?types=finding&limit=50000"); const search = $("#finding-search").value.trim().toLowerCase(); const severity = $("#severity-filter").value; const target = $("#findings-list"); target.replaceChildren();
+    const items = data.nodes.filter((node) => (!severity || node.severity === severity) && (!search || `${node.label} ${node.metadata?.rationale || ""}`.toLowerCase().includes(search)));
+    if (!items.length) addText(target, "p", "No matching findings were recorded.", "muted");
+    for (const finding of items) { const card = document.createElement("article"); card.className = `finding-card ${finding.severity}`; addText(card, "span", finding.severity || "unrated", "badge"); addText(card, "h3", finding.label); addText(card, "p", finding.metadata?.rationale || finding.metadata?.description || "The finding has no additional rationale stored."); if (finding.source_tool) addText(card, "small", `Source: ${finding.source_tool}`, "muted"); const ids = finding.metadata?.evidence_ids || []; for (const id of ids) { const button = addText(card, "button", "Open evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(id, card)); } target.append(card); }
+  } catch (error) { toast(error.message, true); }
+}
+
+async function loadEvidence() {
+  try {
+    const data = await api("/api/graph?types=evidence&limit=50000"); const target = $("#evidence-list"); target.replaceChildren();
+    if (!data.nodes.length) { addText(target, "p", "No evidence has been saved yet.", "muted"); return; }
+    for (const item of data.nodes) { const row = document.createElement("div"); row.className = "evidence-row"; const detail = document.createElement("div"); addText(detail, "strong", item.label); addText(detail, "small", `${item.metadata?.source_tool || "unknown source"} · ${item.id}`); row.append(detail); const button = addText(row, "button", "View", "button quiet"); button.type = "button"; button.addEventListener("click", () => openEvidence(item.id, row)); target.append(row); }
+  } catch (error) { toast(error.message, true); }
+}
+
+function markdownPreview(content) {
+  const target = $("#note-preview"); target.replaceChildren();
+  let inCode = false; let code = [];
+  for (const line of content.split(/\r?\n/)) {
+    if (line.startsWith("```")) { if (inCode) { addText(target, "pre", code.join("\n")); code = []; } inCode = !inCode; continue; }
+    if (inCode) { code.push(line); continue; }
+    if (!line.trim()) continue;
+    const heading = /^(#{1,3})\s+(.+)$/.exec(line);
+    if (heading) { addText(target, `h${heading[1].length}`, heading[2]); continue; }
+    if (/^\s*[-*+]\s+/.test(line)) { addText(target, "p", `• ${line.replace(/^\s*[-*+]\s+/, "")}`); continue; }
+    addText(target, "p", line);
+  }
+  if (inCode && code.length) addText(target, "pre", code.join("\n"));
+}
+
+function renderNoteLinks(note) {
+  for (const [selector, values] of [["#note-links", note?.links || []], ["#note-backlinks", note?.backlinks || []]]) {
+    const target = $(selector); target.replaceChildren();
+    if (!values.length) addText(target, "span", "None", "muted");
+    for (const value of values) {
+      const button = addText(target, "button", value, "tag tag-link");
+      button.type = "button";
+      button.addEventListener("click", () => openNoteReference(value).catch((error) => toast(error.message, true)));
+    }
+  }
+}
+
+async function openNoteReference(label) {
+  let note = state.notes.find((item) => item.title.toLowerCase() === label.toLowerCase());
+  if (!note) {
+    const candidates = await api(`/api/notes?limit=200&search=${encodeURIComponent(label)}`);
+    note = candidates.find((item) => item.title.toLowerCase() === label.toLowerCase());
+    if (note) state.notes = candidates;
+  }
+  if (note) {
+    setView("notes", false);
+    await selectNote(note);
+    return;
+  }
+  let graphNode = state.nodes.find((item) => item.label.toLowerCase() === label.toLowerCase());
+  if (!graphNode) {
+    const data = await api(`/api/graph?search=${encodeURIComponent(label)}&limit=100`);
+    graphNode = (data.nodes || []).find((item) => item.label.toLowerCase() === label.toLowerCase());
+  }
+  if (!graphNode) { toast(`No saved note or graph entity matches “${label}”.`, true); return; }
+  setView("graph", false);
+  if (!state.graph?.hasNode(graphNode.id)) await loadGraph();
+  $("#graph-search").value = graphNode.label;
+  $("#type-filter").value = graphNode.type;
+  applyGraphFilters();
+  showNodeDetails(graphNode.id);
+}
+
+function renderNoteHistory(items) {
+  const target = $("#note-history"); target.replaceChildren();
+  if (!items.length) { addText(target, "p", "No revisions yet.", "muted"); return; }
+  for (const item of items) { const row = document.createElement("div"); row.className = "history-item"; addText(row, "div", `Revision ${item.revision} · ${new Date(item.updated_at).toLocaleString()}`); const restore = addText(row, "button", "Load revision into editor"); restore.type = "button"; restore.addEventListener("click", () => { $("#note-title").value = item.title; $("#note-content").value = item.content; $("#note-tags").value = item.tags.join(", "); markdownPreview(item.content); markUnsaved(); }); target.append(row); }
+}
+
+function renderAttachments(note) {
+  const target = $("#note-attachments"); target.replaceChildren();
+  const items = note?.attachments || [];
+  if (!items.length) { addText(target, "p", "No attachments.", "muted"); return; }
+  for (const attachment of items) {
+    const row = document.createElement("div"); row.className = "attachment-row";
+    const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachment.sha256.slice(0, 16)}`); row.append(detail);
+    const actions = document.createElement("div"); actions.className = "attachment-actions";
+    const download = addText(actions, "button", "Download", "button quiet"); download.type = "button"; download.addEventListener("click", async () => {
+      try { const response = await fetch(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { credentials: "same-origin", cache: "no-store" }); if (!response.ok) throw new Error(`Download failed (${response.status})`); downloadBlob(await response.blob(), attachment.filename); } catch (error) { toast(error.message, true); }
+    });
+    const remove = addText(actions, "button", "Remove", "button quiet"); remove.type = "button"; remove.addEventListener("click", async () => {
+      if (!window.confirm(`Delete attachment ${attachment.filename}?`)) return;
+      try { await api(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }); state.note = await api(`/api/notes/${encodeURIComponent(note.id)}`); renderAttachments(state.note); toast("Attachment deleted."); } catch (error) { toast(error.message, true); }
+    });
+    row.append(actions); target.append(row);
+  }
+}
+
+async function uploadAttachment(file) {
+  if (!file) return;
+  if (!state.note?.id) { toast("Save the note before attaching a file.", true); return; }
+  if (file.size < 1 || file.size > 5 * 1024 * 1024) { toast("Attachments must be between 1 byte and 5 MiB.", true); return; }
+  try {
+    const response = await fetch(`/api/notes/${encodeURIComponent(state.note.id)}/attachments`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": state.csrf, "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" }, body: file });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Upload failed (${response.status})`); }
+    state.note = await api(`/api/notes/${encodeURIComponent(state.note.id)}`); renderAttachments(state.note); toast("Attachment stored in the local note database.");
+  } catch (error) { toast(error.message, true); }
+}
+
+async function selectNote(note) {
+  state.note = note;
+  $("#delete-note").disabled = false;
+  $("#note-title").value = note.title; $("#note-content").value = note.content; $("#note-tags").value = note.tags.join(", "); $("#save-state").textContent = "Saved locally"; markdownPreview(note.content); renderNoteLinks(note);
+  renderAttachments(note);
+  const history = await api(`/api/notes/${encodeURIComponent(note.id)}/history`); renderNoteHistory(history);
+  document.querySelectorAll(".note-row").forEach((row) => row.classList.toggle("selected", row.dataset.id === note.id));
+}
+
+async function loadNotes(search = $("#note-search").value) {
+  try {
+    const data = await api(`/api/notes?limit=200&search=${encodeURIComponent(search || "")}`); state.notes = data; const target = $("#notes-list"); target.replaceChildren();
+    if (!data.length) addText(target, "p", "No notes match this search.", "muted");
+    for (const note of data) { const row = document.createElement("button"); row.className = `note-row ${state.note?.id === note.id ? "selected" : ""}`; row.dataset.id = note.id; addText(row, "strong", note.title); addText(row, "small", `${note.tags.join(" · ") || "No tags"} · ${new Date(note.updated_at).toLocaleDateString()}`); row.addEventListener("click", () => selectNote(note).catch((error) => toast(error.message, true))); target.append(row); }
+    if (!state.note && data.length) await selectNote(data[0]);
+  } catch (error) { toast(error.message, true); }
+}
+
+function markUnsaved() {
+  $("#save-state").textContent = "Unsaved changes"; markdownPreview($("#note-content").value);
+  clearTimeout(state.saveTimer); state.saveTimer = setTimeout(() => saveNote(), 650);
+}
+
+async function saveNote() {
+  const title = $("#note-title").value.trim(); if (!title) { $("#save-state").textContent = "Add a title to save"; return; }
+  $("#save-state").textContent = "Saving…";
+  try {
+    const payload = { id: state.note?.id || "", title, content: $("#note-content").value, tags: $("#note-tags").value.split(",").map((tag) => tag.trim()).filter(Boolean) };
+    const request = noteSaveRequest(state.note);
+    const note = await api(request.path, { method: request.method, body: JSON.stringify(payload) });
+    state.note = note; $("#delete-note").disabled = false; $("#save-state").textContent = `Saved ${new Date(note.updated_at).toLocaleTimeString()}`; renderNoteLinks(note); await loadNotes();
+  } catch (error) { $("#save-state").textContent = "Save failed"; toast(error.message, true); }
+}
+
+async function exportGraph(format) {
+  if (format === "svg" || format === "png") return exportImage(format);
+  if (format === "notes") return exportNotes();
+  try {
+    const response = await fetch(`/api/export?format=${encodeURIComponent(format)}`, { credentials: "same-origin", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Export failed (${response.status})`); }
+    const blob = await response.blob(); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `pentagra-graph.${format === "graphml" ? "graphml" : format}`; link.click(); URL.revokeObjectURL(url); toast(`${format.toUpperCase()} export downloaded.`);
+  } catch (error) { toast(error.message, true); }
+}
+
+function downloadBlob(blob, filename) {
+  const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = filename; link.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function exportImage(format) {
+  try {
+  let graph = state.graph;
+  if (!graph) {
+    const data = await api("/api/graph?limit=50000");
+    state.nodes = data.nodes || []; state.edges = data.edges || [];
+    graph = createGraph(state.nodes, state.edges).graph;
+    if (data.more) toast("Image export includes the first 50,000 graph nodes.");
+  }
+  if (!graph.order) { toast("There is no graph data to export.", true); return; }
+  const width = 1600, height = 1000, padding = 90; const nodes = graph.nodes().map((id) => ({ id, ...graph.getNodeAttributes(id) })); const edges = graph.edges().map((id) => ({ id, source: graph.source(id), target: graph.target(id), ...graph.getEdgeAttributes(id) }));
+  const xs = nodes.map((node) => node.x), ys = nodes.map((node) => node.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const point = (node) => ({ x: padding + (node.x - minX) / Math.max(.001, maxX - minX) * (width - padding * 2), y: padding + (node.y - minY) / Math.max(.001, maxY - minY) * (height - padding * 2) });
+  const byID = new Map(nodes.map((node) => [node.id, node]));
+  if (format === "svg") {
+    const escape = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&apos;");
+    const lines = edges.map((edge) => { const source = byID.get(edge.source), target = byID.get(edge.target); if (!source || !target) return ""; const a = point(source), b = point(target); return `<line x1="${a.x}" y1="${a.y}" x2="${b.x}" y2="${b.y}" stroke="#536574" stroke-opacity=".65" stroke-width="1.4"/>`; }).join("");
+    const circles = nodes.map((node) => { const p = point(node); const label = nodes.length < 1200 ? `<text x="${p.x + 9}" y="${p.y + 4}" fill="#d6e0e9" font-size="11">${escape(String(node.label).slice(0, 72))}</text>` : ""; return `<circle cx="${p.x}" cy="${p.y}" r="${node.type === "finding" ? 6 : 4.5}" fill="${escape(node.color)}"/>${label}`; }).join("");
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#0d1117"/><g>${lines}${circles}</g></svg>`;
+    downloadBlob(new Blob([svg], { type: "image/svg+xml" }), "pentagra-graph.svg"); toast("SVG image downloaded."); return;
+  }
+  const canvas = document.createElement("canvas"); canvas.width = width; canvas.height = height; const context = canvas.getContext("2d"); if (!context) { toast("Canvas image export is unavailable in this browser.", true); return; }
+  context.fillStyle = "#0d1117"; context.fillRect(0, 0, width, height); context.strokeStyle = "#536574"; context.lineWidth = 1.4;
+  for (const edge of edges) { const source = byID.get(edge.source), target = byID.get(edge.target); if (!source || !target) continue; const a = point(source), b = point(target); context.beginPath(); context.moveTo(a.x, a.y); context.lineTo(b.x, b.y); context.stroke(); }
+  for (const node of nodes) { const p = point(node); context.beginPath(); context.fillStyle = node.color || nodeColor(node.type); context.arc(p.x, p.y, node.type === "finding" ? 6 : 4.5, 0, Math.PI * 2); context.fill(); if (nodes.length < 1200) { context.fillStyle = "#d6e0e9"; context.font = "11px sans-serif"; context.fillText(String(node.label).slice(0, 72), p.x + 9, p.y + 4); } }
+  canvas.toBlob((blob) => { if (blob) { downloadBlob(blob, "pentagra-graph.png"); toast("PNG image downloaded."); } else toast("PNG image could not be created.", true); }, "image/png");
+  } catch (error) { toast(error.message, true); }
+}
+
+async function exportNotes() {
+  try {
+    const response = await fetch("/api/notes/export?format=obsidian", { credentials: "same-origin", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Export failed (${response.status})`); }
+    downloadBlob(await response.blob(), "pentagra-notes.zip"); toast("Markdown notes archive downloaded.");
+  } catch (error) { toast(error.message, true); }
+}
+
+async function initialize() {
+  let session;
+  const token = new URLSearchParams(location.hash.replace(/^#/, "")).get("token");
+  try {
+    if (token) {
+      const response = await fetch("/api/session", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ token }) });
+      if (!response.ok) throw new Error("The one-time dashboard link is invalid or already used.");
+      session = await response.json(); history.replaceState(null, "", `${location.pathname}${location.search}`);
+    } else session = await api("/api/session");
+    state.csrf = session.csrf;
+  } catch {
+    $("#auth-state").hidden = false; document.querySelectorAll(".view").forEach((section) => { section.hidden = true; }); document.querySelector(".topbar").hidden = true; return;
+  }
+  for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => setView(button.dataset.view));
+  for (const button of document.querySelectorAll("[data-open-view]")) button.addEventListener("click", () => setView(button.dataset.openView));
+  $("#refresh").addEventListener("click", () => setView(state.activeView));
+  $("#graph-search").addEventListener("input", applyGraphFilters); $("#type-filter").addEventListener("change", applyGraphFilters);
+  $("#fit-graph").addEventListener("click", () => resetGraphView(state.renderer)); $("#show-all").addEventListener("click", () => { $("#graph-search").value = ""; $("#type-filter").value = ""; applyGraphFilters(); });
+  $("#graph-export").addEventListener("change", (event) => { if (event.target.value) exportGraph(event.target.value); event.target.value = ""; });
+  $("#finding-search").addEventListener("input", () => loadFindings()); $("#severity-filter").addEventListener("change", () => loadFindings());
+  $("#note-search").addEventListener("input", () => loadNotes().catch((error) => toast(error.message, true)));
+  $("#new-note").addEventListener("click", async () => { state.note = null; $("#delete-note").disabled = true; $("#note-title").value = "Untitled note"; $("#note-content").value = ""; $("#note-tags").value = ""; $("#note-history").replaceChildren(); markdownPreview(""); renderNoteLinks(null); renderAttachments(null); await saveNote(); });
+  $("#delete-note").addEventListener("click", async () => {
+    const note = state.note;
+    if (!note) return;
+    if (!window.confirm(`Delete note “${note.title}”? Incoming links will remain as unresolved references.`)) return;
+    clearTimeout(state.saveTimer);
+    try {
+      const request = noteDeleteRequest(note);
+      await api(request.path, { method: request.method, body: request.body });
+      state.note = null; $("#delete-note").disabled = true; $("#note-title").value = ""; $("#note-content").value = ""; $("#note-tags").value = ""; $("#note-history").replaceChildren(); $("#note-links").replaceChildren(); $("#note-backlinks").replaceChildren(); $("#note-attachments").replaceChildren(); $("#save-state").textContent = "Select or create a note"; markdownPreview("");
+      await loadNotes();
+      toast("Note deleted; incoming links remain available.");
+    } catch (error) { toast(error.message, true); }
+  });
+  for (const input of ["#note-title", "#note-tags", "#note-content"]) $(input).addEventListener("input", markUnsaved);
+  for (const button of document.querySelectorAll("[data-export]")) button.addEventListener("click", () => exportGraph(button.dataset.export));
+  $("#export-notes")?.addEventListener("click", exportNotes);
+  $("#note-attachment")?.addEventListener("change", async (event) => { await uploadAttachment(event.target.files?.[0]); event.target.value = ""; });
+  const requestedView = new URLSearchParams(location.search).get("view") || "overview"; setView(requestedView);
+}
+
+initialize().catch((error) => toast(error.message, true));

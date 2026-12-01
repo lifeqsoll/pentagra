@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -321,6 +322,14 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 			id, scanID, evidence.Kind, nullableString(evidence.SourceTool), nullableString(evidence.Content), nullableString(evidence.SHA256), formatTime(now)); err != nil {
 			return fmt.Errorf("upsert report evidence: %w", err)
 		}
+		evidenceMetadata := jsonString(map[string]any{"kind": evidence.Kind, "source_tool": evidence.SourceTool, "summary": evidence.Summary, "sha256": evidence.SHA256})
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, 'evidence', ?, 1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET type='evidence', label=excluded.label, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,
+			id, scanID, firstNonempty(evidence.Summary, evidence.Kind, "Evidence"), evidenceMetadata, formatTime(now), formatTime(now)); err != nil {
+			return fmt.Errorf("upsert report evidence graph node: %w", err)
+		}
+		if err := resolveDashboardReferences(ctx, tx, firstNonempty(evidence.Summary, evidence.Kind, "Evidence"), id, "evidence", now); err != nil {
+			return err
+		}
 	}
 	for _, asset := range clean.Assets {
 		originalID := asset.ID
@@ -332,6 +341,16 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET type=excluded.type, label=excluded.label, confidence=excluded.confidence, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,
 			nodeID, scanID, asset.Type, firstNonempty(asset.Name, asset.Address, asset.Type), nullableFloat(asset.Confidence), metadata, formatTime(now), formatTime(now)); err != nil {
 			return fmt.Errorf("upsert report asset node: %w", err)
+		}
+		for _, label := range uniqueStrings([]string{asset.Name, asset.Address}) {
+			if err := resolveDashboardReferences(ctx, tx, label, nodeID, asset.Type, now); err != nil {
+				return err
+			}
+		}
+		for _, evidenceID := range asset.EvidenceIDs {
+			if err := upsertEvidenceGraphEdge(ctx, tx, scanID, nodeID, evidenceIDs[evidenceID], now, asset.Confidence); err != nil {
+				return err
+			}
 		}
 		if asset.Type == "host" {
 			hostID := hostIDs[originalID]
@@ -354,10 +373,18 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 					serviceNodeID, scanID, firstNonempty(service.Name, fmt.Sprintf("%s/%d", service.Protocol, service.Port)), nullableFloat(service.Confidence), serviceMetadata, formatTime(now), formatTime(now)); err != nil {
 					return fmt.Errorf("upsert report service node: %w", err)
 				}
+				if err := resolveDashboardReferences(ctx, tx, firstNonempty(service.Name, fmt.Sprintf("%s/%d", service.Protocol, service.Port)), serviceNodeID, "service", now); err != nil {
+					return err
+				}
 				serviceID := engagementScopedID(engagementID, "service:"+originalID+":"+service.Protocol+":"+fmt.Sprint(service.Port))
 				if _, err := tx.ExecContext(ctx, `INSERT INTO services(id, host_id, port, protocol, name, version, first_seen, last_seen, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(host_id, port, protocol) DO UPDATE SET name=excluded.name, version=excluded.version, last_seen=excluded.last_seen, metadata=excluded.metadata`,
 					serviceID, hostID, service.Port, service.Protocol, nullableString(service.Name), nullableString(service.Version), formatTime(now), formatTime(now), serviceMetadata); err != nil {
 					return fmt.Errorf("upsert report service: %w", err)
+				}
+				for _, evidenceID := range service.EvidenceIDs {
+					if err := upsertEvidenceGraphEdge(ctx, tx, scanID, serviceNodeID, evidenceIDs[evidenceID], now, service.Confidence); err != nil {
+						return err
+					}
 				}
 			}
 		}
@@ -383,10 +410,22 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 			findingID, scanID, finding.Title, nullableFloat(finding.Confidence), metadata, firstSeen, lastSeen); err != nil {
 			return fmt.Errorf("upsert finding graph node: %w", err)
 		}
+		if err := resolveDashboardReferences(ctx, tx, finding.Title, findingID, "finding", now); err != nil {
+			return err
+		}
 		references := jsonString(finding.References)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO findings(id, scan_id, title, description, severity, cvss, cwe, cve, affected_asset, affected_service, evidence_id, source_tool, confidence, reproducibility, impact, remediation, references_json, first_seen, last_seen, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, description=excluded.description, severity=excluded.severity, cvss=excluded.cvss, cwe=excluded.cwe, cve=excluded.cve, affected_asset=excluded.affected_asset, affected_service=excluded.affected_service, evidence_id=excluded.evidence_id, source_tool=excluded.source_tool, confidence=excluded.confidence, reproducibility=excluded.reproducibility, impact=excluded.impact, remediation=excluded.remediation, references_json=excluded.references_json, last_seen=excluded.last_seen, status=excluded.status WHERE findings.scan_id=excluded.scan_id`,
 			findingID, scanID, finding.Title, firstNonempty(finding.Description, finding.Title), finding.Severity, cvss, nullableString(finding.CWE), nullableString(finding.CVE), nullableString(entityIDs[finding.Asset]), nullableString(entityIDs[finding.Service]), evidenceID, nullableString(finding.SourceTool), nullableFloat(finding.Confidence), nullableString(finding.Reproducibility), nullableString(finding.Impact), nullableString(finding.Remediation), references, firstSeen, lastSeen, status); err != nil {
 			return fmt.Errorf("upsert report finding: %w", err)
+		}
+		findingEvidenceIDs := append([]string(nil), finding.EvidenceIDs...)
+		if finding.EvidenceID != "" {
+			findingEvidenceIDs = append(findingEvidenceIDs, finding.EvidenceID)
+		}
+		for _, evidenceID := range uniqueStrings(findingEvidenceIDs) {
+			if err := upsertEvidenceGraphEdge(ctx, tx, scanID, findingID, evidenceIDs[evidenceID], now, finding.Confidence); err != nil {
+				return err
+			}
 		}
 	}
 	for _, relation := range clean.Relations {
@@ -471,6 +510,81 @@ func scopedEvidenceIDs(scanID string, ids []string) []string {
 		result = append(result, scanScopedID(scanID, "evidence:"+id))
 	}
 	return result
+}
+
+func uniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
+}
+
+func upsertEvidenceGraphEdge(ctx context.Context, tx *sql.Tx, scanID, sourceID, evidenceID string, seenAt time.Time, confidence float64) error {
+	if sourceID == "" || evidenceID == "" {
+		return errors.New("evidence graph edge requires existing entity IDs")
+	}
+	edgeID := scanScopedID(scanID, "evidenced-by:"+sourceID+":"+evidenceID)
+	metadata := jsonString(map[string]any{"source": "report-evidence-reference"})
+	if _, err := tx.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type, confidence, first_seen, last_seen, metadata) VALUES (?, ?, ?, 'EVIDENCED_BY', ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, target_id=excluded.target_id, type=excluded.type, confidence=excluded.confidence, last_seen=excluded.last_seen, metadata=excluded.metadata`,
+		edgeID, sourceID, evidenceID, nullableFloat(confidence), formatTime(seenAt), formatTime(seenAt), metadata); err != nil {
+		return fmt.Errorf("upsert report evidence relation: %w", err)
+	}
+	return nil
+}
+
+func resolveDashboardReferences(ctx context.Context, tx *sql.Tx, label, targetNodeID, targetType string, seenAt time.Time) error {
+	label = strings.TrimSpace(security.Redact(label))
+	if label == "" || targetNodeID == "" {
+		return nil
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT note_id FROM note_links WHERE target_type='reference' AND lower(target_id)=lower(?) ORDER BY note_id`, label)
+	if err != nil {
+		return fmt.Errorf("query matching note references: %w", err)
+	}
+	noteIDs := make([]string, 0)
+	for rows.Next() {
+		var noteID string
+		if err := rows.Scan(&noteID); err != nil {
+			rows.Close()
+			return fmt.Errorf("read matching note reference: %w", err)
+		}
+		noteIDs = append(noteIDs, noteID)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("iterate matching note references: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close matching note references: %w", err)
+	}
+	stubID := deterministicID("reference", strings.ToLower(label))
+	metadata := jsonString(map[string]any{"source": "markdown-wikilink", "confidence_basis": "explicit user-authored link"})
+	for _, noteID := range noteIDs {
+		sourceID := "note-" + noteID
+		if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE source_id=? AND target_id=?`, sourceID, stubID); err != nil {
+			return fmt.Errorf("replace unresolved note edge: %w", err)
+		}
+		edgeID := deterministicID("note-edge", noteID+"\x00"+targetNodeID)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type, confidence, first_seen, last_seen, metadata) VALUES (?, ?, ?, 'RELATED_TO', 1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, target_id=excluded.target_id, last_seen=excluded.last_seen, metadata=excluded.metadata`, edgeID, sourceID, targetNodeID, formatTime(seenAt), formatTime(seenAt), metadata); err != nil {
+			return fmt.Errorf("create resolved note relation: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE note_links SET target_type=?, target_id=? WHERE note_id=? AND target_type='reference' AND lower(target_id)=lower(?)`, targetType, label, noteID, label); err != nil {
+			return fmt.Errorf("update resolved note reference: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_nodes WHERE id=? AND type='reference' AND NOT EXISTS (SELECT 1 FROM note_links WHERE target_type='reference' AND lower(target_id)=lower(?))`, stubID, label); err != nil {
+		return fmt.Errorf("remove resolved note reference node: %w", err)
+	}
+	return nil
 }
 
 func parseOptionalReportTime(value string, fallback time.Time) string {
