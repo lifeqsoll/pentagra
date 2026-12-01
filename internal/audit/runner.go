@@ -150,6 +150,15 @@ func NewRunner() Runner {
 	return Runner{Detector: autodetect.NewEngine(), Resolver: net.DefaultResolver}
 }
 
+func (r Runner) collectLocalProfile(ctx context.Context, profileID string) (LocalSnapshot, error) {
+	if collector, ok := r.Local.(interface {
+		CollectProfile(context.Context, string) (LocalSnapshot, error)
+	}); ok {
+		return collector.CollectProfile(ctx, profileID)
+	}
+	return r.Local.Collect(ctx)
+}
+
 // Run collects one supported profile for one normalized target. It returns a
 // report containing observations only; this baseline does not create findings.
 func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Target, authorized scope.Scope, localMode bool) (report.Report, error) {
@@ -185,7 +194,7 @@ func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Targe
 		if r.Local == nil {
 			return report.Report{}, fmt.Errorf("local inventory collector is unavailable")
 		}
-		snapshot, err := r.Local.Collect(ctx)
+		snapshot, err := r.collectLocalProfile(ctx, profileID)
 		if err != nil {
 			return report.Report{}, fmt.Errorf("collect local inventory: %w", err)
 		}
@@ -212,7 +221,7 @@ func (r Runner) Run(ctx context.Context, profileID string, endpoint target.Targe
 		if r.Local == nil {
 			return report.Report{}, fmt.Errorf("local inventory collector is unavailable")
 		}
-		snapshot, err := r.Local.Collect(ctx)
+		snapshot, err := r.collectLocalProfile(ctx, profileID)
 		if err != nil {
 			return report.Report{}, fmt.Errorf("collect local inventory: %w", err)
 		}

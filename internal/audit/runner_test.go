@@ -60,6 +60,18 @@ func TestRunnerLocalProfileRequiresExplicitScopeBeforeCollection(t *testing.T) {
 	}
 }
 
+func TestRunnerUsesProfileSpecificLocalCollectorWhenAvailable(t *testing.T) {
+	collector := &profileLocalInventoryStub{}
+	runner := Runner{Local: collector}
+	localTarget := target.Target{Kind: target.KindLocal, Host: "local"}
+	if _, err := runner.Run(context.Background(), "internal-network", localTarget, authorizedScope("127.0.0.1", "local_inventory", "", 0), true); err != nil {
+		t.Fatalf("Run() internal-network: %v", err)
+	}
+	if collector.profile != "internal-network" || collector.profileCalls != 1 || collector.defaultCalls != 0 {
+		t.Fatalf("collector dispatch profile=%q profileCalls=%d defaultCalls=%d", collector.profile, collector.profileCalls, collector.defaultCalls)
+	}
+}
+
 func TestProxyVPNLocalScopeDenialStopsBeforeProviders(t *testing.T) {
 	collector := &localInventoryStub{}
 	provider := &toolStatusProviderStub{}
@@ -233,6 +245,23 @@ func (fn detectorFunc) Detect(ctx context.Context, targets []target.Target, auth
 type localInventoryStub struct {
 	calls    int
 	snapshot LocalSnapshot
+}
+
+type profileLocalInventoryStub struct {
+	profile      string
+	profileCalls int
+	defaultCalls int
+}
+
+func (s *profileLocalInventoryStub) Collect(context.Context) (LocalSnapshot, error) {
+	s.defaultCalls++
+	return LocalSnapshot{Kernel: "default"}, nil
+}
+
+func (s *profileLocalInventoryStub) CollectProfile(_ context.Context, profile string) (LocalSnapshot, error) {
+	s.profile = profile
+	s.profileCalls++
+	return LocalSnapshot{Kernel: "profiled"}, nil
 }
 
 func (s *localInventoryStub) Collect(context.Context) (LocalSnapshot, error) {

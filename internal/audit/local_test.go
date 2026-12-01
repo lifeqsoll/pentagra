@@ -51,6 +51,57 @@ func TestLinuxCollectorReadsOnlyAllowlistedMetadata(t *testing.T) {
 	}
 }
 
+func TestLinuxCollectorProfileSkipsSourcesOutsideNarrowInventory(t *testing.T) {
+	for _, test := range []struct {
+		profile            string
+		wantInterfaceCalls int
+	}{
+		{profile: "internal-network", wantInterfaceCalls: 1},
+		{profile: "vpn"},
+		{profile: "proxy-infrastructure"},
+	} {
+		t.Run(test.profile, func(t *testing.T) {
+			var interfaceCalls int
+			var commandCalls []string
+			collector := LinuxCollector{
+				FS: fstest.MapFS{
+					"etc/os-release":            {Data: []byte("ID=example\n")},
+					"proc/sys/kernel/osrelease": {Data: []byte("6.1-test\n")},
+					"proc/net/tcp":              {Data: []byte("sl local_address rem_address st tx_queue\n0: 00000000:1F90 00000000:0000 0A 0:0\n")},
+				},
+				GOOS: "linux",
+				Interfaces: func() ([]InterfaceInfo, error) {
+					interfaceCalls++
+					return []InterfaceInfo{{Name: "eth0", Addresses: []string{"192.0.2.10/24"}}}, nil
+				},
+				Commands: recordingLocalCommands{calls: &commandCalls},
+			}
+			profiled, ok := any(collector).(interface {
+				CollectProfile(context.Context, string) (LocalSnapshot, error)
+			})
+			if !ok {
+				t.Fatal("LinuxCollector does not support profile-specific collection")
+			}
+			snapshot, err := profiled.CollectProfile(context.Background(), test.profile)
+			if err != nil {
+				t.Fatalf("CollectProfile(): %v", err)
+			}
+			if snapshot.OS["ID"] != "" || snapshot.Kernel != "" || len(snapshot.Processes) != 0 || len(snapshot.Services) != 0 || len(snapshot.Configs) != 0 || len(snapshot.Postgres) != 0 {
+				t.Fatalf("narrow profile collected unrelated host data: %#v", snapshot)
+			}
+			if interfaceCalls != test.wantInterfaceCalls {
+				t.Fatalf("interface calls = %d, want %d", interfaceCalls, test.wantInterfaceCalls)
+			}
+			if len(commandCalls) != 0 {
+				t.Fatalf("narrow profile invoked optional commands: %v", commandCalls)
+			}
+			if len(snapshot.Listeners) != 1 || snapshot.Listeners[0].Port != 8080 {
+				t.Fatalf("listener inventory = %#v, want port 8080", snapshot.Listeners)
+			}
+		})
+	}
+}
+
 func TestLinuxCollectorSkipsMissingSourcesAndRejectsNonLinux(t *testing.T) {
 	collector := LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: unavailableLocalCommands{}, Interfaces: func() ([]InterfaceInfo, error) { return nil, nil }}
 	snapshot, err := collector.Collect(context.Background())
@@ -220,6 +271,13 @@ type unavailableLocalCommands struct{}
 
 func (unavailableLocalCommands) Run(_ context.Context, name string, _ []string) ([]byte, error) {
 	return nil, &exec.Error{Name: name, Err: exec.ErrNotFound}
+}
+
+type recordingLocalCommands struct{ calls *[]string }
+
+func (commands recordingLocalCommands) Run(_ context.Context, name string, _ []string) ([]byte, error) {
+	*commands.calls = append(*commands.calls, name)
+	return nil, fmt.Errorf("unexpected local command %q", name)
 }
 
 type deniedLocalFS struct {
