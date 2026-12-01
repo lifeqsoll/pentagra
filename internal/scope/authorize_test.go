@@ -120,6 +120,42 @@ func TestAuthorizeEnforcesTimeWindowsAndResourceLimits(t *testing.T) {
 	}
 }
 
+func TestExecutionDeadlineUsesActiveWindowAndEngagementExpiry(t *testing.T) {
+	scope := testScope()
+	scope.Engagement.ExpiresAt = "2030-01-01T10:45:00Z"
+	scope.Policy.TimeWindows = []TimeWindow{
+		{Start: "2030-01-01T10:00:00Z", End: "2030-01-01T10:30:00Z"},
+		{Start: "2030-01-01T10:25:00Z", End: "2030-01-01T10:40:00Z"},
+	}
+
+	deadline, ok := scope.ExecutionDeadline(time.Date(2030, 1, 1, 10, 20, 0, 0, time.UTC))
+	if !ok || !deadline.Equal(time.Date(2030, 1, 1, 10, 40, 0, 0, time.UTC)) {
+		t.Fatalf("ExecutionDeadline() = %v, %v; want continuous window end 10:40Z", deadline, ok)
+	}
+
+	deadline, ok = scope.ExecutionDeadline(time.Date(2030, 1, 1, 10, 35, 0, 0, time.UTC))
+	if !ok || !deadline.Equal(time.Date(2030, 1, 1, 10, 40, 0, 0, time.UTC)) {
+		t.Fatalf("ExecutionDeadline() = %v, %v; want earlier than engagement expiry", deadline, ok)
+	}
+
+	scope.Engagement.ExpiresAt = "2030-01-01T10:37:00Z"
+	deadline, ok = scope.ExecutionDeadline(time.Date(2030, 1, 1, 10, 35, 0, 0, time.UTC))
+	if !ok || !deadline.Equal(time.Date(2030, 1, 1, 10, 37, 0, 0, time.UTC)) {
+		t.Fatalf("ExecutionDeadline() = %v, %v; want engagement expiry 10:37Z", deadline, ok)
+	}
+}
+
+func TestExecutionDeadlineUnavailableOutsideWindowOrWithoutTimeLimits(t *testing.T) {
+	scope := testScope()
+	if deadline, ok := scope.ExecutionDeadline(time.Date(2030, 1, 1, 10, 0, 0, 0, time.UTC)); ok || !deadline.IsZero() {
+		t.Fatalf("unbounded scope deadline = %v, %v; want no deadline", deadline, ok)
+	}
+	scope.Policy.TimeWindows = []TimeWindow{{Start: "2030-01-01T10:00:00Z", End: "2030-01-01T11:00:00Z"}}
+	if deadline, ok := scope.ExecutionDeadline(time.Date(2030, 1, 1, 9, 59, 59, 0, time.UTC)); ok || !deadline.IsZero() {
+		t.Fatalf("out-of-window deadline = %v, %v; want no deadline", deadline, ok)
+	}
+}
+
 func TestAuthorizeDoesNotMutateScope(t *testing.T) {
 	scope := testScope()
 	scope.Policy.AllowedMethods[0] = "get"

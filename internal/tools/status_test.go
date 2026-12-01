@@ -21,6 +21,30 @@ func TestVersionFromOutputWithoutMarker(t *testing.T) {
 	}
 }
 
+func TestFirewallSaveToolVersionMarkersMatchCommandOutput(t *testing.T) {
+	registry, err := LoadFS(Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		id     string
+		output string
+	}{
+		{id: "iptables-save", output: "iptables-save v1.8.13 (nf_tables)"},
+		{id: "ip6tables-save", output: "ip6tables-save v1.8.13 (nf_tables)"},
+	} {
+		t.Run(test.id, func(t *testing.T) {
+			tool, ok := registry.Get(test.id)
+			if !ok {
+				t.Fatalf("tool %q is missing from the catalog", test.id)
+			}
+			if version, ok := versionFromOutput(test.output, tool.VersionMarker); !ok || version != "v1.8.13" {
+				t.Fatalf("versionFromOutput(%q, %q) = %q, %v; want v1.8.13", test.output, tool.VersionMarker, version, ok)
+			}
+		})
+	}
+}
+
 type runnerCall struct {
 	executable string
 	args       []string

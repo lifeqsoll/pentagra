@@ -197,7 +197,7 @@ func BuildArgs(task scanner.Task, requestedTargets []string) ([]string, []string
 		targets = append(targets, parsed[0].Host)
 	}
 	sort.Strings(targets)
-	args := []string{"-n", "-sT", "-sV"}
+	args := []string{"-n", "-Pn", "--disable-arp-ping", "-sT", "-sV"}
 	if task.Preset == "deep" {
 		args = append(args, "--version-intensity", "7")
 	} else {

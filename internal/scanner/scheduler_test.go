@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"penta/internal/report"
+	"penta/internal/scope"
 )
 
 type adapterFunc func(context.Context, Task) ModuleResult
@@ -202,6 +203,31 @@ func TestSchedulerAppliesTaskTimeout(t *testing.T) {
 	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{}, nil)
 	if result.Tasks[0].Status != report.ExecutionFailedTimeout || result.Tasks[0].Reason == "" {
 		t.Fatalf("timeout result = %#v", result.Tasks[0])
+	}
+}
+
+func TestSchedulerCancelsTaskAtScopeTimeWindowEnd(t *testing.T) {
+	start := time.Now().UTC()
+	windowEnd := start.Add(150 * time.Millisecond)
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{
+		ID: "scope-expiry", ModuleID: "probe", Action: scope.ActionActive,
+		Rate: 1000, Timeout: 2 * time.Second,
+		AuthorizedScope: scope.Scope{Policy: scope.Policy{TimeWindows: []scope.TimeWindow{{
+			Start: start.Add(-time.Second).Format(time.RFC3339Nano),
+			End:   windowEnd.Format(time.RFC3339Nano),
+		}}}},
+	}}}
+	adapter := adapterFunc(func(ctx context.Context, task Task) ModuleResult {
+		<-ctx.Done()
+		return ModuleResult{Status: report.ExecutionCancelled, Reason: "context ended"}
+	})
+
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{Rate: 1000}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionDeniedScope {
+		t.Fatalf("scope expiry result = %#v, want denied_scope", result.Tasks)
+	}
+	if result.Tasks[0].DurationMS >= 1000 {
+		t.Fatalf("task ran %dms past a 150ms scope window instead of its 2s timeout", result.Tasks[0].DurationMS)
 	}
 }
 

@@ -640,7 +640,7 @@ tools:
     description: Native IPv6 firewall inventory command used by local read-only audits.
     executable: ip6tables-save
     version_args: [--version]
-    version_marker: iptables
+    version_marker: ip6tables-save
     supported_os: [linux]
     supported_arch: [amd64, arm64, 386, arm]
     presets: [full]

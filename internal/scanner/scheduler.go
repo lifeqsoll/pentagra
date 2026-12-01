@@ -215,18 +215,28 @@ func capTaskLimit(taskLimit, schedulerLimit int) int {
 }
 
 func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateGate) (result TaskResult) {
-	started := time.Now().UTC()
+	startedAt := time.Now()
+	started := startedAt.UTC()
 	result = taskResult(task, report.ExecutionFailedStart, "adapter did not return a task result", started)
 	timeout := task.Timeout
 	if timeout <= 0 {
 		timeout = defaultProcessTimeout
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
+	scopeDeadline, hasScopeDeadline := task.AuthorizedScope.ExecutionDeadline(startedAt)
+	scopeDeadlineActive := hasScopeDeadline && scopeDeadline.Before(startedAt.Add(timeout))
+	if scopeDeadlineActive {
+		cancel()
+		ctx, cancel = context.WithDeadline(parent, scopeDeadline)
+	}
 	defer cancel()
 	if requiresRateGate(task.Action) {
 		if err := rateGate.Wait(ctx); err != nil {
 			if parent.Err() != nil {
 				return taskResult(task, report.ExecutionCancelled, "execution cancelled while waiting for rate limit", started)
+			}
+			if scopeDeadlineActive && !time.Now().Before(scopeDeadline) {
+				return taskResult(task, report.ExecutionDeniedScope, "authorization scope ended before the task started", started)
 			}
 			return taskResult(task, report.ExecutionFailedTimeout, "task timed out while waiting for rate limit", started)
 		}
@@ -234,6 +244,9 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 	if err := ctx.Err(); err != nil {
 		if parent.Err() != nil {
 			return taskResult(task, report.ExecutionCancelled, "execution cancelled before adapter start", started)
+		}
+		if scopeDeadlineActive && !time.Now().Before(scopeDeadline) {
+			return taskResult(task, report.ExecutionDeniedScope, "authorization scope ended before the task started", started)
 		}
 		return taskResult(task, report.ExecutionFailedTimeout, "task exceeded its timeout before adapter start", started)
 	}
@@ -250,6 +263,9 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 		return taskResult(task, report.ExecutionCancelled, "execution cancelled", started)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
+		if scopeDeadlineActive && !time.Now().Before(scopeDeadline) {
+			return taskResult(task, report.ExecutionDeniedScope, "authorization scope ended during the task", started)
+		}
 		return taskResult(task, report.ExecutionFailedTimeout, "task exceeded its configured timeout", started)
 	}
 	if !validTaskStatus(moduleResult.Status) {

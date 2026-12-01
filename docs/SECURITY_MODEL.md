@@ -5,7 +5,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 ## Authorization and scope
 
 - Network scans require a valid scope file and the explicit `--ack-authorized` flag.
-- Each task checks the target, action, category, method, port, time window, rate, concurrency, exclusions, and host budget before it runs.
+- Each task checks the target, action, category, method, port, time window, rate, concurrency, exclusions, and host budget before it runs. Its execution context also ends at the earlier of the configured task timeout, engagement expiry, or the end of the active authorized time window.
 - DNS answers are not automatically treated as authorized targets. Active adapters re-check resolved addresses and omit or deny out-of-scope addresses. A domain-only grant does not authorize connections to its resolved IPs; include intended IPs or CIDRs in scope.
 - Redirect hops are parsed and checked against scope before follow-up requests. Unsafe schemes, user information, and out-of-scope destinations stop the chain.
 - The `passive` preset excludes active modules. `standard` and `deep` remain subject to scope; current planner adapter coverage and profile routing are documented in [Current Execution Coverage](CAPABILITIES.md).

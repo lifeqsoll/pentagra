@@ -3,9 +3,75 @@ package scope
 import (
 	"fmt"
 	"net/netip"
+	"sort"
 	"strings"
 	"time"
 )
+
+// ExecutionDeadline returns the end of the continuous authorization interval
+// containing now. It is used to cancel work that would otherwise outlive its
+// engagement expiry or active time window. A false result means there is no
+// active bounded interval; adapters still enforce authorization before acting.
+func (s Scope) ExecutionDeadline(now time.Time) (time.Time, bool) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	var deadline time.Time
+	if s.Engagement.ExpiresAt != "" {
+		expiresAt, err := time.Parse(time.RFC3339, s.Engagement.ExpiresAt)
+		if err != nil || !now.Before(expiresAt) {
+			return time.Time{}, false
+		}
+		deadline = expiresAt
+	}
+	if len(s.Policy.TimeWindows) > 0 {
+		windowEnd, ok := activeWindowEnd(s.Policy.TimeWindows, now)
+		if !ok {
+			return time.Time{}, false
+		}
+		if deadline.IsZero() || windowEnd.Before(deadline) {
+			deadline = windowEnd
+		}
+	}
+	return deadline, !deadline.IsZero()
+}
+
+func activeWindowEnd(windows []TimeWindow, now time.Time) (time.Time, bool) {
+	type interval struct {
+		start time.Time
+		end   time.Time
+	}
+	intervals := make([]interval, 0, len(windows))
+	for _, window := range windows {
+		start, startErr := time.Parse(time.RFC3339, window.Start)
+		end, endErr := time.Parse(time.RFC3339, window.End)
+		if startErr == nil && endErr == nil && start.Before(end) {
+			intervals = append(intervals, interval{start: start, end: end})
+		}
+	}
+	sort.Slice(intervals, func(i, j int) bool { return intervals[i].start.Before(intervals[j].start) })
+
+	var activeEnd time.Time
+	for _, interval := range intervals {
+		if activeEnd.IsZero() {
+			if interval.start.After(now) {
+				break
+			}
+			if !now.Before(interval.end) {
+				continue
+			}
+			activeEnd = interval.end
+			continue
+		}
+		if interval.start.After(activeEnd) {
+			break
+		}
+		if interval.end.After(activeEnd) {
+			activeEnd = interval.end
+		}
+	}
+	return activeEnd, !activeEnd.IsZero()
+}
 
 // Authorize checks one planned action against an explicit engagement scope.
 // Call it immediately before every network or local-audit action.

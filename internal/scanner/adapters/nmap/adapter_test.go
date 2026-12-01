@@ -91,7 +91,7 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 		t.Fatalf("BuildArgs(): %v", err)
 	}
 	joined := strings.Join(args, " ")
-	for _, expected := range []string{"-n", "-sT", "-sV", "--version-intensity 7", "--max-rate 5", "--max-parallelism 2", "-p 443", "-oX -"} {
+	for _, expected := range []string{"-n", "-Pn", "--disable-arp-ping", "-sT", "-sV", "--version-intensity 7", "--max-rate 5", "--max-parallelism 2", "-p 443", "-oX -"} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("arguments %q do not contain %q", joined, expected)
 		}
@@ -105,7 +105,7 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildArgs(standard): %v", err)
 	}
-	if !strings.Contains(strings.Join(standardArgs, " "), "--version-light") || strings.Contains(strings.Join(standardArgs, " "), "--version-intensity") {
+	if !strings.Contains(strings.Join(standardArgs, " "), "-Pn") || !strings.Contains(strings.Join(standardArgs, " "), "--disable-arp-ping") || !strings.Contains(strings.Join(standardArgs, " "), "--version-light") || strings.Contains(strings.Join(standardArgs, " "), "--version-intensity") {
 		t.Fatalf("standard Nmap preset did not use light service detection: %v", standardArgs)
 	}
 }
