@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -34,12 +35,27 @@ type AddressResolver interface {
 	LookupNetIP(context.Context, string, string) ([]netip.Addr, error)
 }
 
+type MXResolver interface {
+	LookupMX(context.Context, string) ([]*net.MX, error)
+}
+
+type MailProbePacer interface {
+	Wait(context.Context) error
+}
+
 type DNSAdapter struct{ Resolver DNSResolver }
 
 type MailTLSAdapter struct {
+	MXResolver    MXResolver
 	Resolver      AddressResolver
+	Pacer         MailProbePacer
 	PortProtocols map[int]string
 }
+
+const (
+	maxMailMXHosts   = 4
+	maxMailAddresses = 4
+)
 
 var (
 	emailAddressPattern = regexp.MustCompile(`(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}`)
@@ -176,7 +192,10 @@ func (adapter MailTLSAdapter) Run(ctx context.Context, task scanner.Task) scanne
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if task.Action != scope.ActionActive || task.Category != "email" || task.Method != "MAIL_STARTTLS_METADATA" || !task.Target.Networkable() {
+	if err := ctx.Err(); err != nil {
+		return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "mail TLS audit was cancelled before execution"}
+	}
+	if task.Action != scope.ActionActive || task.Category != "email" || task.Method != "MAIL_STARTTLS_METADATA" || (task.Target.Kind != target.KindDomain && task.Target.Kind != target.KindAddress) {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "mail TLS audit requires a scoped email transport metadata action"}
 	}
 	protocol, supported := adapter.protocolFor(task.Port)
@@ -190,31 +209,148 @@ func (adapter MailTLSAdapter) Run(ctx context.Context, task scanner.Task) scanne
 	if resolver == nil {
 		resolver = net.DefaultResolver
 	}
-	addresses, err := resolveAuthorized(ctx, resolver, task, task.Port)
+	mailHosts, scopeSkippedHosts, budgetSkippedHosts, invalidMXRecords, nullMX, err := adapter.resolveMailHosts(ctx, task, protocol)
 	if err != nil {
-		return classifyNetworkError(ctx, "resolve an explicitly scoped mail service", err)
+		return classifyNetworkError(ctx, "resolve authorized mail routing metadata", err)
+	}
+	if nullMX {
+		content := marshalMailJSON(map[string]any{"target": task.Target.Host, "null_mx": true, "smtp_probe": "not_applicable"})
+		evidenceID := stableID("evidence", "null-mx|"+task.Target.Host)
+		return scanner.ModuleResult{
+			Status: report.ExecutionCompleted, Reason: "the authorized domain publishes Null MX and has no SMTP destination",
+			Assets:   []report.Asset{{ID: stableID("domain", task.Target.Host), Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: "penta-mail", Confidence: 1, EvidenceIDs: []string{evidenceID}}},
+			Evidence: []report.Evidence{{ID: evidenceID, Kind: "mail_mx_route", SourceTool: "penta-mail", Summary: "The domain publishes Null MX; no SMTP host was probed.", Content: content, CollectedAt: time.Now().UTC(), SHA256: digestMail(content)}},
+		}
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
-	for _, address := range addresses {
-		observed, status := probeMailAddress(ctx, task, protocol, address)
-		if status != nil {
-			if result.Status == report.ExecutionCompleted {
-				result.Status, result.Reason = status.Status, status.Reason
+	successes, failures, scopeSkippedAddresses, budgetSkippedAddresses := 0, 0, 0, 0
+	var failureStatus report.ExecutionStatus
+	var failureReasons []string
+	var skippedHostNames, budgetHostNames, malformedRecords []string
+	for _, host := range scopeSkippedHosts {
+		skippedHostNames = append(skippedHostNames, host)
+	}
+	for _, host := range budgetSkippedHosts {
+		budgetHostNames = append(budgetHostNames, host)
+	}
+	for _, record := range invalidMXRecords {
+		malformedRecords = append(malformedRecords, record)
+	}
+	remainingAddressBudget := min(maxMailAddresses, max(1, task.AuthorizedScope.Policy.MaxHosts-task.HostsRequested+1))
+	additionalAddressHosts := 0
+	for _, mailHost := range mailHosts {
+		if err := ctx.Err(); err != nil {
+			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "mail TLS audit was cancelled between authorized mail hosts"}
+		}
+		probeTask := task
+		probeTask.Target.Host = mailHost.Host
+		probeTask.HostsRequested = mailHost.HostsRequested
+		if remainingAddressBudget == 0 {
+			budgetSkippedAddresses++
+			continue
+		}
+		addresses, deniedAddresses, budgetAddresses, resolveErr := resolveAuthorizedHost(ctx, resolver, probeTask, task.Port, remainingAddressBudget, additionalAddressHosts)
+		scopeSkippedAddresses += deniedAddresses
+		budgetSkippedAddresses += budgetAddresses
+		if resolveErr != nil {
+			if ctx.Err() != nil {
+				return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "mail TLS audit was cancelled during authorized host resolution"}
+			}
+			failures++
+			if failureStatus == "" {
+				failureStatus = report.ExecutionFailedStart
+			}
+			failureReasons = append(failureReasons, "an authorized mail host could not be resolved")
+			continue
+		}
+		if len(addresses) == 0 {
+			if deniedAddresses == 0 {
+				failures++
+				if failureStatus == "" {
+					failureStatus = report.ExecutionFailedStart
+				}
+				failureReasons = append(failureReasons, "an authorized mail host returned no usable IP addresses")
 			}
 			continue
 		}
-		result.Assets = append(result.Assets, observed.Assets...)
-		result.Findings = append(result.Findings, observed.Findings...)
-		result.Evidence = append(result.Evidence, observed.Evidence...)
-		result.Relations = append(result.Relations, observed.Relations...)
+		remainingAddressBudget -= len(addresses)
+		additionalAddressHosts += max(0, len(addresses)-1)
+		for _, address := range addresses {
+			if err := waitForMailProbe(ctx, adapter.Pacer, task.Rate); err != nil {
+				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+					return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "mail TLS audit was cancelled while pacing authorized probes"}
+				}
+				failures++
+				if failureStatus == "" {
+					failureStatus = report.ExecutionFailedTimeout
+				}
+				failureReasons = append(failureReasons, "mail probe pacing exceeded the task deadline")
+				continue
+			}
+			observed, failure := probeMailAddress(ctx, probeTask, protocol, address)
+			if failure != nil {
+				if ctx.Err() != nil || failure.Status == report.ExecutionCancelled {
+					return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "mail TLS audit was cancelled during a scoped service probe"}
+				}
+				failures++
+				if failureStatus == "" {
+					failureStatus = failure.Status
+				}
+				failureReasons = append(failureReasons, failure.Reason)
+				continue
+			}
+			successes++
+			result.Assets = append(result.Assets, observed.Assets...)
+			result.Findings = append(result.Findings, observed.Findings...)
+			result.Evidence = append(result.Evidence, observed.Evidence...)
+			result.Relations = append(result.Relations, observed.Relations...)
+			if task.Target.Kind == target.KindDomain && protocol == "smtp" {
+				appendMailMXRelation(&result, task.Target.Host, mailHost.Host, observed)
+			}
+		}
 	}
-	if result.Status == report.ExecutionCompleted && len(result.Evidence) == 0 {
-		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "no explicitly scoped mail address completed the metadata probe"}
+	if len(skippedHostNames) > 0 {
+		failureReasons = append(failureReasons, "out-of-scope MX hosts were not resolved or probed: "+strings.Join(uniqueSorted(skippedHostNames), ", "))
+	}
+	if len(budgetHostNames) > 0 {
+		failureReasons = append(failureReasons, "MX hosts omitted by max_hosts or the per-task MX host limit: "+strings.Join(uniqueSorted(budgetHostNames), ", "))
+	}
+	if len(malformedRecords) > 0 {
+		failureReasons = append(failureReasons, fmt.Sprintf("%d malformed MX record(s) were omitted", len(uniqueSorted(malformedRecords))))
+	}
+	if scopeSkippedAddresses > 0 {
+		failureReasons = append(failureReasons, fmt.Sprintf("%d out-of-scope resolved mail address(es) were not probed", scopeSkippedAddresses))
+	}
+	if budgetSkippedAddresses > 0 {
+		failureReasons = append(failureReasons, fmt.Sprintf("%d authorized mail address(es) were omitted by max_hosts or the per-task address budget", budgetSkippedAddresses))
+	}
+	if successes == 0 {
+		switch {
+		case len(skippedHostNames) > 0 || scopeSkippedAddresses > 0:
+			result.Status = report.ExecutionDeniedScope
+		case len(budgetHostNames) > 0 || budgetSkippedAddresses > 0:
+			result.Status = report.ExecutionPartial
+		case failures > 0:
+			result.Status = failureStatus
+		case len(mailHosts) == 0 && len(malformedRecords) > 0:
+			result.Status = report.ExecutionFailedParse
+		default:
+			result.Status = report.ExecutionFailedStart
+			failureReasons = append(failureReasons, "no authorized mail service address completed the metadata probe")
+		}
+	} else if failures > 0 || scopeSkippedAddresses > 0 || budgetSkippedAddresses > 0 || len(skippedHostNames) > 0 || len(budgetHostNames) > 0 || len(malformedRecords) > 0 {
+		result.Status = report.ExecutionPartial
+	}
+	if len(failureReasons) > 0 {
+		result.Reason = strings.Join(uniqueSorted(failureReasons), "; ")
 	}
 	return result
 }
 
 func probeMailAddress(ctx context.Context, task scanner.Task, protocol string, address netip.Addr) (scanner.ModuleResult, *scanner.ModuleResult) {
+	if err := authorize(task, task.Target.Host, task.Port, scope.ActionActive); err != nil {
+		return scanner.ModuleResult{}, &scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "mail hostname is outside the authorized scope"}
+	}
 	if err := authorize(task, address.String(), task.Port, scope.ActionActive); err != nil {
 		return scanner.ModuleResult{}, &scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "resolved mail address is outside the authorized scope"}
 	}
@@ -533,34 +669,234 @@ func (adapter MailTLSAdapter) protocolFor(port int) (string, bool) {
 	}
 }
 
-func resolveAuthorized(ctx context.Context, resolver AddressResolver, task scanner.Task, port int) ([]netip.Addr, error) {
+type mailHost struct {
+	Host           string
+	HostsRequested int
+}
+
+func (adapter MailTLSAdapter) resolveMailHosts(ctx context.Context, task scanner.Task, protocol string) ([]mailHost, []string, []string, []string, bool, error) {
+	if protocol != "smtp" || task.Target.Kind != target.KindDomain {
+		return []mailHost{{Host: task.Target.Host, HostsRequested: task.HostsRequested}}, nil, nil, nil, false, nil
+	}
+	resolver := adapter.MXResolver
+	if resolver == nil {
+		if compatible, ok := adapter.Resolver.(MXResolver); ok {
+			resolver = compatible
+		} else {
+			resolver = net.DefaultResolver
+		}
+	}
+	records, err := resolver.LookupMX(ctx, task.Target.Host)
+	if err != nil && !isDNSNotFound(err) {
+		return nil, nil, nil, nil, false, err
+	}
+	if isDNSNotFound(err) || len(records) == 0 {
+		return []mailHost{{Host: task.Target.Host, HostsRequested: task.HostsRequested}}, nil, nil, nil, false, nil
+	}
+	type normalizedMX struct {
+		host string
+		pref uint16
+	}
+	normalized := make([]normalizedMX, 0, len(records))
+	invalid := make([]string, 0)
+	nullRecord := false
+	for _, record := range records {
+		if record == nil {
+			invalid = append(invalid, "empty MX record")
+			continue
+		}
+		rawHost := strings.TrimSpace(record.Host)
+		if rawHost == "." {
+			nullRecord = true
+			continue
+		}
+		host := strings.TrimSuffix(strings.ToLower(rawHost), ".")
+		if !validDomain(host) {
+			invalid = append(invalid, rawHost)
+			continue
+		}
+		normalized = append(normalized, normalizedMX{host: host, pref: record.Pref})
+	}
+	if len(normalized) == 0 {
+		if nullRecord && len(invalid) == 0 {
+			return nil, nil, nil, nil, true, nil
+		}
+		return nil, nil, nil, invalid, false, nil
+	}
+	sort.Slice(normalized, func(i, j int) bool {
+		if normalized[i].pref == normalized[j].pref {
+			return normalized[i].host < normalized[j].host
+		}
+		return normalized[i].pref < normalized[j].pref
+	})
+	var targets []mailHost
+	var scopeSkipped, budgetSkipped []string
+	seen := make(map[string]struct{}, len(normalized))
+	extraHosts := 0
+	for _, record := range normalized {
+		if _, exists := seen[record.host]; exists {
+			continue
+		}
+		seen[record.host] = struct{}{}
+		sameAsTarget := strings.EqualFold(record.host, task.Target.Host)
+		hostsRequested := task.HostsRequested
+		if !sameAsTarget {
+			hostsRequested += extraHosts + 1
+		}
+		if len(targets) >= maxMailMXHosts || (!sameAsTarget && hostsRequested > task.AuthorizedScope.Policy.MaxHosts) {
+			budgetSkipped = append(budgetSkipped, record.host)
+			continue
+		}
+		probeTask := task
+		probeTask.Target.Host = record.host
+		probeTask.HostsRequested = hostsRequested
+		if authorize(probeTask, record.host, task.Port, scope.ActionActive) != nil {
+			scopeSkipped = append(scopeSkipped, record.host)
+			continue
+		}
+		if !sameAsTarget {
+			extraHosts++
+		}
+		targets = append(targets, mailHost{Host: record.host, HostsRequested: hostsRequested})
+	}
+	return targets, scopeSkipped, budgetSkipped, invalid, false, nil
+}
+
+func resolveAuthorizedHost(ctx context.Context, resolver AddressResolver, task scanner.Task, port, maxAddresses, additionalAddressHosts int) ([]netip.Addr, int, int, error) {
+	if maxAddresses > maxMailAddresses {
+		maxAddresses = maxMailAddresses
+	}
 	var addresses []netip.Addr
 	if address, err := netip.ParseAddr(task.Target.Host); err == nil {
 		addresses = []netip.Addr{address.Unmap()}
 	} else {
-		addresses, err = resolver.LookupNetIP(ctx, "ip", task.Target.Host)
+		resolved, err := resolver.LookupNetIP(ctx, "ip", task.Target.Host)
 		if err != nil {
-			return nil, err
+			return nil, 0, 0, err
 		}
+		addresses = resolved
 	}
-	unique := make(map[netip.Addr]bool)
-	filtered := make([]netip.Addr, 0, 4)
+	unique := make(map[netip.Addr]struct{}, len(addresses))
+	candidates := make([]netip.Addr, 0, len(addresses))
 	for _, address := range addresses {
-		address = address.Unmap()
-		if !address.IsValid() || unique[address] || authorize(task, address.String(), port, scope.ActionActive) != nil {
+		if !address.IsValid() || address.IsUnspecified() || address.IsMulticast() {
 			continue
 		}
-		unique[address] = true
-		filtered = append(filtered, address)
-		if len(filtered) == 4 {
-			break
+		address = address.Unmap()
+		if _, exists := unique[address]; exists {
+			continue
 		}
+		unique[address] = struct{}{}
+		candidates = append(candidates, address)
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Less(candidates[j]) })
+	filtered := make([]netip.Addr, 0, len(addresses))
+	denied, budgetSkipped := 0, 0
+	for _, address := range candidates {
+		if len(filtered) >= maxAddresses {
+			budgetSkipped++
+			continue
+		}
+		hostsRequested := task.HostsRequested + additionalAddressHosts + len(filtered)
+		if hostsRequested > task.AuthorizedScope.Policy.MaxHosts {
+			budgetSkipped++
+			continue
+		}
+		if authorizeMailWithHosts(task, address.String(), port, scope.ActionActive, hostsRequested) != nil {
+			denied++
+			continue
+		}
+		filtered = append(filtered, address)
 	}
 	sort.Slice(filtered, func(i, j int) bool { return filtered[i].Less(filtered[j]) })
-	if len(filtered) == 0 {
-		return nil, errors.New("DNS answers are not explicitly authorized")
+	return filtered, denied, budgetSkipped, nil
+}
+
+func authorizeMailWithHosts(task scanner.Task, host string, port int, action scope.Action, hostsRequested int) error {
+	return task.AuthorizedScope.Authorize(scope.Request{
+		Host: host, Port: port, Action: action, Category: task.Category, Method: task.Method,
+		Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: hostsRequested, At: time.Now(),
+	})
+}
+
+func waitForMailProbe(ctx context.Context, pacer MailProbePacer, rate int) error {
+	if pacer != nil {
+		return pacer.Wait(ctx)
 	}
-	return filtered, nil
+	if rate < 1 {
+		rate = 1
+	}
+	interval := time.Second / time.Duration(rate)
+	if interval < time.Millisecond {
+		interval = time.Millisecond
+	}
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return ctx.Err()
+	}
+}
+
+func appendMailMXRelation(result *scanner.ModuleResult, domain, mxHost string, observed scanner.ModuleResult) {
+	domainID := stableID("domain", domain)
+	for _, asset := range observed.Assets {
+		if asset.Type != "host" || asset.Name != mxHost {
+			continue
+		}
+		found := false
+		for index := range result.Assets {
+			if result.Assets[index].ID == domainID {
+				result.Assets[index].EvidenceIDs = uniqueSorted(append(result.Assets[index].EvidenceIDs, asset.EvidenceIDs...))
+				found = true
+				break
+			}
+		}
+		if !found {
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: domain, Address: domain, Source: "penta-mail", Confidence: 0.99, EvidenceIDs: append([]string(nil), asset.EvidenceIDs...)})
+		}
+		for _, evidenceID := range asset.EvidenceIDs {
+			relation := report.Relation{
+				ID:     stableID("relation", domainID+"|"+asset.ID+"|MX|"+evidenceID),
+				FromID: domainID, ToID: asset.ID, Type: report.RelationConnectsTo, Source: "penta-mail",
+				Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			}
+			duplicate := false
+			for _, existing := range result.Relations {
+				if existing.ID == relation.ID {
+					duplicate = true
+					break
+				}
+			}
+			if !duplicate {
+				result.Relations = append(result.Relations, relation)
+			}
+		}
+	}
+}
+
+func marshalMailJSON(value any) string {
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return "{}"
+	}
+	var decoded any
+	if json.Unmarshal(encoded, &decoded) == nil {
+		if object, ok := decoded.(map[string]any); ok {
+			decoded = security.RedactMap(object)
+		}
+		if safe, marshalErr := json.Marshal(decoded); marshalErr == nil {
+			return string(safe)
+		}
+	}
+	return security.Redact(string(encoded))
+}
+
+func digestMail(value string) string {
+	digest := sha256.Sum256([]byte(value))
+	return hex.EncodeToString(digest[:])
 }
 
 func classifyNetworkError(ctx context.Context, action string, err error) scanner.ModuleResult {

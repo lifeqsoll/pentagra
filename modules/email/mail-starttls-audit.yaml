@@ -1,6 +1,6 @@
 id: mail-starttls-audit
 version: 0.1.0
-description: Read SMTP, IMAP, and POP3 greetings and TLS metadata on explicitly scoped standard service ports without authentication.
+description: Read SMTP, IMAP, and POP3 greetings and TLS metadata without authentication; route SMTP through MX hosts only when each hostname and resolved address is in scope.
 status: implemented
 dependencies: []
 applicable_profiles: [mail-security]
@@ -8,7 +8,7 @@ required_tools: []
 permissions: [network:connect]
 risk_level: low
 activity: active
-timeout: 8s
+timeout: 30s
 rate_limit: 1
 input_schema:
   type: object

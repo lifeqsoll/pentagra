@@ -10,7 +10,7 @@ These eight modules currently have adapters registered in the planner/orchestrat
 |---|---|
 | `dns-inventory` | Structured DNS record collection through the Tool Manager-backed `dnsx` adapter. |
 | `email-dns-audit` | Built-in MX, SPF, and DMARC metadata checks. |
-| `mail-starttls-audit` | Built-in unauthenticated mail greeting and TLS metadata checks. |
+| `mail-starttls-audit` | SMTP checks follow MX records (or implicit-MX fallback when no MX exists); IMAP/POP3 use the explicitly supplied host. Each MX name and resolved address is scope-checked before a paced, unauthenticated metadata probe. |
 | `passive-subdomain-discovery` | Passive subdomain collection through `subfinder`. |
 | `tls-audit` | One scoped TLS handshake and certificate metadata check per task. |
 | `http-analysis` | Scoped HTTP metadata and fixed-path checks through `httpx`. |
@@ -45,7 +45,7 @@ The profiles `mail-security`, `passive-attack-surface`, and `network-service-aud
 - Nmap performs TCP connect and service/version identification on selected scoped ports. The adapter does not run NSE scripts, OS detection, or host-discovery expansion.
 - The TLS adapter records one negotiated protocol and cipher per connection. It does not enumerate every protocol version or cipher suite supported by a server.
 - `deep` raises Nmap version intensity. The Nuclei adapter uses the same pinned template set in `standard` and `deep`.
-- Mail DNS collection records MX hosts, but the current mail transport adapter resolves the supplied target's A/AAAA records. It does not yet use MX targets for SMTP checks.
+- Mail transport checks cap MX expansion at four hosts and four resolved addresses per task. SMTP checks do not submit mail or authenticate. Every expanded MX name and each resolved address must independently be in scope; excluded destinations are reported and not probed.
 - The module and profile catalog describes intended functionality; `penta modules list` does not currently show whether an adapter is registered for planner execution.
 - `compare` and `update` are unavailable commands. No differential scan or plugin workflow is implemented.
 

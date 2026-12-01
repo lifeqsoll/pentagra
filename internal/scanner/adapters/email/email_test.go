@@ -178,7 +178,11 @@ func TestMailTLSAdapterNegotiatesSMTPStartTLSWithoutCredentials(t *testing.T) {
 	task := mailTask(port)
 	task.Target = target.Target{Kind: target.KindDomain, Host: "mail.example.test"}
 	task.AuthorizedScope.Targets = scope.Targets{Domains: []string{"mail.example.test"}, IPs: []string{"127.0.0.1"}}
-	result := (MailTLSAdapter{Resolver: fakeAddressResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, PortProtocols: map[int]string{port: "smtp"}}).Run(context.Background(), task)
+	result := (MailTLSAdapter{
+		Resolver:      fakeAddressResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}},
+		MXResolver:    &staticMXResolver{records: []*net.MX{{Host: "mail.example.test."}}},
+		PortProtocols: map[int]string{port: "smtp"},
+	}).Run(context.Background(), task)
 	select {
 	case err := <-serverErr:
 		if err != nil {
@@ -273,12 +277,314 @@ func TestMailTLSAdapterRejectsOutOfScopePortBeforeDial(t *testing.T) {
 	}
 }
 
+func TestMailTLSAdapterRoutesSMTPThroughAuthorizedMXHosts(t *testing.T) {
+	port, serverErrors := startSMTPNoTLSFixture(t, 2)
+	task := mxMailTask(port, 3, "mail.example.test", "mx1.mail.example.test", "mx2.mail.example.test")
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{
+		"mx1.mail.example.test": {netip.MustParseAddr("127.0.0.1")},
+		"mx2.mail.example.test": {netip.MustParseAddr("127.0.0.1")},
+	}}
+	mx := &staticMXResolver{records: []*net.MX{{Host: "mx2.mail.example.test.", Pref: 20}, {Host: "mx1.mail.example.test.", Pref: 10}}}
+	pacer := &recordingMailPacer{}
+	adapter := MailTLSAdapter{Resolver: addresses, MXResolver: mx, Pacer: pacer, PortProtocols: map[int]string{port: "smtp"}}
+	result := adapter.Run(context.Background(), task)
+	for index := 0; index < 2; index++ {
+		if err := <-serverErrors; err != nil {
+			t.Fatalf("SMTP MX fixture: %v; result=%#v", err, result)
+		}
+	}
+	if result.Status != report.ExecutionCompleted || len(result.Evidence) != 2 {
+		t.Fatalf("SMTP MX route result = %#v, want both authorized MX services audited", result)
+	}
+	if strings.Join(addresses.queries, ",") != "mx1.mail.example.test,mx2.mail.example.test" {
+		t.Fatalf("resolved hosts = %v, want MX preference order", addresses.queries)
+	}
+	if pacer.calls != 2 {
+		t.Fatalf("pacer called %d times, want once before each MX service probe", pacer.calls)
+	}
+	var domainAsset bool
+	connections := 0
+	for _, asset := range result.Assets {
+		if asset.Type == "domain" && asset.Name == "mail.example.test" && len(asset.EvidenceIDs) > 0 {
+			domainAsset = true
+		}
+	}
+	for _, relation := range result.Relations {
+		if relation.Type == report.RelationConnectsTo && relation.FromID != "" && relation.ToID != "" && len(relation.EvidenceIDs) > 0 {
+			connections++
+		}
+	}
+	if !domainAsset || connections != 2 {
+		t.Fatalf("MX graph links missing: domain asset=%t connects_to=%d; result=%#v", domainAsset, connections, result)
+	}
+}
+
+func TestMailTLSAdapterSkipsOutOfScopeMXBeforeAddressResolution(t *testing.T) {
+	port, _ := startSMTPNoTLSFixture(t, 1)
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{"mx.outside.test": {netip.MustParseAddr("127.0.0.1")}}}
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{records: []*net.MX{{Host: "mx.outside.test."}}},
+		Pacer: immediateMailPacer{}, PortProtocols: map[int]string{port: "smtp"},
+	}
+	task := mxMailTask(port, 4, "mail.example.test")
+	result := adapter.Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || !strings.Contains(result.Reason, "mx.outside.test") {
+		t.Fatalf("out-of-scope MX result = %s / %q, want explicit scope skip", result.Status, result.Reason)
+	}
+	if len(addresses.queries) != 0 {
+		t.Fatalf("address lookup ran for out-of-scope MX host: %v", addresses.queries)
+	}
+}
+
+func TestMailTLSAdapterFiltersOutOfScopeIPBeforeAddressBudget(t *testing.T) {
+	port, serverErrors := startSMTPNoTLSFixture(t, 1)
+	task := mxMailTask(port, 2, "mail.example.test", "mx1.mail.example.test")
+	task.AuthorizedScope.Targets.IPs = []string{"127.0.0.1"}
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{
+		"mx1.mail.example.test": {netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("127.0.0.1")},
+	}}
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{records: []*net.MX{{Host: "mx1.mail.example.test."}}},
+		Pacer: immediateMailPacer{}, PortProtocols: map[int]string{port: "smtp"},
+	}
+	result := adapter.Run(context.Background(), task)
+	if err := <-serverErrors; err != nil {
+		t.Fatalf("in-scope SMTP address was not probed: %v; result=%#v", err, result)
+	}
+	if result.Status != report.ExecutionPartial || strings.Contains(fmt.Sprint(result.Evidence), "10.0.0.1") {
+		t.Fatalf("out-of-scope address outcome = %#v, want partial without retaining the excluded IP", result)
+	}
+}
+
+func TestMailTLSAdapterCountsAdditionalAuthorizedIPsAgainstHostBudget(t *testing.T) {
+	port, serverErrors := startSMTPNoTLSFixture(t, 1)
+	task := mxMailTask(port, 2, "mail.example.test", "mx1.mail.example.test")
+	task.AuthorizedScope.Targets.IPs = nil
+	task.AuthorizedScope.Targets.CIDRs = []string{"127.0.0.0/8"}
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{
+		"mx1.mail.example.test": {netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")},
+	}}
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{records: []*net.MX{{Host: "mx1.mail.example.test."}}}, Pacer: immediateMailPacer{},
+		PortProtocols: map[int]string{port: "smtp"},
+	}
+	result := adapter.Run(context.Background(), task)
+	if err := <-serverErrors; err != nil {
+		t.Fatalf("first in-scope SMTP address was not probed: %v; result=%#v", err, result)
+	}
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "max_hosts") || !strings.Contains(result.Reason, "1 authorized mail address") {
+		t.Fatalf("additional address outcome = %s / %q, want max_hosts partial status", result.Status, result.Reason)
+	}
+}
+
+func TestMailTLSAdapterUsesImplicitMXFallbackWhenNoMXExists(t *testing.T) {
+	port, serverErrors := startSMTPNoTLSFixture(t, 1)
+	task := mxMailTask(port, 1, "mail.example.test")
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{"mail.example.test": {netip.MustParseAddr("127.0.0.1")}}}
+	mx := &staticMXResolver{}
+	adapter := MailTLSAdapter{Resolver: addresses, MXResolver: mx, Pacer: immediateMailPacer{}, PortProtocols: map[int]string{port: "smtp"}}
+	result := adapter.Run(context.Background(), task)
+	if err := <-serverErrors; err != nil {
+		t.Fatalf("implicit-MX SMTP fixture: %v; result=%#v", err, result)
+	}
+	if result.Status != report.ExecutionCompleted || strings.Join(addresses.queries, ",") != "mail.example.test" || len(mx.queries) != 1 {
+		t.Fatalf("implicit-MX fallback result = %#v; address queries=%v MX queries=%v", result, addresses.queries, mx.queries)
+	}
+}
+
+func TestMailTLSAdapterReportsMXHostBudgetExhaustion(t *testing.T) {
+	port, _ := startSMTPNoTLSFixture(t, 1)
+	addresses := &recordingAddressResolver{}
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{records: []*net.MX{{Host: "mx1.mail.example.test."}}},
+		Pacer: immediateMailPacer{}, PortProtocols: map[int]string{port: "smtp"},
+	}
+	task := mxMailTask(port, 1, "mail.example.test", "mx1.mail.example.test")
+	result := adapter.Run(context.Background(), task)
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "max_hosts") || !strings.Contains(result.Reason, "mx1.mail.example.test") {
+		t.Fatalf("MX host budget result = %s / %q, want explicit partial skip", result.Status, result.Reason)
+	}
+	if len(addresses.queries) != 0 {
+		t.Fatalf("address lookup ran after MX host budget exhaustion: %v", addresses.queries)
+	}
+}
+
+func TestMailTLSAdapterDoesNotUseImplicitMXForNullMX(t *testing.T) {
+	port := freeLoopbackPort(t)
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{"mail.example.test": {netip.MustParseAddr("127.0.0.1")}}}
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{records: []*net.MX{{Host: "."}}},
+		Pacer: immediateMailPacer{}, PortProtocols: map[int]string{port: "smtp"},
+	}
+	result := adapter.Run(context.Background(), mxMailTask(port, 1, "mail.example.test"))
+	if result.Status != report.ExecutionCompleted || !strings.Contains(result.Reason, "Null MX") || len(addresses.queries) != 0 {
+		t.Fatalf("Null MX was incorrectly treated as implicit MX: result=%#v address queries=%v", result, addresses.queries)
+	}
+}
+
+func TestMailTLSAdapterKeepsIMAPOnExplicitHostWithoutMXLookup(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	serverErr := make(chan error, 1)
+	go func() {
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			serverErr <- acceptErr
+			return
+		}
+		defer connection.Close()
+		reader := bufio.NewReader(connection)
+		if _, writeErr := fmt.Fprint(connection, "* OK IMAP ready\r\n"); writeErr != nil {
+			serverErr <- writeErr
+			return
+		}
+		if _, readErr := reader.ReadString('\n'); readErr != nil {
+			serverErr <- readErr
+			return
+		}
+		_, writeErr := fmt.Fprint(connection, "* CAPABILITY IMAP4rev1\r\nA01 OK CAPABILITY complete\r\n")
+		serverErr <- writeErr
+	}()
+	mx := &staticMXResolver{}
+	task := mailTask(port)
+	task.AuthorizedScope = mailScope(port)
+	result := (MailTLSAdapter{MXResolver: mx, PortProtocols: map[int]string{port: "imap"}, Pacer: immediateMailPacer{}}).Run(context.Background(), task)
+	if err := <-serverErr; err != nil {
+		t.Fatalf("IMAP fixture: %v; result=%#v", err, result)
+	}
+	if result.Status != report.ExecutionCompleted || len(mx.queries) != 0 || len(result.Evidence) != 1 {
+		t.Fatalf("IMAP explicit-host audit = %#v, MX lookups=%v", result, mx.queries)
+	}
+}
+
+func TestMailTLSAdapterCancellationDuringPacingStopsBeforeDial(t *testing.T) {
+	port, _ := startSMTPNoTLSFixture(t, 1)
+	task := mxMailTask(port, 2, "mail.example.test")
+	task.AuthorizedScope.Targets.IPs = []string{"127.0.0.1"}
+	addresses := &recordingAddressResolver{byHost: map[string][]netip.Addr{"mail.example.test": {netip.MustParseAddr("127.0.0.1")}}}
+	ctx, cancel := context.WithCancel(context.Background())
+	adapter := MailTLSAdapter{
+		Resolver: addresses, MXResolver: &staticMXResolver{}, Pacer: cancelingMailPacer{cancel: cancel},
+		PortProtocols: map[int]string{port: "smtp"},
+	}
+	result := adapter.Run(ctx, task)
+	if result.Status != report.ExecutionCancelled {
+		t.Fatalf("cancelled SMTP audit status = %s, want cancelled", result.Status)
+	}
+}
+
 func mailTask(port int) scanner.Task {
 	return scanner.Task{
 		ModuleID: "mail-starttls-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}, Port: port,
 		Action: scope.ActionActive, Category: "email", Method: "MAIL_STARTTLS_METADATA",
 		Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: 3 * time.Second, AuthorizedScope: mailScope(port),
 	}
+}
+
+func mxMailTask(port, maxHosts int, domains ...string) scanner.Task {
+	task := mailTask(port)
+	task.Target = target.Target{Kind: target.KindDomain, Host: "mail.example.test"}
+	task.HostsRequested = 1
+	task.AuthorizedScope.Targets = scope.Targets{Domains: append([]string(nil), domains...), IPs: []string{"127.0.0.1"}}
+	task.AuthorizedScope.Policy.MaxHosts = maxHosts
+	task.AuthorizedScope.Policy.MaxRate = 1000
+	task.Rate = 1000
+	return task
+}
+
+type staticMXResolver struct {
+	records []*net.MX
+	err     error
+	queries []string
+}
+
+func (resolver *staticMXResolver) LookupMX(_ context.Context, host string) ([]*net.MX, error) {
+	resolver.queries = append(resolver.queries, host)
+	return resolver.records, resolver.err
+}
+
+type recordingAddressResolver struct {
+	byHost  map[string][]netip.Addr
+	queries []string
+	err     error
+}
+
+func (resolver *recordingAddressResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	resolver.queries = append(resolver.queries, host)
+	if resolver.err != nil {
+		return nil, resolver.err
+	}
+	return resolver.byHost[host], nil
+}
+
+type immediateMailPacer struct{}
+
+func (immediateMailPacer) Wait(ctx context.Context) error { return ctx.Err() }
+
+type recordingMailPacer struct{ calls int }
+
+func (pacer *recordingMailPacer) Wait(ctx context.Context) error {
+	pacer.calls++
+	return ctx.Err()
+}
+
+type cancelingMailPacer struct{ cancel context.CancelFunc }
+
+func (pacer cancelingMailPacer) Wait(ctx context.Context) error {
+	pacer.cancel()
+	return ctx.Err()
+}
+
+func startSMTPNoTLSFixture(t *testing.T, expectedConnections int) (int, <-chan error) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	results := make(chan error, expectedConnections)
+	go func() {
+		for index := 0; index < expectedConnections; index++ {
+			connection, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				results <- acceptErr
+				return
+			}
+			_ = connection.SetDeadline(time.Now().Add(3 * time.Second))
+			reader := bufio.NewReader(connection)
+			if _, writeErr := fmt.Fprint(connection, "220 mail.example.test ESMTP\r\n"); writeErr != nil {
+				_ = connection.Close()
+				results <- writeErr
+				return
+			}
+			if _, readErr := reader.ReadString('\n'); readErr != nil {
+				_ = connection.Close()
+				results <- readErr
+				return
+			}
+			_, writeErr := fmt.Fprint(connection, "250-mail.example.test\r\n250 OK\r\n")
+			_ = connection.Close()
+			results <- writeErr
+		}
+	}()
+	return listener.Addr().(*net.TCPAddr).Port, results
+}
+
+func freeLoopbackPort(t *testing.T) int {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return port
 }
 
 func mailDNSTask() scanner.Task {
