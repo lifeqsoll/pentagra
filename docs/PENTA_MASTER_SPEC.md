@@ -4,7 +4,7 @@
 **Executable and command:** `penta`
 **Primary use:** Authorized infrastructure auditing, evidence management, and graph-ready asset inventory.
 
-This is the maintained product specification. Product Markdown is written in English. Agent plans and temporary work remain in ignored `.work/` and are excluded from commits.
+This is the maintained product specification. Product documentation is written in English.
 
 ## Product objective
 
@@ -101,6 +101,6 @@ Sensitive values must not be persisted. Configuration audits may record that a s
 
 ## Local artifacts and known gaps
 
-The SQLite database, reports, managed tools, build caches, temporary files, and Linux artifacts are stored inside the workspace by default. `.work/`, `.superpowers/`, dependency caches, and generated local plans are ignored.
+The SQLite database, reports, managed tools, build caches, temporary files, and Linux artifacts are stored inside the workspace by default.
 
 Every built-in module marked `implemented` currently has a planner/orchestrator adapter. `penta modules list` displays catalog state, adapter availability, and required external-tool status separately; a missing adapter fails preflight before a scan record is created. See [Current Execution Coverage](CAPABILITIES.md) for exact adapter behavior and limits. Windows/Active Directory, cloud, wireless, and additional database coverage is not implemented. Plugin and differential workflows are unavailable; `compare` and `update` are not functional commands.

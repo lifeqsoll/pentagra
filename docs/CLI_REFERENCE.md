@@ -69,9 +69,9 @@ penta scan --profile network-service-audit --target AUTHORIZED_IP \
   --scope SCOPE.yaml --ack-authorized --json
 ```
 
-The mail profile audits MX, SPF, and DMARC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. It does not authenticate or submit mail.
+The mail profile audits MX, SPF, and DMARC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail.
 
-Supported presets are `passive`, `standard`, and `deep`. Presets change the selected modules and applicable tool parameters. Scope policy remains authoritative in every preset. Nmap uses TCP connect and service/version detection; its adapter does not enable NSE scripts or OS detection.
+Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `deep` raises Nmap service-detection intensity and includes additional pinned medium-severity Nuclei HEAD templates; `standard` uses info/low Nuclei templates. Scope policy remains authoritative in every preset. Nmap uses TCP connect and service/version detection; its adapter does not enable NSE scripts or OS detection.
 
 ### Execution path and adapter coverage
 
@@ -79,7 +79,7 @@ Every profile, including a single-target scan, runs through the planner and orch
 
 All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
-PostgreSQL, Proxy/VPN, web, email, network, and local inventory profiles all create resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
+Every scan profile creates resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
 
 | Option | Meaning |
 |---|---|
@@ -96,6 +96,7 @@ PostgreSQL, Proxy/VPN, web, email, network, and local inventory profiles all cre
 | `--dry-run` | Validate and print the plan without running modules. |
 | `--scope PATH` | Load the explicit YAML authorization scope. |
 | `--ack-authorized` | Confirm authorization for the listed target. |
+| `--local` | Run a supported local read-only profile against the local host. |
 | `--json` | Write a structured JSON report to stdout. |
 | `--output PATH` | Save a private report inside the workspace; existing files are not overwritten. |
 

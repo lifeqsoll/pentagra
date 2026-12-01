@@ -21,7 +21,7 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 - `internal/scope` validates policy documents and authorizes each planned operation.
 - `internal/modules` and `internal/profiles` load strict embedded YAML registries.
 - `internal/scanner` builds plans, schedules dependency-aware tasks, applies execution limits, and persists task results.
-- `internal/scanner/adapters` contains structured Nmap, DNS, HTTP, Nuclei, TLS, and mail adapters.
+- `internal/scanner/adapters` contains structured DNS, email, HTTP, Nmap, Nuclei, PostgreSQL, Proxy/VPN, TLS, and local inventory adapters.
 - `internal/scanner/process` resolves registered executables through the Tool Manager and runs argument vectors with bounded output, contexts, timeouts, and sanitized statuses.
 - `internal/audit` implements PostgreSQL protocol/catalog checks and allowlisted local Linux inventory.
 - `internal/report` validates and serializes evidence-backed findings and graph relations.
@@ -42,4 +42,4 @@ The stable relation vocabulary includes `EXPOSES`, `RUNS`, `CONNECTS_TO`, `RESOL
 
 ## Workspace data
 
-The scan database is stored at `.local/share/penta/penta.db` inside the workspace. Build and Go caches, temporary files, managed tools, and reports also stay inside the workspace by default. The `scripts/go.sh` wrapper is for development; the built application is a native Go executable. Local plans and scratch notes are stored under ignored `.work/` and excluded from product documentation.
+The scan database is stored at `.local/share/penta/penta.db` inside the workspace. Build and Go caches, temporary files, managed tools, and reports also stay inside the workspace by default. The `scripts/go.sh` wrapper is for development; the built application is a native Go executable.

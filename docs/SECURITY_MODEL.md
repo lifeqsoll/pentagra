@@ -18,6 +18,8 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - Nmap is invoked through the Tool Manager using TCP connect and service/version detection with XML output. Its current adapter does not invoke NSE scripts or OS detection.
 - DNS, HTTP, and Nuclei adapters prefer machine-readable output. Missing or unverified tools, timeouts, launch errors, non-zero exits, and parse failures remain explicit module outcomes.
 - Mail DNS checks query the scoped domain's MX, TXT, and `_dmarc` owners. Mail transport checks read greetings/capabilities and negotiate STARTTLS/STLS without authentication or message submission.
+- SMTP transport checks follow MX priority and require each expanded MX hostname and resolved address to be in scope. Expansion and connection counts are bounded; IMAP and POP3 use the supplied host.
+- Nuclei uses the workspace-pinned PENTAGRA HEAD template set, disables updates and external callbacks, and does not follow redirects automatically.
 
 ## PostgreSQL
 
@@ -45,7 +47,6 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - External executables are resolved only through the embedded Tool Manager catalog. Adapters pass argument vectors directly; they do not construct shell commands or hardcode executable paths.
 - Tool checks and scanner processes have timeouts and output limits. Scans do not install or update tools automatically.
 - SQLite stores scan checkpoints and graph-ready entities. Resume revalidates current scope and upserts stable scan-scoped IDs.
-- Agent plans and scratch work are stored outside product docs under ignored `.work/`.
 
 ## Known limits
 
