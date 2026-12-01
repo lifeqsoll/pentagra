@@ -591,3 +591,115 @@ tools:
     estimated_size_bytes: 52428800
     project_url: https://www.aircrack-ng.org/
     warning: PENTA does not run capture, injection, or credential-recovery actions.
+
+  - id: systemctl
+    name: systemctl
+    category: system
+    description: Native systemd service inventory command used by local read-only audits.
+    executable: systemctl
+    version_args: [--version]
+    version_marker: systemd
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://systemd.io/
+
+  - id: nft
+    name: nft
+    category: system
+    description: Native nftables status command used by local read-only audits.
+    executable: nft
+    version_args: [--version]
+    version_marker: nftables
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://www.netfilter.org/projects/nftables/
+
+  - id: iptables-save
+    name: iptables-save
+    category: system
+    description: Native IPv4 firewall inventory command used by local read-only audits.
+    executable: iptables-save
+    version_args: [--version]
+    version_marker: iptables
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://www.netfilter.org/projects/iptables/
+
+  - id: ip6tables-save
+    name: ip6tables-save
+    category: system
+    description: Native IPv6 firewall inventory command used by local read-only audits.
+    executable: ip6tables-save
+    version_args: [--version]
+    version_marker: iptables
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://www.netfilter.org/projects/iptables/
+
+  - id: ufw
+    name: ufw
+    category: system
+    description: Native UFW status command used by local read-only audits.
+    executable: ufw
+    version_args: [--version]
+    version_marker: ufw
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://launchpad.net/ufw
+
+  - id: firewall-cmd
+    name: firewall-cmd
+    category: system
+    description: Native firewalld status command used by local read-only audits.
+    executable: firewall-cmd
+    version_args: [--version]
+    version_marker: ""
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://firewalld.org/
+
+  - id: docker
+    name: Docker CLI
+    category: system
+    description: Native Docker inventory command used by local read-only audits.
+    executable: docker
+    version_args: [--version]
+    version_marker: Docker
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://www.docker.com/
+
+  - id: podman
+    name: Podman
+    category: system
+    description: Native Podman inventory command used by local read-only audits.
+    executable: podman
+    version_args: [--version]
+    version_marker: podman
+    supported_os: [linux]
+    supported_arch: [amd64, arm64, 386, arm]
+    presets: [full]
+    profiles: [linux]
+    estimated_size_bytes: 1
+    project_url: https://podman.io/

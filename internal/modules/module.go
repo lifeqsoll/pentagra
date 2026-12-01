@@ -20,6 +20,13 @@ const (
 	ActivityActive  Activity = "active"
 )
 
+type TargetKind string
+
+const (
+	TargetKindNetwork TargetKind = "network"
+	TargetKindLocal   TargetKind = "local"
+)
+
 type RiskLevel string
 
 const (
@@ -48,6 +55,7 @@ type Module struct {
 	Status             Status         `yaml:"status"`
 	Dependencies       []string       `yaml:"dependencies"`
 	ApplicableProfiles []string       `yaml:"applicable_profiles"`
+	TargetKinds        []TargetKind   `yaml:"target_kinds"`
 	RequiredTools      []string       `yaml:"required_tools"`
 	Permissions        []string       `yaml:"permissions"`
 	RiskLevel          RiskLevel      `yaml:"risk_level"`
@@ -61,6 +69,7 @@ type Module struct {
 func cloneModule(module Module) Module {
 	module.Dependencies = append([]string(nil), module.Dependencies...)
 	module.ApplicableProfiles = append([]string(nil), module.ApplicableProfiles...)
+	module.TargetKinds = append([]TargetKind(nil), module.TargetKinds...)
 	module.RequiredTools = append([]string(nil), module.RequiredTools...)
 	module.Permissions = append([]string(nil), module.Permissions...)
 	module.InputSchema = cloneMap(module.InputSchema)

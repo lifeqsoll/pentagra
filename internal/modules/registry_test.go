@@ -2,6 +2,7 @@ package modules
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -54,6 +55,21 @@ func TestModuleResolveRejectsCycle(t *testing.T) {
 	}
 	if _, err := registry.Resolve([]string{"module-a"}); err == nil {
 		t.Fatal("Resolve() accepted a dependency cycle")
+	}
+}
+
+func TestModuleTargetKindsAreValidated(t *testing.T) {
+	valid := moduleYAML("local-probe", "passive", "", "low") + "target_kinds: [local]\n"
+	registry, err := LoadFS(fstest.MapFS{"local.yaml": {Data: []byte(valid)}})
+	if err != nil {
+		t.Fatalf("LoadFS() rejected supported target_kinds: %v", err)
+	}
+	if _, ok := registry.Get("local-probe"); !ok {
+		t.Fatal("local-probe was not registered")
+	}
+	invalid := strings.Replace(valid, "target_kinds: [local]", "target_kinds: [remote]", 1)
+	if _, err := LoadFS(fstest.MapFS{"local.yaml": {Data: []byte(invalid)}}); err == nil || !strings.Contains(err.Error(), "target_kinds") {
+		t.Fatalf("LoadFS() invalid target kind error = %v, want target_kinds validation error", err)
 	}
 }
 

@@ -81,6 +81,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 			if module.Status != modules.StatusImplemented {
 				return Plan{}, fmt.Errorf("module %q is not implemented", id)
 			}
+			if !supportsAnySelectedTarget(module, selectedTargets) {
+				return Plan{}, fmt.Errorf("module %q target kind does not match selected targets", id)
+			}
 			if preset == "passive" && module.Activity != modules.ActivityPassive {
 				return Plan{}, fmt.Errorf("active module %q cannot run with the passive preset", id)
 			}
@@ -116,6 +119,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 		}
 		moduleList = append(moduleList, module)
 	}
+	if err := validateTargetDependencies(moduleList, selectedTargets, registry); err != nil {
+		return Plan{}, err
+	}
 
 	plan := Plan{
 		ProfileID: profileID, Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
@@ -130,6 +136,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 		}
 		category, method := categoryAndMethod(module)
 		for _, endpoint := range selectedTargets {
+			if !supportsTargetKind(module, endpoint.Kind) {
+				continue
+			}
 			ports := portsFor(action, endpoint, authorized.Policy.AllowedPorts)
 			if (action == scope.ActionActive || action == scope.ActionAuthenticated) && len(selectedPorts) > 0 {
 				ports = selectedPorts
@@ -169,8 +178,50 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 			}
 		}
 	}
+	if len(plan.Tasks) == 0 {
+		return Plan{}, fmt.Errorf("profile %q has no modules for the selected target kind", profileID)
+	}
 	attachTaskDependencies(plan.Tasks, moduleList)
 	return plan, nil
+}
+
+func supportsAnySelectedTarget(module modules.Module, targets []target.Target) bool {
+	for _, endpoint := range targets {
+		if supportsTargetKind(module, endpoint.Kind) {
+			return true
+		}
+	}
+	return false
+}
+
+func supportsTargetKind(module modules.Module, kind target.Kind) bool {
+	wanted := modules.TargetKindNetwork
+	if kind == target.KindLocal {
+		wanted = modules.TargetKindLocal
+	}
+	for _, allowed := range module.TargetKinds {
+		if allowed == wanted {
+			return true
+		}
+	}
+	return false
+}
+
+func validateTargetDependencies(moduleList []modules.Module, targets []target.Target, registry *modules.Registry) error {
+	for _, module := range moduleList {
+		for _, endpoint := range targets {
+			if !supportsTargetKind(module, endpoint.Kind) {
+				continue
+			}
+			for _, dependencyID := range module.Dependencies {
+				dependency, ok := registry.Get(dependencyID)
+				if !ok || !supportsTargetKind(dependency, endpoint.Kind) {
+					return fmt.Errorf("module %q dependency %q does not support target kind %q", module.ID, dependencyID, endpoint.Kind)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func normalizeRequestedPorts(ports []int) ([]int, error) {

@@ -431,6 +431,36 @@ func TestOrchestratedLocalModeCreatesLocalTargetWithoutNetworkInput(t *testing.T
 	}
 }
 
+func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
+	var collected []scanner.Task
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			adapter := scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+				collected = append(collected, task)
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})
+			return map[string]scanner.Adapter{"linux-inventory": adapter, "network-inventory": adapter}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command.SetArgs([]string{"--profile", "linux-vps", "--local", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("default local profile planner run: %v", err)
+	}
+	if len(collected) != 2 {
+		t.Fatalf("default local profile dispatched %d tasks, want linux and network modules: %#v", len(collected), collected)
+	}
+	for _, task := range collected {
+		if task.Target.Kind != target.KindLocal || task.Target.Host != "local" {
+			t.Errorf("adapter received non-local target: %#v", task.Target)
+		}
+	}
+}
+
 func TestOrchestratedLocalModeRejectsRemoteTargetBeforeAdapter(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)

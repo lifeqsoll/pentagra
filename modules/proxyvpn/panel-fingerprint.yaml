@@ -4,6 +4,7 @@ description: Classify self-reported panel candidates only from allowlisted root 
 status: implemented
 dependencies: [http-analysis]
 applicable_profiles: [proxy-vpn]
+target_kinds: [network]
 required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low

@@ -122,6 +122,9 @@ func decodeModule(data []byte) (Module, error) {
 	if err := decoder.Decode(&module); err != nil {
 		return Module{}, err
 	}
+	if len(module.TargetKinds) == 0 {
+		module.TargetKinds = []TargetKind{TargetKindNetwork}
+	}
 	var extra any
 	if err := decoder.Decode(&extra); err != io.EOF {
 		if err == nil {
@@ -165,6 +168,19 @@ func validateModule(module Module) error {
 	}
 	if err := validateIdentifiers("applicable_profiles", module.ApplicableProfiles); err != nil {
 		return err
+	}
+	if len(module.TargetKinds) == 0 {
+		return fmt.Errorf("target_kinds are required")
+	}
+	seenTargetKinds := make(map[TargetKind]struct{}, len(module.TargetKinds))
+	for _, kind := range module.TargetKinds {
+		if kind != TargetKindNetwork && kind != TargetKindLocal {
+			return fmt.Errorf("target_kinds must contain only network or local")
+		}
+		if _, exists := seenTargetKinds[kind]; exists {
+			return fmt.Errorf("target_kinds must not contain duplicates")
+		}
+		seenTargetKinds[kind] = struct{}{}
 	}
 	if err := validateStrings("required_tools", module.RequiredTools); err != nil {
 		return err

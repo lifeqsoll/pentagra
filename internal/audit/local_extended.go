@@ -41,6 +41,8 @@ var (
 		"etc/sing-box/config.json": {}, "etc/hysteria/config.yaml": {},
 		"etc/wireguard/wg0.conf": {}, "etc/ufw/ufw.conf": {}, "etc/nftables.conf": {},
 		"etc/firewalld/firewalld.conf": {}, "etc/pgsql/postgresql.conf": {},
+		"etc/openvpn/server.conf": {}, "etc/strongswan.conf": {}, "etc/ipsec.conf": {},
+		"etc/ipsec.secrets": {},
 	}
 )
 
@@ -127,8 +129,52 @@ func collectLinuxExtended(ctx context.Context, source fs.FS, commands LocalComma
 	collectFirewalls(ctx, commands, snapshot)
 	collectContainers(ctx, commands, snapshot)
 	collectKubernetesPresence(source, snapshot)
-	collectAllowlistedConfigs(source, snapshot)
+	if err := collectAllowlistedConfigs(ctx, source, snapshot); err != nil {
+		return err
+	}
 	collectPostgresLocal(ctx, source, home, snapshot)
+	return ctx.Err()
+}
+
+type localExtendedOptions struct {
+	processes  bool
+	systemd    bool
+	firewalls  bool
+	containers bool
+	kubernetes bool
+	configs    []string
+	postgres   bool
+}
+
+func collectLinuxModuleSources(ctx context.Context, source fs.FS, commands LocalCommandRunner, home string, snapshot *LocalSnapshot, options localExtendedOptions) error {
+	if commands == nil {
+		commands = ExecLocalCommandRunner{}
+	}
+	if options.processes {
+		if err := collectLocalProcesses(ctx, source, snapshot); err != nil {
+			return err
+		}
+	}
+	if options.systemd {
+		collectSystemd(ctx, commands, snapshot)
+	}
+	if options.firewalls {
+		collectFirewalls(ctx, commands, snapshot)
+	}
+	if options.containers {
+		collectContainers(ctx, commands, snapshot)
+	}
+	if options.kubernetes {
+		collectKubernetesPresence(source, snapshot)
+	}
+	if options.configs != nil {
+		if err := collectAllowlistedConfigPaths(ctx, source, snapshot, options.configs); err != nil {
+			return err
+		}
+	}
+	if options.postgres {
+		collectPostgresLocal(ctx, source, home, snapshot)
+	}
 	return ctx.Err()
 }
 
@@ -576,7 +622,7 @@ func collectKubernetesPresence(source fs.FS, snapshot *LocalSnapshot) {
 	localSourceStatus(snapshot, "orchestration/kubernetes", "skipped", "No Kubernetes node configuration marker was found in the fixed local path allowlist.")
 }
 
-func collectAllowlistedConfigs(source fs.FS, snapshot *LocalSnapshot) {
+func collectAllowlistedConfigs(ctx context.Context, source fs.FS, snapshot *LocalSnapshot) error {
 	paths := make([]string, 0, len(localConfigPaths)+8)
 	for path := range localConfigPaths {
 		paths = append(paths, path)
@@ -590,9 +636,36 @@ func collectAllowlistedConfigs(source fs.FS, snapshot *LocalSnapshot) {
 			}
 		}
 	}
+	return collectAllowlistedConfigPaths(ctx, source, snapshot, paths)
+}
+
+func localConfigPathsList(source fs.FS) []string {
+	paths := make([]string, 0, len(localConfigPaths)+2)
+	for path := range localConfigPaths {
+		paths = append(paths, path)
+	}
+	if entries, err := fs.ReadDir(source, "etc/postgresql"); err == nil {
+		for _, entry := range entries {
+			if entry.IsDir() && localMajorVersionRE.MatchString(entry.Name()) {
+				for _, name := range []string{"postgresql.conf", "pg_hba.conf"} {
+					paths = append(paths, "etc/postgresql/"+entry.Name()+"/main/"+name)
+				}
+			}
+		}
+	}
+	return paths
+}
+
+func collectAllowlistedConfigPaths(ctx context.Context, source fs.FS, snapshot *LocalSnapshot, paths []string) error {
+	paths = append([]string(nil), paths...)
 	sort.Strings(paths)
+	paths = uniqueLocalStrings(paths)
 	partial, found := false, false
 	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			localSourceStatus(snapshot, "service-configs", "failed", "allowlisted service configuration collection was cancelled.")
+			return err
+		}
 		if !localConfigAllowlisted(path) {
 			continue
 		}
@@ -624,6 +697,7 @@ func collectAllowlistedConfigs(source fs.FS, snapshot *LocalSnapshot) {
 	} else {
 		localSourceStatus(snapshot, "service-configs", "completed", "")
 	}
+	return nil
 }
 
 func localConfigAllowlisted(path string) bool {
@@ -705,6 +779,7 @@ func parseLocalConfigIssues(path string, data []byte) []LocalConfigIssue {
 			continue
 		}
 		key = strings.ToLower(strings.TrimSpace(key))
+		value = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(value), ";"))
 		value = strings.Trim(strings.TrimSpace(value), "\"'")
 		if key != "" {
 			values[key] = value
@@ -896,6 +971,11 @@ func localHomePath(home, leaf string) string {
 }
 
 func localCommandStatus(err error) string {
+	var outcome interface{ LocalCommandOutcome() (string, string) }
+	if errors.As(err, &outcome) {
+		status, _ := outcome.LocalCommandOutcome()
+		return status
+	}
 	var execError *exec.Error
 	if errors.As(err, &execError) && errors.Is(execError.Err, exec.ErrNotFound) {
 		return "skipped"
@@ -909,6 +989,11 @@ func localCommandStatus(err error) string {
 func localCommandReason(err error) string {
 	if err == nil {
 		return ""
+	}
+	var outcome interface{ LocalCommandOutcome() (string, string) }
+	if errors.As(err, &outcome) {
+		_, reason := outcome.LocalCommandOutcome()
+		return reason
 	}
 	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
 		return "optional local command is not installed."

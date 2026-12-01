@@ -49,6 +49,88 @@ func (c LinuxCollector) Collect(ctx context.Context) (LocalSnapshot, error) {
 	return c.CollectProfile(ctx, "linux-vps")
 }
 
+// CollectModule reads only the fixed local sources owned by one local module.
+// The caller still records a module execution when a source is unavailable.
+func (c LinuxCollector) CollectModule(ctx context.Context, moduleID string) (LocalSnapshot, error) {
+	if err := ctx.Err(); err != nil {
+		return LocalSnapshot{}, err
+	}
+	goos := c.GOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	if goos != "linux" {
+		return LocalSnapshot{}, fmt.Errorf("local Linux inventory is supported only on Linux")
+	}
+	if c.FS == nil {
+		c.FS = osRootFS{}
+	}
+	if c.Commands == nil {
+		c.Commands = unavailableLocalCommandRunner{}
+	}
+	goarch := c.GOARCH
+	if goarch == "" {
+		goarch = runtime.GOARCH
+	}
+	snapshot := newLocalSnapshot()
+	switch moduleID {
+	case "linux-inventory":
+		snapshot.Architecture = security.Redact(goarch)
+		if err := collectLocalOSMetadata(ctx, c.FS, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{
+			processes: true, systemd: true, firewalls: true, containers: true, kubernetes: true,
+			configs: localConfigPathsList(c.FS), postgres: true,
+		}); err != nil {
+			return LocalSnapshot{}, err
+		}
+	case "network-inventory":
+		if err := c.collectLocalInterfaces(ctx, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+		if err := c.collectLocalListeners(ctx, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+	case "proxy-inventory":
+		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{
+			processes: true, systemd: true, configs: []string{
+				"etc/nginx/nginx.conf", "etc/haproxy/haproxy.cfg", "etc/xray/config.json",
+				"etc/sing-box/config.json", "etc/hysteria/config.yaml",
+			},
+		}); err != nil {
+			return LocalSnapshot{}, err
+		}
+	case "vpn-inventory":
+		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{
+			processes: true, systemd: true, configs: []string{
+				"etc/wireguard/wg0.conf", "etc/hysteria/config.yaml", "etc/openvpn/server.conf",
+				"etc/strongswan.conf", "etc/ipsec.conf", "etc/ipsec.secrets",
+			},
+		}); err != nil {
+			return LocalSnapshot{}, err
+		}
+	case "core-inventory":
+		if err := c.collectLocalListeners(ctx, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+	default:
+		return LocalSnapshot{}, fmt.Errorf("unsupported local inventory module %q", moduleID)
+	}
+	snapshot.Limitations = uniqueLocalStrings(snapshot.Limitations)
+	sort.Slice(snapshot.Sources, func(i, j int) bool { return snapshot.Sources[i].Source < snapshot.Sources[j].Source })
+	return snapshot, nil
+}
+
+type unavailableLocalCommandRunner struct{}
+
+func (unavailableLocalCommandRunner) Run(ctx context.Context, _ string, _ []string) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return nil, fs.ErrNotExist
+}
+
 // CollectProfile limits local reads to the profile's declared inventory.
 // linux-vps and proxy-vpn intentionally request the full local metadata audit.
 func (c LinuxCollector) CollectProfile(ctx context.Context, profile string) (LocalSnapshot, error) {
@@ -72,79 +154,22 @@ func (c LinuxCollector) CollectProfile(ctx context.Context, profile string) (Loc
 	if goarch == "" {
 		goarch = runtime.GOARCH
 	}
-	snapshot := LocalSnapshot{
-		OS: make(map[string]string), Architecture: security.Redact(goarch),
-		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Processes: []LocalProcess{},
-		Services: []LocalService{}, Firewalls: []FirewallState{}, Containers: []LocalContainer{},
-		Configs: []LocalConfig{}, Postgres: []LocalPostgresCheck{}, Sources: []LocalSourceStatus{}, Limitations: []string{},
-	}
+	snapshot := newLocalSnapshot()
+	snapshot.Architecture = security.Redact(goarch)
 	if fullInventory {
-		if err := ctx.Err(); err != nil {
+		if err := collectLocalOSMetadata(ctx, c.FS, &snapshot); err != nil {
 			return LocalSnapshot{}, err
-		}
-		if data, err := readBounded(c.FS, "etc/os-release", maxOSReleaseBytes); err != nil {
-			localSourceStatus(&snapshot, "os-release", "skipped", "OS release metadata was unavailable or exceeded its size limit.")
-		} else {
-			snapshot.OS = parseOSRelease(data)
-			localSourceStatus(&snapshot, "os-release", "completed", "")
-		}
-		if err := ctx.Err(); err != nil {
-			return LocalSnapshot{}, err
-		}
-		if data, err := readBounded(c.FS, "proc/sys/kernel/osrelease", 4096); err != nil {
-			localSourceStatus(&snapshot, "kernel", "skipped", "Kernel release metadata was unavailable.")
-		} else {
-			snapshot.Kernel = boundedLocalValue(strings.TrimSpace(string(data)), 256)
-			localSourceStatus(&snapshot, "kernel", "completed", "")
 		}
 	}
 	if fullInventory || networkInventory {
-		if err := ctx.Err(); err != nil {
+		if err := c.collectLocalInterfaces(ctx, &snapshot); err != nil {
 			return LocalSnapshot{}, err
-		}
-		interfaces := c.Interfaces
-		if interfaces == nil {
-			interfaces = systemInterfaces
-		}
-		items, err := interfaces()
-		if err != nil {
-			localSourceStatus(&snapshot, "interfaces", "skipped", "Network interface addresses were unavailable.")
-		} else {
-			snapshot.Interfaces = normalizeInterfaces(items)
-			localSourceStatus(&snapshot, "interfaces", "completed", "")
 		}
 	}
 	if fullInventory || networkInventory || listenerInventory {
-		listenerPartial := false
-		for _, table := range []struct {
-			path     string
-			protocol string
-			tcp      bool
-		}{
-			{"proc/net/tcp", "tcp", true}, {"proc/net/tcp6", "tcp", true},
-			{"proc/net/udp", "udp", false}, {"proc/net/udp6", "udp", false},
-		} {
-			if err := ctx.Err(); err != nil {
-				return LocalSnapshot{}, err
-			}
-			data, readErr := readBounded(c.FS, table.path, maxProcTableBytes)
-			if readErr != nil {
-				listenerPartial = true
-				continue
-			}
-			snapshot.Listeners = append(snapshot.Listeners, parseProcListeners(data, table.protocol, table.tcp)...)
-			if len(snapshot.Listeners) >= maxLocalRecords {
-				snapshot.Listeners = snapshot.Listeners[:maxLocalRecords]
-				snapshot.Limitations = append(snapshot.Limitations, "Listener inventory reached its record limit.")
-				break
-			}
+		if err := c.collectLocalListeners(ctx, &snapshot); err != nil {
+			return LocalSnapshot{}, err
 		}
-		if listenerPartial {
-			localSourceStatus(&snapshot, "listeners", "partial", "One or more procfs listener tables were unavailable.")
-		} else {
-			localSourceStatus(&snapshot, "listeners", "completed", "")
-		}
-		snapshot.Listeners = uniqueLocalListeners(snapshot.Listeners)
 	}
 	if fullInventory {
 		if err := collectLinuxExtended(ctx, c.FS, c.Commands, c.Home, &snapshot); err != nil {
@@ -154,6 +179,90 @@ func (c LinuxCollector) CollectProfile(ctx context.Context, profile string) (Loc
 	snapshot.Limitations = uniqueLocalStrings(snapshot.Limitations)
 	sort.Slice(snapshot.Sources, func(i, j int) bool { return snapshot.Sources[i].Source < snapshot.Sources[j].Source })
 	return snapshot, nil
+}
+
+func newLocalSnapshot() LocalSnapshot {
+	return LocalSnapshot{
+		OS:         nil,
+		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Processes: []LocalProcess{},
+		Services: []LocalService{}, Firewalls: []FirewallState{}, Containers: []LocalContainer{},
+		Configs: []LocalConfig{}, Postgres: []LocalPostgresCheck{}, Sources: []LocalSourceStatus{}, Limitations: []string{},
+	}
+}
+
+func collectLocalOSMetadata(ctx context.Context, source fs.FS, snapshot *LocalSnapshot) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if data, err := readBounded(source, "etc/os-release", maxOSReleaseBytes); err != nil {
+		localSourceStatus(snapshot, "os-release", "skipped", "OS release metadata was unavailable or exceeded its size limit.")
+	} else {
+		snapshot.OS = parseOSRelease(data)
+		localSourceStatus(snapshot, "os-release", "completed", "")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if data, err := readBounded(source, "proc/sys/kernel/osrelease", 4096); err != nil {
+		localSourceStatus(snapshot, "kernel", "skipped", "Kernel release metadata was unavailable.")
+	} else {
+		snapshot.Kernel = boundedLocalValue(strings.TrimSpace(string(data)), 256)
+		localSourceStatus(snapshot, "kernel", "completed", "")
+	}
+	return nil
+}
+
+func (c LinuxCollector) collectLocalInterfaces(ctx context.Context, snapshot *LocalSnapshot) error {
+	if err := ctx.Err(); err != nil {
+		localSourceStatus(snapshot, "interfaces", "failed", "interface collection was cancelled.")
+		return err
+	}
+	interfaces := c.Interfaces
+	if interfaces == nil {
+		interfaces = systemInterfaces
+	}
+	items, err := interfaces()
+	if err != nil {
+		localSourceStatus(snapshot, "interfaces", "skipped", "Network interface addresses were unavailable.")
+	} else {
+		snapshot.Interfaces = normalizeInterfaces(items)
+		localSourceStatus(snapshot, "interfaces", "completed", "")
+	}
+	return nil
+}
+
+func (c LinuxCollector) collectLocalListeners(ctx context.Context, snapshot *LocalSnapshot) error {
+	listenerPartial := false
+	for _, table := range []struct {
+		path     string
+		protocol string
+		tcp      bool
+	}{
+		{"proc/net/tcp", "tcp", true}, {"proc/net/tcp6", "tcp", true},
+		{"proc/net/udp", "udp", false}, {"proc/net/udp6", "udp", false},
+	} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		data, readErr := readBounded(c.FS, table.path, maxProcTableBytes)
+		if readErr != nil {
+			listenerPartial = true
+			continue
+		}
+		snapshot.Listeners = append(snapshot.Listeners, parseProcListeners(data, table.protocol, table.tcp)...)
+		if len(snapshot.Listeners) >= maxLocalRecords {
+			snapshot.Listeners = snapshot.Listeners[:maxLocalRecords]
+			snapshot.Limitations = append(snapshot.Limitations, "Listener inventory reached its record limit.")
+			break
+		}
+	}
+	if listenerPartial {
+		localSourceStatus(snapshot, "listeners", "partial", "One or more procfs listener tables were unavailable.")
+	} else {
+		localSourceStatus(snapshot, "listeners", "completed", "")
+	}
+	snapshot.Listeners = uniqueLocalListeners(snapshot.Listeners)
+	return nil
 }
 
 func parseOSRelease(data []byte) map[string]string {

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -27,7 +28,7 @@ func plannerRegistry(t *testing.T) *modules.Registry {
 		"planned.yaml":     {Data: []byte("id: planned-probe\n" + sprintfModule(module, "planned", "", "web", "network:connect", "active"))},
 		"other.yaml":       {Data: []byte("id: other-profile\n" + sprintfModule(module, "implemented", "", "database", "network:connect", "active"))},
 		"postgres.yaml":    {Data: []byte("id: postgres-inventory\n" + sprintfModule(module, "implemented", "", "postgresql", "network:connect, database:read-only", "active"))},
-		"local.yaml":       {Data: []byte("id: linux-inventory\n" + sprintfModule(module, "implemented", "", "linux-vps", "filesystem:read, local:inventory", "passive"))},
+		"local.yaml":       {Data: []byte("id: linux-inventory\n" + sprintfModule(module, "implemented", "", "linux-vps", "filesystem:read, local:inventory", "passive") + "target_kinds: [local]\n")},
 	}
 	registry, err := modules.LoadFS(files)
 	if err != nil {
@@ -98,6 +99,83 @@ func TestBuildPlanIncludesProfileIDInEveryTask(t *testing.T) {
 		if fields["profile_id"] != "web" {
 			t.Errorf("task %q profile_id = %v, want web", task.ModuleID, fields["profile_id"])
 		}
+	}
+}
+
+func TestBuildPlanSelectsProxyVPNModulesByTargetKind(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "mixed proxy-vpn targets", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"example.org"}, IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{
+			Passive: true, ActiveScanning: true, MaxRate: 2, MaxConcurrency: 2, MaxHosts: 2,
+			AllowedPorts: []int{80, 443}, AllowedMethods: []string{"HEAD"},
+			AllowedCategories: []string{"http", "local_inventory"},
+		},
+	}
+	plan, err := BuildPlan("proxy-vpn", nil, nil, "standard", parsedTargets(t, "example.org", "local"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(): %v", err)
+	}
+	seenLocal, seenNetwork := false, false
+	networkModules := map[string]bool{
+		"dns-inventory":     true,
+		"tls-audit":         true,
+		"http-analysis":     true,
+		"panel-fingerprint": true,
+	}
+	for _, task := range plan.Tasks {
+		if task.Target.Kind == target.KindLocal {
+			seenLocal = true
+			if task.ModuleID == "panel-fingerprint" {
+				t.Errorf("network panel module was planned for local target: %#v", task)
+			}
+		} else {
+			seenNetwork = true
+			if !networkModules[task.ModuleID] {
+				t.Errorf("local module %q was planned for network target", task.ModuleID)
+			}
+		}
+	}
+	if !seenLocal || !seenNetwork {
+		t.Fatalf("mixed plan missing local or network tasks: %#v", plan.Tasks)
+	}
+}
+
+func TestBuildPlanRejectsExplicitModuleForWrongTargetKind(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "target-kind check", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"example.org"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedCategories: []string{"local_inventory"}},
+	}
+	if _, err := BuildPlan("proxy-vpn", []string{"core-inventory"}, nil, "standard", parsedTargets(t, "example.org"), authorized, registry); err == nil || !strings.Contains(err.Error(), "target kind") {
+		t.Fatalf("BuildPlan() incompatible module error = %v, want target kind error", err)
+	}
+}
+
+func TestBuildPlanRejectsDependencyWithoutMatchingTargetKind(t *testing.T) {
+	const template = "version: 1.0.0\ndescription: test module\nstatus: implemented\ndependencies: [%s]\napplicable_profiles: [linux-vps]\nrequired_tools: []\npermissions: [%s]\nrisk_level: low\nactivity: passive\ntimeout: 2s\nrate_limit: 1\ninput_schema: {type: object}\noutput_schema: {type: object}\n"
+	registry, err := modules.LoadFS(fstest.MapFS{
+		"dependency.yaml": {Data: []byte("id: network-dependency\n" + fmt.Sprintf(template, "", "network:passive") + "target_kinds: [network]\n")},
+		"local.yaml":      {Data: []byte("id: local-root\n" + fmt.Sprintf(template, "network-dependency", "local:inventory") + "target_kinds: [local]\n")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "dependency target kind", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedCategories: []string{"local_inventory"}},
+	}
+	if _, err := BuildPlan("linux-vps", []string{"local-root"}, nil, "standard", parsedTargets(t, "local"), authorized, registry); err == nil || !strings.Contains(err.Error(), "dependency") {
+		t.Fatalf("BuildPlan() incompatible dependency error = %v, want dependency target kind error", err)
 	}
 }
 

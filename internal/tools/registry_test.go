@@ -34,7 +34,7 @@ func TestRegistryLoadsCatalog(t *testing.T) {
 	if len(registry.List()) < 30 {
 		t.Fatalf("catalog has only %d entries", len(registry.List()))
 	}
-	for _, id := range []string{"nmap", "httpx", "subfinder", "nuclei", "wireguard-tools", "postgres-client", "prowler", "kismet"} {
+	for _, id := range []string{"nmap", "httpx", "subfinder", "nuclei", "wireguard-tools", "postgres-client", "prowler", "kismet", "systemctl", "docker", "podman", "firewall-cmd"} {
 		if _, ok := registry.Get(id); !ok {
 			t.Errorf("catalog is missing %q", id)
 		}
@@ -56,6 +56,18 @@ func TestRegistryRejectsMalformedAndDuplicateTools(t *testing.T) {
 				t.Fatal("malformed catalog was accepted")
 			}
 		})
+	}
+}
+
+func TestRegistryAllowsVersionParsingWithoutOutputMarker(t *testing.T) {
+	yaml := strings.Replace(validToolYAML, "version_marker: Sample Tool", `version_marker: ""`, 1)
+	yaml = strings.Replace(yaml, "    go_source:\n      module: example.org/sample/cmd/sample\n      version: v1.2.3\n      minimum_go: \"1.26.0\"\n", "", 1)
+	registry, err := LoadFS(fstest.MapFS{"tool.yaml": {Data: []byte(yaml)}})
+	if err != nil {
+		t.Fatalf("LoadFS() with unmarked version output: %v", err)
+	}
+	if _, ok := registry.Get("sample-tool"); !ok {
+		t.Fatal("sample tool missing after loading unmarked version check")
 	}
 }
 

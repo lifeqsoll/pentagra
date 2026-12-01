@@ -201,8 +201,8 @@ func validateTool(tool Tool) error {
 			return fmt.Errorf("version_args[%d] is invalid", index)
 		}
 	}
-	if len(tool.VersionArgs) == 0 && tool.VersionMarker != "" || len(tool.VersionArgs) > 0 && strings.TrimSpace(tool.VersionMarker) == "" {
-		return fmt.Errorf("version_args and version_marker must either both be set or both be empty")
+	if len(tool.VersionArgs) == 0 && tool.VersionMarker != "" {
+		return fmt.Errorf("version_marker requires version_args")
 	}
 	if err := validateSet("supported_os", tool.SupportedOS, allowedOS); err != nil {
 		return err

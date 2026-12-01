@@ -1,9 +1,10 @@
 id: proxy-inventory
 version: 0.1.0
-description: Inventory allowlisted proxy service configuration and processes with credentials redacted; common listener ports remain low-confidence indicators.
+description: Inventory allowlisted proxy process and service configuration metadata with credentials redacted; network-inventory records listeners separately without inferring a product from ports.
 status: implemented
 dependencies: [network-inventory]
 applicable_profiles: [proxy-infrastructure]
+target_kinds: [local]
 required_tools: []
 permissions: [local:inventory, scope:explicit]
 risk_level: low

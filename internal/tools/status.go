@@ -44,7 +44,7 @@ type Manager struct {
 	AvailableSpace func(string) (uint64, error)
 }
 
-var versionNumberPattern = regexp.MustCompile(`v?[0-9]+(?:\.[0-9]+){1,3}(?:[-+][0-9A-Za-z.-]+)?`)
+var versionNumberPattern = regexp.MustCompile(`v?[0-9]+(?:\.[0-9]+){0,3}(?:[-+][0-9A-Za-z.-]+)?`)
 
 const statusCheckWorkers = 8
 
@@ -255,6 +255,10 @@ func (manager *Manager) findExecutable(tool Tool, platform Platform, lookup func
 }
 
 func versionFromOutput(output, marker string) (string, bool) {
+	if marker == "" {
+		match := versionNumberPattern.FindString(output)
+		return match, match != ""
+	}
 	index := strings.Index(output, marker)
 	if index < 0 {
 		return "", false

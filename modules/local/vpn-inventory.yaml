@@ -1,9 +1,10 @@
 id: vpn-inventory
 version: 0.1.0
-description: Inventory allowlisted VPN service configuration and processes with keys and UUIDs redacted; common listener ports remain low-confidence indicators.
+description: Inventory allowlisted VPN process and service configuration metadata with keys and UUIDs redacted; network-inventory records listeners separately without inferring a product from ports.
 status: implemented
 dependencies: [network-inventory]
 applicable_profiles: [vpn]
+target_kinds: [local]
 required_tools: []
 permissions: [local:inventory, scope:explicit]
 risk_level: low

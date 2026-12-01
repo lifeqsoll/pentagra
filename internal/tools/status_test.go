@@ -12,6 +12,15 @@ import (
 	"time"
 )
 
+func TestVersionFromOutputWithoutMarker(t *testing.T) {
+	if version, ok := versionFromOutput("2.0.0\n", ""); !ok || version != "2.0.0" {
+		t.Fatalf("versionFromOutput() = %q, %v; want 2.0.0", version, ok)
+	}
+	if version, ok := versionFromOutput("systemd 255\n", "systemd"); !ok || version != "255" {
+		t.Fatalf("integer versionFromOutput() = %q, %v; want 255", version, ok)
+	}
+}
+
 type runnerCall struct {
 	executable string
 	args       []string

@@ -4,6 +4,7 @@ description: Read allowlisted local OS and kernel metadata, process arguments wi
 status: implemented
 dependencies: []
 applicable_profiles: [linux-vps, internal-network, vpn, proxy-infrastructure, proxy-vpn]
+target_kinds: [local]
 required_tools: []
 permissions: [filesystem:read, local:inventory, scope:explicit]
 risk_level: low

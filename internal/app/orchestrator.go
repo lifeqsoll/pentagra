@@ -25,6 +25,7 @@ import (
 	"penta/internal/scanner/adapters/dns"
 	"penta/internal/scanner/adapters/email"
 	httpadapter "penta/internal/scanner/adapters/http"
+	localadapter "penta/internal/scanner/adapters/local"
 	"penta/internal/scanner/adapters/nmap"
 	"penta/internal/scanner/adapters/nuclei"
 	tlsadapter "penta/internal/scanner/adapters/tls"
@@ -57,7 +58,7 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 		Short: "Run an authorized profile or planned module audit",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun) {
+			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun, localMode) {
 				return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
 			}
 			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
@@ -153,7 +154,15 @@ func runLegacyScan(cmd *cobra.Command, runner audit.Runner, profileID, targetInp
 	return err
 }
 
-func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []string, targetFile string, included, excluded, ports []string, dryRun bool) bool {
+func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []string, targetFile string, included, excluded, ports []string, dryRun, localMode bool) bool {
+	if localMode {
+		return true
+	}
+	for _, input := range targets {
+		if strings.EqualFold(strings.TrimSpace(input), "local") {
+			return true
+		}
+	}
 	switch profileID {
 	case "mail-security", "passive-attack-surface", "network-service-audit":
 		return true
@@ -568,8 +577,14 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		return nil, err
 	}
 	runner := &scanner.ProcessRunner{Tools: manager, Workspace: root}
+	localCollector := audit.LinuxCollector{Commands: localadapter.ManagedCommandRunner{Runner: runner}}
 	return map[string]scanner.Adapter{
 		"dns-inventory":               dns.DNSXAdapter{Runner: runner},
+		"linux-inventory":             localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
+		"network-inventory":           localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
+		"proxy-inventory":             localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
+		"vpn-inventory":               localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
+		"core-inventory":              localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"email-dns-audit":             email.DNSAdapter{},
 		"mail-starttls-audit":         email.MailTLSAdapter{},
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
