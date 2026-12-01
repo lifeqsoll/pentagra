@@ -24,7 +24,7 @@ const nmapFixture = `<?xml version="1.0"?>
     <hostnames><hostname name="app.example.org" type="PTR"/></hostnames>
     <ports>
       <port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.25.2"/></port>
-      <port protocol="tcp" portid="443"><state state="closed" reason="reset"/><service name="https"/></port>
+      <port protocol="tcp" portid="443"><state state="closed" reason="reset"/><service name="https" tunnel="ssl"/></port>
       <port protocol="udp" portid="53"><state state="filtered" reason="no-response"/></port>
     </ports>
   </host>
@@ -71,6 +71,9 @@ func TestParseXMLReadsIPv4IPv6PortStatesAndServiceMetadata(t *testing.T) {
 	}
 	if ports[443].State != "closed" || ports[53].State != "filtered" {
 		t.Fatalf("closed/filtered states were lost: %#v", hosts[0].Ports)
+	}
+	if ports[443].Tunnel != "ssl" {
+		t.Fatalf("Nmap TLS tunnel metadata was not parsed: %#v", ports[443])
 	}
 }
 

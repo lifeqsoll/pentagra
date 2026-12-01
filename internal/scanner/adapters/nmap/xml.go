@@ -36,6 +36,7 @@ type Port struct {
 	State     string
 	Reason    string
 	Service   string
+	Tunnel    string
 	Product   string
 	Version   string
 	ExtraInfo string
@@ -64,6 +65,7 @@ type wireHost struct {
 			} `xml:"state"`
 			Service struct {
 				Name      string `xml:"name,attr"`
+				Tunnel    string `xml:"tunnel,attr"`
 				Product   string `xml:"product,attr"`
 				Version   string `xml:"version,attr"`
 				ExtraInfo string `xml:"extrainfo,attr"`
@@ -190,6 +192,7 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 		host.Ports = append(host.Ports, Port{
 			Port: port, Protocol: protocol, State: state, Reason: safeText(rawPort.State.Reason),
 			Service: safeText(rawPort.Service.Name), Product: safeText(rawPort.Service.Product),
+			Tunnel:  safeText(strings.ToLower(rawPort.Service.Tunnel)),
 			Version: safeText(rawPort.Service.Version), ExtraInfo: safeText(rawPort.Service.ExtraInfo),
 			Scripts: normalizeScriptResults(rawPort.Scripts),
 		})

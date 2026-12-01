@@ -1,10 +1,13 @@
 package nmap
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"sort"
@@ -29,6 +32,19 @@ type Adapter struct {
 }
 
 const nmapScriptTimeout = "10s"
+const maxRedisResponseBytes = 256
+const maxRedisProbeTimeout = 5 * time.Second
+
+type redisProbeStatus string
+
+const (
+	redisProbeAccepted      redisProbeStatus = "accepted"
+	redisProbeAuthRequired  redisProbeStatus = "authentication_required"
+	redisProbeCommandDenied redisProbeStatus = "command_denied"
+	redisProbeIndeterminate redisProbeStatus = "indeterminate"
+	redisProbeSkippedTLS    redisProbeStatus = "skipped_tls"
+	redisProbeTimedOut      redisProbeStatus = "timed_out"
+)
 
 const nmapStandardScripts = "smb-protocols,smb2-security-mode,ssh2-enum-algos"
 const nmapDeepScripts = "rdp-enum-encryption,smb-protocols,smb-security-mode,smb2-security-mode,ssh2-enum-algos"
@@ -56,28 +72,260 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	process := adapter.Runner.Run(ctx, "nmap", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 32 << 20})
 	hosts, parseErr := ParseXML(process.Stdout)
-	result := Normalize(task, hosts)
+	scopedHosts, unexpectedHosts, unexpectedPorts := filterHostsToTargets(hosts, targets, task.Port)
+	result := Normalize(task, scopedHosts)
+	if unexpectedHosts > 0 {
+		appendNmapReason(&result, fmt.Sprintf("discarded %d Nmap host record(s) outside the requested target set", unexpectedHosts))
+		if result.Status == report.ExecutionCompleted {
+			result.Status = report.ExecutionPartial
+		}
+	}
+	if unexpectedPorts > 0 {
+		appendNmapReason(&result, fmt.Sprintf("discarded %d Nmap service record(s) outside the selected TCP port", unexpectedPorts))
+		if result.Status == report.ExecutionCompleted {
+			result.Status = report.ExecutionPartial
+		}
+	}
 	if process.Status != report.ExecutionCompleted {
 		result.Status = process.Status
-		result.Reason = process.Reason
+		appendNmapReason(&result, process.Reason)
 		if parseErr != nil && len(hosts) > 0 {
-			result.Reason += "; partial Nmap XML was retained"
+			appendNmapReason(&result, "partial Nmap XML was retained")
 		}
 		return result
 	}
 	if parseErr != nil {
 		result.Status = report.ExecutionFailedParse
-		result.Reason = "Nmap returned malformed or incomplete XML output"
+		appendNmapReason(&result, "Nmap returned malformed or incomplete XML output")
 		if len(hosts) > 0 {
-			result.Reason += "; valid records decoded before the parse error were retained"
+			appendNmapReason(&result, "valid records decoded before the parse error were retained")
 		}
 		return result
 	}
-	result.Status = report.ExecutionCompleted
+	if ctx.Err() != nil {
+		result.Status = report.ExecutionCancelled
+		appendNmapReason(&result, "execution cancelled before protocol metadata checks")
+		return result
+	}
+	collectRedisProbeResults(ctx, task, scopedHosts, &result)
 	if omitted > 0 {
-		result.Reason = fmt.Sprintf("scanned %d explicitly scoped DNS addresses and omitted %d out-of-scope answers", len(targets), omitted)
+		appendNmapReason(&result, fmt.Sprintf("scanned %d explicitly scoped DNS addresses and omitted %d out-of-scope answers", len(targets), omitted))
 	}
 	return result
+}
+
+func filterHostsToTargets(hosts []Host, targets []string, selectedPort int) ([]Host, int, int) {
+	filtered := make([]Host, 0, len(hosts))
+	seenTargets := make([]netip.Prefix, 0, len(targets))
+	for _, raw := range targets {
+		if address, err := netip.ParseAddr(raw); err == nil {
+			seenTargets = append(seenTargets, netip.PrefixFrom(address.Unmap(), address.Unmap().BitLen()))
+			continue
+		}
+		if prefix, err := netip.ParsePrefix(raw); err == nil {
+			seenTargets = append(seenTargets, prefix.Masked())
+		}
+	}
+	unexpected := 0
+	unselectedPorts := 0
+	for _, host := range hosts {
+		address, err := netip.ParseAddr(host.Address)
+		if err != nil {
+			unexpected++
+			continue
+		}
+		address = address.Unmap()
+		matched := false
+		for _, prefix := range seenTargets {
+			if prefix.Contains(address) {
+				matched = true
+				break
+			}
+		}
+		if matched {
+			selectedPorts := make([]Port, 0, len(host.Ports))
+			for _, port := range host.Ports {
+				if port.Protocol == "tcp" && port.Port == selectedPort {
+					selectedPorts = append(selectedPorts, port)
+				} else {
+					unselectedPorts++
+				}
+			}
+			host.Ports = selectedPorts
+			filtered = append(filtered, host)
+		} else {
+			unexpected++
+		}
+	}
+	return filtered, unexpected, unselectedPorts
+}
+
+func collectRedisProbeResults(ctx context.Context, task scanner.Task, hosts []Host, result *scanner.ModuleResult) {
+	lastProbe := time.Time{}
+	for _, host := range hosts {
+		for _, port := range host.Ports {
+			if port.Port != task.Port || port.Protocol != "tcp" || port.State != "open" || !isRedisService(port) {
+				continue
+			}
+			if isTLSTunnel(port.Tunnel) {
+				addRedisProbeObservation(result, host.Address, port.Port, redisProbeSkippedTLS)
+				markNmapPartial(result, fmt.Sprintf("Redis PING skipped for TLS-wrapped service %s:%d; TLS application probing is not implemented", host.Address, port.Port))
+				continue
+			}
+			if err := authorizeNmapHost(task, host.Address, max(1, task.HostsRequested)); err != nil {
+				markNmapPartial(result, "Redis protocol check skipped because the resolved address is no longer authorized")
+				continue
+			}
+			if !lastProbe.IsZero() {
+				if err := waitForNmapProbeRate(ctx, task.Rate); err != nil {
+					result.Status = report.ExecutionCancelled
+					appendNmapReason(result, "execution cancelled while pacing Redis protocol checks")
+					return
+				}
+			}
+			lastProbe = time.Now()
+			probeStatus, err := probeRedisPING(ctx, host.Address, port.Port, task.Timeout)
+			if err != nil {
+				if ctx.Err() != nil {
+					result.Status = report.ExecutionCancelled
+					appendNmapReason(result, "Redis protocol check cancelled")
+					return
+				}
+				var networkError net.Error
+				if errors.As(err, &networkError) && networkError.Timeout() {
+					addRedisProbeObservation(result, host.Address, port.Port, redisProbeTimedOut)
+					markNmapPartial(result, fmt.Sprintf("Redis PING check timed out for authorized endpoint %s:%d", host.Address, port.Port))
+					continue
+				}
+				addRedisProbeObservation(result, host.Address, port.Port, redisProbeIndeterminate)
+				markNmapPartial(result, fmt.Sprintf("Redis PING check failed for authorized endpoint %s:%d", host.Address, port.Port))
+				continue
+			}
+			addRedisProbeObservation(result, host.Address, port.Port, probeStatus)
+			if probeStatus == redisProbeIndeterminate {
+				markNmapPartial(result, fmt.Sprintf("Redis PING response from %s:%d could not be classified", host.Address, port.Port))
+			}
+		}
+	}
+}
+
+func isRedisService(port Port) bool {
+	return strings.Contains(strings.ToLower(port.Service), "redis") || strings.Contains(strings.ToLower(port.Product), "redis")
+}
+
+func isTLSTunnel(value string) bool {
+	return strings.EqualFold(strings.TrimSpace(value), "ssl") || strings.EqualFold(strings.TrimSpace(value), "tls")
+}
+
+func probeRedisPING(ctx context.Context, address string, port int, timeout time.Duration) (redisProbeStatus, error) {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil || port < 1 || port > 65535 {
+		return redisProbeIndeterminate, fmt.Errorf("invalid Redis endpoint")
+	}
+	if ctx == nil {
+		return redisProbeIndeterminate, fmt.Errorf("probe context is unavailable")
+	}
+	if timeout <= 0 || timeout > maxRedisProbeTimeout {
+		timeout = maxRedisProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	connection, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", net.JoinHostPort(parsed.Unmap().String(), strconv.Itoa(port)))
+	if err != nil {
+		return redisProbeIndeterminate, err
+	}
+	defer connection.Close()
+	if deadline, ok := probeCtx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	}
+	if _, err := io.WriteString(connection, "*1\r\n$4\r\nPING\r\n"); err != nil {
+		return redisProbeIndeterminate, err
+	}
+	reader := bufio.NewReaderSize(connection, maxRedisResponseBytes)
+	line, err := reader.ReadSlice('\n')
+	if err != nil || len(line) > maxRedisResponseBytes || len(line) < 2 || line[len(line)-2] != '\r' {
+		if err == nil {
+			err = fmt.Errorf("invalid or oversized Redis response line")
+		}
+		return redisProbeIndeterminate, err
+	}
+	if string(line) == "+PONG\r\n" {
+		return redisProbeAccepted, nil
+	}
+	upper := strings.ToUpper(string(line))
+	if strings.HasPrefix(upper, "-NOAUTH ") || upper == "-NOAUTH\r\n" {
+		return redisProbeAuthRequired, nil
+	}
+	if strings.HasPrefix(upper, "-NOPERM ") || upper == "-NOPERM\r\n" {
+		return redisProbeCommandDenied, nil
+	}
+	return redisProbeIndeterminate, nil
+}
+
+func waitForNmapProbeRate(ctx context.Context, rate int) error {
+	if rate < 1 || rate > 1000 {
+		return fmt.Errorf("invalid rate")
+	}
+	timer := time.NewTimer(time.Second / time.Duration(rate))
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func addRedisProbeObservation(result *scanner.ModuleResult, address string, port int, status redisProbeStatus) {
+	hostID := stableID("asset", "host|"+address)
+	serviceID := stableID("service", fmt.Sprintf("%s|tcp|%d", address, port))
+	evidenceID := stableID("evidence", fmt.Sprintf("redis-ping|%s|%d|%s", address, port, status))
+	sourceTool := "penta-redis-probe"
+	if status == redisProbeSkippedTLS {
+		sourceTool = "nmap"
+	}
+	result.Evidence = append(result.Evidence, report.Evidence{
+		ID: evidenceID, Kind: "redis_protocol_probe", SourceTool: sourceTool,
+		Summary: fmt.Sprintf("Redis PING result for %s:%d", address, port),
+		Content: fmt.Sprintf("address=%s; port=%d; redis_ping=%s", address, port, status), CollectedAt: time.Now().UTC(),
+	})
+	if status != redisProbeAccepted {
+		return
+	}
+	findingID := stableID("redis-finding", fmt.Sprintf("%s|%d|unauthenticated-ping", address, port))
+	result.Findings = append(result.Findings, report.Finding{
+		ID: findingID, Title: "Redis accepts unauthenticated PING",
+		Description: "The Redis endpoint returned PONG to a single unauthenticated PING command. This confirms that PING is available without credentials; it does not establish access to stored data or other commands.",
+		Rationale:   "An unauthenticated client can interact with at least the Redis PING command on this scoped endpoint.",
+		Category:    "network_service_configuration", Severity: "low", Asset: hostID, Service: serviceID,
+		EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-redis-probe", Confidence: 0.98,
+		Impact:      "Unauthenticated command access is confirmed for PING only; broader data access was not tested.",
+		Remediation: "Restrict Redis to trusted network peers and configure ACLs that require authentication for every command that should not be public.",
+	})
+	result.Relations = append(result.Relations, report.Relation{
+		ID:     stableID("relation", fmt.Sprintf("%s|%s|%s", serviceID, report.RelationExposes, findingID)),
+		FromID: serviceID, ToID: findingID, Type: report.RelationExposes,
+		Source: "penta-redis-probe", Confidence: 0.98, EvidenceIDs: []string{evidenceID},
+	})
+}
+
+func appendNmapReason(result *scanner.ModuleResult, reason string) {
+	reason = security.Redact(strings.TrimSpace(reason))
+	if reason == "" {
+		return
+	}
+	if result.Reason == "" {
+		result.Reason = reason
+		return
+	}
+	result.Reason += "; " + reason
+}
+
+func markNmapPartial(result *scanner.ModuleResult, reason string) {
+	if result.Status == "" || result.Status == report.ExecutionCompleted || result.Status == report.ExecutionPartial {
+		result.Status = report.ExecutionPartial
+	}
+	appendNmapReason(result, reason)
 }
 
 func (adapter Adapter) authorizedTargets(ctx context.Context, task scanner.Task) ([]string, int, report.ExecutionStatus, string) {
@@ -276,6 +524,9 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 			content := fmt.Sprintf("%s/%d state=%s", port.Protocol, port.Port, port.State)
 			if port.Reason != "" {
 				content += " reason=" + port.Reason
+			}
+			if port.Tunnel != "" {
+				content += " tunnel=" + port.Tunnel
 			}
 			if serviceName != "" {
 				content += " service=" + serviceName
