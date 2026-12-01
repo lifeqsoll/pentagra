@@ -12,7 +12,7 @@ These eight modules currently have adapters registered in the planner/orchestrat
 | `email-dns-audit` | Built-in MX, SPF, and DMARC metadata checks. |
 | `mail-starttls-audit` | SMTP checks follow MX records (or implicit-MX fallback when no MX exists); IMAP/POP3 use the explicitly supplied host. Each MX name and resolved address is scope-checked before a paced, unauthenticated metadata probe. |
 | `passive-subdomain-discovery` | Passive subdomain collection through `subfinder`. |
-| `tls-audit` | One scoped TLS handshake and certificate metadata check per task. |
+| `tls-audit` | A verified TLS baseline, per-version TLS 1.0–1.3 probes, and five selected TLS 1.2 cipher probes. Each connection is reauthorized and paced. |
 | `http-analysis` | Scoped HTTP metadata and fixed-path checks through `httpx`. |
 | `web-template-audit` | Workspace-pinned Nuclei templates using the configured read-only request set. |
 | `network-service-audit` | Scoped TCP connect and service/version checks through Nmap XML output. |
@@ -43,7 +43,7 @@ The profiles `mail-security`, `passive-attack-surface`, and `network-service-aud
 
 - PENTAGRA is not currently a replacement for a full pentest toolchain. It coordinates the supported checks above and presents normalized results; independent tools remain necessary for checks outside this coverage.
 - Nmap performs TCP connect and service/version identification on selected scoped ports. The adapter does not run NSE scripts, OS detection, or host-discovery expansion.
-- The TLS adapter records one negotiated protocol and cipher per connection. It does not enumerate every protocol version or cipher suite supported by a server.
+- The TLS adapter chooses one deterministic in-scope IP per task and tests four protocol versions and five selected TLS 1.2 cipher suites with the Go TLS runtime, up to ten paced connections per task. Additional authorized DNS addresses are reported as omitted, so the task status is `partial`. A failed handshake is recorded as `not_negotiated`; it does not prove that the server categorically disables that version or suite. The selected cipher set is bounded and is not exhaustive enumeration.
 - `deep` raises Nmap version intensity. The Nuclei adapter uses the same pinned template set in `standard` and `deep`.
 - Mail transport checks cap MX expansion at four hosts and four resolved addresses per task. SMTP checks do not submit mail or authenticate. Every expanded MX name and each resolved address must independently be in scope; excluded destinations are reported and not probed.
 - The module and profile catalog describes intended functionality; `penta modules list` does not currently show whether an adapter is registered for planner execution.
