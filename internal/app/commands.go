@@ -19,6 +19,7 @@ import (
 	"penta/internal/modules"
 	"penta/internal/profiles"
 	"penta/internal/report"
+	"penta/internal/scanner"
 	"penta/internal/scope"
 	"penta/internal/storage"
 	"penta/internal/target"
@@ -328,9 +329,16 @@ func newProfilesCommand() *cobra.Command {
 }
 
 func newModulesCommand() *cobra.Command {
-	return &cobra.Command{
+	return newModulesCommandWithFactories(defaultToolManagerFactory, func(root string) (map[string]scanner.Adapter, error) {
+		return buildScanAdapters(scanDependencies{}, root)
+	})
+}
+
+func newModulesCommandWithFactories(factory toolManagerFactory, adapterFactory func(string) (map[string]scanner.Adapter, error)) *cobra.Command {
+	var configPath string
+	command := &cobra.Command{
 		Use:   "modules",
-		Short: "Список встроенных модулей и их статусов",
+		Short: "List catalog, adapter, and required-tool readiness",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 && args[0] != "list" {
@@ -340,14 +348,80 @@ func newModulesCommand() *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("load modules: %w", err)
 			}
+			root, err := workspaceRoot()
+			if err != nil {
+				return fmt.Errorf("resolve workspace: %w", err)
+			}
+			adapterBuilder := adapterFactory
+			if adapterBuilder == nil {
+				adapterBuilder = func(root string) (map[string]scanner.Adapter, error) {
+					return buildScanAdapters(scanDependencies{}, root)
+				}
+			}
+			adapters, err := adapterBuilder(root)
+			if err != nil {
+				return fmt.Errorf("initialize planner adapters: %w", err)
+			}
+			var requiredIDs []string
 			for _, module := range registry.List() {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%-24s %-14s %-8s %s\n", module.ID, module.Status, module.Activity, module.Description); err != nil {
+				requiredIDs = append(requiredIDs, module.RequiredTools...)
+			}
+			requiredIDs = uniqueStrings(requiredIDs)
+			toolStatuses := make(map[string]toolmanager.ToolStatus, len(requiredIDs))
+			if len(requiredIDs) > 0 {
+				if factory == nil {
+					factory = defaultToolManagerFactory
+				}
+				manager, err := factory(configPath)
+				if err != nil {
+					return fmt.Errorf("initialize Tool Manager: %w", err)
+				}
+				statuses, err := manager.StatusForIDs(cmd.Context(), requiredIDs)
+				if err != nil {
+					return fmt.Errorf("check required tool status: %w", err)
+				}
+				for _, status := range statuses {
+					toolStatuses[status.ToolID] = status
+				}
+			}
+			if _, err := fmt.Fprintln(cmd.OutOrStdout(), "MODULE                   CATALOG        PLANNER     REQUIRED TOOLS                 DESCRIPTION"); err != nil {
+				return err
+			}
+			for _, module := range registry.List() {
+				plannerStatus := "missing"
+				if adapters[module.ID] != nil {
+					plannerStatus = "available"
+				}
+				tools := formatRequiredToolStatuses(module.RequiredTools, toolStatuses)
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%-24s %-14s %-11s %-29s %s\n", module.ID, module.Status, plannerStatus, tools, module.Description); err != nil {
 					return err
 				}
 			}
 			return nil
 		},
 	}
+	command.Flags().StringVar(&configPath, "config", "", "Path to YAML configuration")
+	return command
+}
+
+func formatRequiredToolStatuses(ids []string, statuses map[string]toolmanager.ToolStatus) string {
+	if len(ids) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		status, ok := statuses[id]
+		if !ok {
+			parts = append(parts, id+"=unknown")
+			continue
+		}
+		value := id + "=" + string(status.Status)
+		if status.Version != "" {
+			value += "(" + status.Version + ")"
+		}
+		parts = append(parts, value)
+	}
+	return strings.Join(parts, ",")
 }
 
 func newDoctorCommand() *cobra.Command {

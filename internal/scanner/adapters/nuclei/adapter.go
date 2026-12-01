@@ -154,6 +154,14 @@ func BuildArgs(workspace, templateRoot string, task scanner.Task, inputURL, temp
 	if task.Rate < 1 || task.Rate > 1000 || task.Concurrency < 1 || task.Concurrency > 64 {
 		return nil, fmt.Errorf("Nuclei rate or concurrency is outside supported limits")
 	}
+	severity := "info,low"
+	switch task.Preset {
+	case "standard":
+	case "deep":
+		severity = "info,low,medium"
+	default:
+		return nil, fmt.Errorf("Nuclei requires the standard or deep preset")
+	}
 	timeout := int(task.Timeout.Seconds())
 	if timeout < 1 {
 		timeout = 8
@@ -164,7 +172,7 @@ func BuildArgs(workspace, templateRoot string, task scanner.Task, inputURL, temp
 	return []string{
 		"-u", inputURL, "-jsonl", "-duc", "-no-interactsh", "-omit-raw", "-disable-redirects",
 		"-t", templateRoot, "-rl", strconv.Itoa(task.Rate), "-c", strconv.Itoa(task.Concurrency),
-		"-timeout", strconv.Itoa(timeout), "-retries", "0", "-severity", "info,low,medium",
+		"-timeout", strconv.Itoa(timeout), "-retries", "0", "-severity", severity,
 		"-silent", "-nc", "-no-httpx",
 	}, nil
 }

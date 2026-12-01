@@ -62,6 +62,34 @@ func TestNucleiArgsPinLocalTemplatesAndDisableUpdatesAndCallbacks(t *testing.T) 
 			t.Errorf("Nuclei args contain disallowed option %q: %s", forbidden, joined)
 		}
 	}
+	if severity := args[findArg(t, args, "-severity")+1]; severity != "info,low" {
+		t.Fatalf("standard Nuclei severity = %q, want info,low", severity)
+	}
+	deepTask := scanner.Task{
+		Target: target.Target{Kind: target.KindDomain, Host: "example.org", Scheme: "https", Port: 443},
+		Port:   443, Rate: 3, Concurrency: 2, Preset: "deep",
+	}
+	deepArgs, err := BuildArgs(workspace, root, deepTask, "https://example.org", "penta-safe-v1")
+	if err != nil {
+		t.Fatalf("BuildArgs(deep): %v", err)
+	}
+	if severity := deepArgs[findArg(t, deepArgs, "-severity")+1]; severity != "info,low,medium" {
+		t.Fatalf("deep Nuclei severity = %q, want info,low,medium", severity)
+	}
+}
+
+func findArg(t *testing.T, args []string, value string) int {
+	t.Helper()
+	for i, arg := range args {
+		if arg == value {
+			if i+1 >= len(args) {
+				t.Fatalf("argument %q has no value in %v", value, args)
+			}
+			return i
+		}
+	}
+	t.Fatalf("argument %q missing from %v", value, args)
+	return -1
 }
 
 func TestValidateTemplateRootRejectsOutsideAndUnsafeTemplates(t *testing.T) {

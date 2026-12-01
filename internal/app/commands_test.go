@@ -68,6 +68,32 @@ func TestProfilesCommandListsRegistry(t *testing.T) {
 	}
 }
 
+func TestModulesListSeparatesCatalogAdapterAndToolReadiness(t *testing.T) {
+	registry, err := toolmanager.LoadFS(toolmanager.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := &toolmanager.Manager{Registry: registry, Lookup: func(string) (string, error) { return "", os.ErrNotExist }}
+	command := newModulesCommandWithFactories(
+		func(string) (*toolmanager.Manager, error) { return manager, nil },
+		func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult { return scanner.ModuleResult{} })}, nil
+		},
+	)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"list"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("modules list: %v; output=%s", err, output.String())
+	}
+	for _, expected := range []string{"CATALOG", "PLANNER", "TOOLS", "dns-inventory", "implemented", "available", "dnsx=missing"} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("modules output missing %q: %s", expected, output.String())
+		}
+	}
+}
+
 func TestDoctorReportsCoreStatus(t *testing.T) {
 	output, err := runCommand(t, "doctor")
 	if err != nil {
@@ -388,6 +414,31 @@ func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
 				t.Fatal("profile completed without dispatching any registered adapter")
 			}
 		})
+	}
+}
+
+func TestMissingPlannerAdapterFailsBeforeOpeningOrCreatingScanDatabase(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	openCalls := 0
+	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{
+		Adapters:  func(string) (map[string]scanner.Adapter, error) { return map[string]scanner.Adapter{}, nil },
+		OpenStore: func(string) (*storage.Store, error) { openCalls++; return nil, errors.New("unexpected store open") },
+	})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized"})
+	err := command.Execute()
+	if err == nil || !strings.Contains(err.Error(), "dns-inventory") {
+		t.Fatalf("scan error = %v, want missing dns-inventory adapter; output=%s", err, output.String())
+	}
+	if openCalls != 0 {
+		t.Fatalf("SQLite store opened %d times before adapter preflight", openCalls)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); !os.IsNotExist(statErr) {
+		t.Fatalf("scan database exists after adapter preflight failure: stat error=%v", statErr)
 	}
 }
 

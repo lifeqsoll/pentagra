@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"sort"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -428,6 +429,47 @@ func TestBuildPlanAppliesIncludeExcludeAndPreset(t *testing.T) {
 	if _, err := BuildPlan("web", nil, nil, "invented", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t)); err == nil {
 		t.Fatal("unknown preset was accepted")
 	}
+}
+
+func TestBuiltInWebPresetsSelectOnlyPassiveModulesOrTheSameActiveTaskSet(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := parsedTargets(t, "https://example.org")
+	passive, err := BuildPlan("https-landing", nil, nil, "passive", targets, plannerScope(), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	standard, err := BuildPlan("https-landing", nil, nil, "standard", targets, plannerScope(), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deep, err := BuildPlan("https-landing", nil, nil, "deep", targets, plannerScope(), registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	passiveIDs, standardIDs, deepIDs := taskModuleIDs(passive), taskModuleIDs(standard), taskModuleIDs(deep)
+	if !reflect.DeepEqual(passiveIDs, []string{"dns-inventory"}) {
+		t.Fatalf("passive preset tasks = %v, want only passive DNS collection", passiveIDs)
+	}
+	if !reflect.DeepEqual(standardIDs, deepIDs) || len(deepIDs) <= len(passiveIDs) {
+		t.Fatalf("standard/deep task modules = %v/%v, passive=%v", standardIDs, deepIDs, passiveIDs)
+	}
+}
+
+func taskModuleIDs(plan Plan) []string {
+	seen := make(map[string]struct{})
+	ids := make([]string, 0)
+	for _, task := range plan.Tasks {
+		if _, exists := seen[task.ModuleID]; exists {
+			continue
+		}
+		seen[task.ModuleID] = struct{}{}
+		ids = append(ids, task.ModuleID)
+	}
+	sort.Strings(ids)
+	return ids
 }
 
 func TestBuildPlanKeepsDependenciesBoundToFullEndpoint(t *testing.T) {

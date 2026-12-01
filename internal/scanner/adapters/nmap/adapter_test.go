@@ -99,6 +99,15 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 	if strings.Contains(joined, "-A") || strings.Contains(joined, "--script") || len(targets) != 1 || targets[0] != "192.0.2.10" {
 		t.Fatalf("unexpected intrusive arguments or targets: %q %v", joined, targets)
 	}
+	standardTask := task
+	standardTask.Preset = "standard"
+	standardArgs, _, err := BuildArgs(standardTask, []string{"192.0.2.10"})
+	if err != nil {
+		t.Fatalf("BuildArgs(standard): %v", err)
+	}
+	if !strings.Contains(strings.Join(standardArgs, " "), "--version-light") || strings.Contains(strings.Join(standardArgs, " "), "--version-intensity") {
+		t.Fatalf("standard Nmap preset did not use light service detection: %v", standardArgs)
+	}
 }
 
 func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {

@@ -276,6 +276,16 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if err != nil {
 		return fmt.Errorf("resolve workspace: %w", err)
 	}
+	var adapters map[string]scanner.Adapter
+	if requiresAdapters(plan) {
+		adapters, err = buildScanAdapters(dependencies, root)
+		if err != nil {
+			return fmt.Errorf("scan preflight: initialize Tool Manager adapters: %w", err)
+		}
+		if err := validatePlanAdapters(plan, adapters); err != nil {
+			return fmt.Errorf("scan preflight: %w", err)
+		}
+	}
 	store, err := openScanStore(dependencies, root)
 	if err != nil {
 		return err
@@ -300,14 +310,6 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	}
 	if err := store.CreateScan(cmd.Context(), record); err != nil {
 		return fmt.Errorf("create scan %s record: %w", scanID, err)
-	}
-	var adapters map[string]scanner.Adapter
-	if requiresAdapters(plan) {
-		adapters, err = buildScanAdapters(dependencies, root)
-		if err != nil {
-			_ = store.UpdateScanStatus(context.WithoutCancel(cmd.Context()), scanID, "failed", time.Now().UTC(), []byte(`{"reason":"adapter setup failed"}`))
-			return fmt.Errorf("scan %s: initialize Tool Manager adapters: %w", scanID, err)
-		}
 	}
 	results := make(map[string]scanner.TaskResult)
 	persistErr := scheduleAndPersist(cmd.Context(), store, scanID, engagementID, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results)
@@ -518,19 +520,22 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		filtered[i].Dependencies = dependenciesForTask
 	}
 	basePlan.Tasks = filtered
+	var adapters map[string]scanner.Adapter
+	if requiresAdapters(basePlan) {
+		adapters, err = buildScanAdapters(dependencies, root)
+		if err != nil {
+			return fmt.Errorf("resume %s preflight: initialize Tool Manager adapters: %w", scanID, err)
+		}
+		if err := validatePlanAdapters(basePlan, adapters); err != nil {
+			return fmt.Errorf("resume %s preflight: %w", scanID, err)
+		}
+	}
 	planJSON, err := json.Marshal(basePlan)
 	if err != nil {
 		return fmt.Errorf("encode resumed scan plan: %w", err)
 	}
 	if err := store.UpdateScanPlan(cmd.Context(), scanID, planJSON); err != nil {
 		return fmt.Errorf("save resumed scan plan: %w", err)
-	}
-	var adapters map[string]scanner.Adapter
-	if requiresAdapters(basePlan) {
-		adapters, err = buildScanAdapters(dependencies, root)
-		if err != nil {
-			return fmt.Errorf("resume %s: initialize Tool Manager adapters: %w", scanID, err)
-		}
 	}
 	persistErr := scheduleAndPersist(cmd.Context(), store, scanID, saved.EngagementID, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results)
 	status := scanStatus(cmd.Context(), results)
@@ -649,6 +654,18 @@ func requiresAdapters(plan scanner.Plan) bool {
 		}
 	}
 	return false
+}
+
+func validatePlanAdapters(plan scanner.Plan, adapters map[string]scanner.Adapter) error {
+	for _, task := range plan.Tasks {
+		if task.InitialStatus != "" {
+			continue
+		}
+		if adapters[task.ModuleID] == nil {
+			return fmt.Errorf("module %q has no registered planner adapter", task.ModuleID)
+		}
+	}
+	return nil
 }
 
 func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engagementID string, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult) error {

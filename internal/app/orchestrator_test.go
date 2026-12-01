@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"penta/internal/audit"
+	"penta/internal/modules"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	localadapter "penta/internal/scanner/adapters/local"
@@ -20,6 +21,7 @@ import (
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	"penta/internal/storage"
 	"penta/internal/target"
+	builtinmodules "penta/modules"
 )
 
 func TestPostgreSQLProfileUsesOrchestratorByDefault(t *testing.T) {
@@ -182,6 +184,33 @@ func TestBuildScanAdaptersRegisterPanelFingerprintAndExistingCoreInventory(t *te
 	core, ok := adapters["core-inventory"].(localadapter.Adapter)
 	if !ok || core.Collector == nil || core.ToolStatus == nil {
 		t.Fatalf("core-inventory adapter = %T/%#v, want existing module-scoped local adapter", adapters["core-inventory"], core)
+	}
+}
+
+func TestEveryImplementedBuiltInModuleHasAnOrchestratorAdapter(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	for _, module := range registry.List() {
+		if module.Status != modules.StatusImplemented || len(module.ApplicableProfiles) == 0 {
+			continue
+		}
+		if adapters[module.ID] == nil {
+			t.Errorf("implemented module %q (profiles %v) has no planner adapter", module.ID, module.ApplicableProfiles)
+		}
+	}
+}
+
+func TestValidatePlanAdaptersRejectsMissingRunnableModuleAdapter(t *testing.T) {
+	err := validatePlanAdapters(scanner.Plan{Tasks: []scanner.Task{{ModuleID: "dns-inventory"}}}, nil)
+	if err == nil || !strings.Contains(err.Error(), "dns-inventory") {
+		t.Fatalf("validatePlanAdapters() error = %v, want missing dns-inventory adapter", err)
 	}
 }
 
