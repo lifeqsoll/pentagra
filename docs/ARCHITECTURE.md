@@ -4,6 +4,8 @@ PENTAGRA is a local Go application invoked as `penta`. It combines a Cobra CLI, 
 
 ## Scan flow
 
+`internal/app` currently dispatches between a built-in single-target profile runner and the planner/orchestrator. The planner adapter registry contains only a subset of the module catalog; the profile runner separately implements web metadata, DNS, PostgreSQL, Proxy/VPN, and local inventory profiles. See [Current Execution Coverage](CAPABILITIES.md) for the exact split. A catalog entry marked `implemented` is not proof that the planner has a runnable adapter for it.
+
 1. Parse and canonicalize targets.
 2. Load the explicit authorization scope and selected profile, modules, preset, ports, and limits.
 3. Authorize each planned operation against target, exclusions, action, category, method, port, time window, rate, concurrency, and host budget.

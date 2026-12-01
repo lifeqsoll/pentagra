@@ -1,6 +1,6 @@
 # Security Findings
 
-This file records security issues found while implementing Phase 6. It is not a full repository security review.
+This file records a security issue found during implementation. It is not a full repository security review.
 
 ## SF-001 — Unbounded mail protocol response line
 
@@ -13,4 +13,4 @@ This file records security issues found while implementing Phase 6. It is not a 
 - **Verification:** `./scripts/go.sh test ./internal/scanner/adapters/email -count=1` passed after the fix.
 - **CVE/CVSS:** None assigned; no external advisory or score is claimed.
 
-A broader security review and any additional remediation remain for the planned follow-up review.
+A full repository security assessment has not been completed. This file documents only the bounded-read issue above.

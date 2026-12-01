@@ -73,6 +73,14 @@ The mail profile audits MX, SPF, and DMARC metadata and can inspect SMTP, IMAP, 
 
 Supported presets are `passive`, `standard`, and `deep`. Presets change the selected modules and applicable tool parameters. Scope policy remains authoritative in every preset. Nmap uses TCP connect and service/version detection; its adapter does not enable NSE scripts or OS detection.
 
+### Execution path and adapter coverage
+
+A single-target scan without planner-specific options uses the built-in profile runner. Adding `--modules`, `--exclude`, `--ports`, `--target-file`, multiple targets, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` selects the planner/orchestrator path.
+
+The planner currently has adapters for `dns-inventory`, `email-dns-audit`, `mail-starttls-audit`, `passive-subdomain-discovery`, `tls-audit`, `http-analysis`, `web-template-audit`, and `network-service-audit`. The catalog also lists local inventory, PostgreSQL, and panel modules that do not yet have planner adapters. A real planner run that selects one of those modules records `failed_start: no adapter is registered for the selected module`; it does not fall back to the built-in profile runner. `penta modules list` currently reports catalog metadata and does not display this adapter distinction.
+
+The PostgreSQL and local inventory profiles are available through the built-in profile runner, which accepts one target and does not create resumable SQLite scan tasks. The `proxy-vpn` profile is also available there. For exact profile/module coverage and the remaining technical limits, see [Current Execution Coverage](CAPABILITIES.md).
+
 | Option | Meaning |
 |---|---|
 | `--profile ID` | Select an embedded audit profile. |

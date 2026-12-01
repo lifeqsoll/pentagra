@@ -38,6 +38,8 @@ cd dist && sha256sum -c SHA256SUMS
 - Provides searchable Markdown research notes with tags, `[[wikilinks]]`, backlinks, revision history, bounded attachments, and an Obsidian-compatible ZIP export.
 - Exports graph data as JSON, GraphML, CSV, Mermaid, or DOT. SVG and PNG graph images are rendered locally in the browser.
 
+Scan coverage differs between the built-in single-target profile runner and the multi-target planner/orchestrator. The planner currently has adapters for eight modules; see [Current Execution Coverage](docs/CAPABILITIES.md) for the supported paths and known gaps.
+
 ## Run an authorized audit
 
 Inspect available profiles, modules, and tools:
@@ -84,8 +86,8 @@ The database, reports, managed tools, Go caches, temporary files, and build outp
 - [CLI Reference](docs/CLI_REFERENCE.md)
 - [Dashboard Guide](docs/DASHBOARD.md)
 - [Architecture](docs/ARCHITECTURE.md)
+- [Current Execution Coverage](docs/CAPABILITIES.md)
 - [Security Model](docs/SECURITY_MODEL.md)
-- [Implementation Roadmap](docs/IMPLEMENTATION_ROADMAP.md)
 - [Master Specification](docs/PENTA_MASTER_SPEC.md)
 
 ## Development checks

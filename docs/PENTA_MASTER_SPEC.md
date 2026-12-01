@@ -99,8 +99,8 @@ Findings require evidence, a source, confidence, and a clear rationale. A servic
 
 Sensitive values must not be persisted. Configuration audits may record that a secret exists or that a permission is weak, but must redact secret contents and private keys.
 
-## Local artifacts and future work
+## Local artifacts and known gaps
 
 The SQLite database, reports, managed tools, build caches, temporary files, and Linux artifacts are stored inside the workspace by default. `.work/`, `.superpowers/`, dependency caches, and generated local plans are ignored.
 
-Extended Windows/Active Directory, cloud, wireless, and additional database audit profiles are planned. Plugin workflows, differential scans, and automated CI integrations are also future work; their commands are not represented as implemented functionality.
+The planner/orchestrator currently has adapters for eight modules. PostgreSQL, Proxy/VPN, and local inventory functions are available only through the built-in profile runner where listed in [Current Execution Coverage](CAPABILITIES.md). Windows/Active Directory, cloud, wireless, and additional database coverage is not implemented. Plugin and differential workflows are unavailable; `compare` and `update` are not functional commands.
