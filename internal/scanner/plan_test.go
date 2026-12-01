@@ -553,15 +553,21 @@ func TestLinuxVPSLocalPlanIncludesContainerAuditModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("BuildPlan(): %v", err)
 	}
-	for _, task := range plan.Tasks {
-		if task.ModuleID == "container-inventory" {
-			if task.Target.Kind != target.KindLocal || task.Action != scope.ActionConfigRead || task.Category != "local_inventory" {
-				t.Fatalf("container task authorization = %#v", task)
+	for _, moduleID := range []string{"container-inventory", "kubernetes-inventory"} {
+		found := false
+		for _, task := range plan.Tasks {
+			if task.ModuleID != moduleID {
+				continue
 			}
-			return
+			found = true
+			if task.Target.Kind != target.KindLocal || task.Action != scope.ActionConfigRead || task.Category != "local_inventory" {
+				t.Fatalf("%s task authorization = %#v", moduleID, task)
+			}
+		}
+		if !found {
+			t.Fatalf("linux-vps local plan omitted %s: %#v", moduleID, plan.Tasks)
 		}
 	}
-	t.Fatalf("linux-vps local plan omitted container-inventory: %#v", plan.Tasks)
 }
 
 func TestBuildPlanAuthorizesLocalInventoryAndAuthenticatedAuditActions(t *testing.T) {

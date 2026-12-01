@@ -110,6 +110,7 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 	}{
 		{module: "linux-inventory", allowed: map[string]bool{"os-release": true, "kernel": true, "processes": true, "systemd": true, "service-configs": true, "postgres/local-permissions": true, "postgres/secret-indicators": true, "orchestration/kubernetes": true}},
 		{module: "container-inventory", allowed: map[string]bool{"containers/docker": true, "containers/podman": true}},
+		{module: "kubernetes-inventory", allowed: map[string]bool{"orchestration/kubernetes-manifests": true}},
 		{module: "network-inventory", allowed: map[string]bool{"interfaces": true, "listeners": true}},
 		{module: "proxy-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},
 		{module: "vpn-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},

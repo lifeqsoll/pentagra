@@ -39,20 +39,21 @@ type ToolStatusProvider interface {
 }
 
 type LocalSnapshot struct {
-	OS           map[string]string    `json:"os,omitempty"`
-	Kernel       string               `json:"kernel,omitempty"`
-	Architecture string               `json:"architecture,omitempty"`
-	Interfaces   []LocalInterface     `json:"interfaces,omitempty"`
-	Listeners    []LocalListener      `json:"listeners,omitempty"`
-	Processes    []LocalProcess       `json:"processes,omitempty"`
-	Services     []LocalService       `json:"services,omitempty"`
-	Firewalls    []FirewallState      `json:"firewalls,omitempty"`
-	Containers   []LocalContainer     `json:"containers,omitempty"`
-	Kubernetes   bool                 `json:"kubernetes_present,omitempty"`
-	Configs      []LocalConfig        `json:"configs,omitempty"`
-	Postgres     []LocalPostgresCheck `json:"postgres_checks,omitempty"`
-	Sources      []LocalSourceStatus  `json:"source_statuses,omitempty"`
-	Limitations  []string             `json:"limitations,omitempty"`
+	OS                  map[string]string         `json:"os,omitempty"`
+	Kernel              string                    `json:"kernel,omitempty"`
+	Architecture        string                    `json:"architecture,omitempty"`
+	Interfaces          []LocalInterface          `json:"interfaces,omitempty"`
+	Listeners           []LocalListener           `json:"listeners,omitempty"`
+	Processes           []LocalProcess            `json:"processes,omitempty"`
+	Services            []LocalService            `json:"services,omitempty"`
+	Firewalls           []FirewallState           `json:"firewalls,omitempty"`
+	Containers          []LocalContainer          `json:"containers,omitempty"`
+	Kubernetes          bool                      `json:"kubernetes_present,omitempty"`
+	Configs             []LocalConfig             `json:"configs,omitempty"`
+	Postgres            []LocalPostgresCheck      `json:"postgres_checks,omitempty"`
+	KubernetesWorkloads []LocalKubernetesWorkload `json:"kubernetes_workloads,omitempty"`
+	Sources             []LocalSourceStatus       `json:"source_statuses,omitempty"`
+	Limitations         []string                  `json:"limitations,omitempty"`
 }
 
 type LocalSourceStatus struct {
@@ -117,6 +118,36 @@ type LocalContainerMount struct {
 	ReadWrite     bool   `json:"read_write"`
 	Sensitive     bool   `json:"sensitive_path"`
 	RuntimeSocket bool   `json:"runtime_socket,omitempty"`
+}
+
+type LocalKubernetesWorkload struct {
+	Kind        string                     `json:"kind"`
+	Namespace   string                     `json:"namespace"`
+	Name        string                     `json:"name"`
+	HostPID     bool                       `json:"host_pid,omitempty"`
+	HostNetwork bool                       `json:"host_network,omitempty"`
+	HostIPC     bool                       `json:"host_ipc,omitempty"`
+	Containers  []LocalKubernetesContainer `json:"containers,omitempty"`
+}
+
+type LocalKubernetesContainer struct {
+	Name                      string                 `json:"name"`
+	Image                     string                 `json:"image,omitempty"`
+	Privileged                bool                   `json:"privileged,omitempty"`
+	RunsAsRoot                bool                   `json:"runs_as_root,omitempty"`
+	AllowPrivilegeEscalation  bool                   `json:"allow_privilege_escalation,omitempty"`
+	WritableRootFS            *bool                  `json:"writable_rootfs,omitempty"`
+	UnconfinedSecurityProfile bool                   `json:"unconfined_security_profile,omitempty"`
+	DangerousCapabilities     []string               `json:"dangerous_capabilities,omitempty"`
+	HostPorts                 []int                  `json:"host_ports,omitempty"`
+	Mounts                    []LocalKubernetesMount `json:"mounts,omitempty"`
+}
+
+type LocalKubernetesMount struct {
+	HostPath      bool `json:"host_path"`
+	ReadWrite     bool `json:"read_write"`
+	Sensitive     bool `json:"sensitive_path,omitempty"`
+	RuntimeSocket bool `json:"runtime_socket,omitempty"`
 }
 
 type LocalConfig struct {

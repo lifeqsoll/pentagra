@@ -23,7 +23,7 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 - `internal/scanner` builds plans, schedules dependency-aware tasks, applies execution limits, and persists task results.
 - `internal/scanner/adapters` contains structured DNS, email, HTTP, Nmap, Nuclei, PostgreSQL, Proxy/VPN, TLS, and local inventory adapters.
 - `internal/scanner/process` resolves registered executables through the Tool Manager and runs argument vectors with bounded output, contexts, timeouts, and sanitized statuses.
-- `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, and bounded Docker/Podman configuration metadata collection.
+- `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, bounded Docker/Podman configuration metadata collection, and offline Kubernetes manifest checks.
 - `internal/report` validates and serializes evidence-backed findings and graph relations.
 - `internal/storage` owns SQLite migrations, scan checkpoints, graph reads and upserts, dashboard notes, note history, and attachments.
 - `internal/dashboard` serves the loopback API, authentication bootstrap, export handlers, and embedded web assets.

@@ -95,13 +95,13 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	}
 }
 
-func TestPhaseFourModulesAreCatalogued(t *testing.T) {
+func TestLocalAndDatabaseModulesAreCatalogued(t *testing.T) {
 	registry, err := LoadFS(builtinmodules.Builtins)
 	if err != nil {
 		t.Fatal(err)
 	}
 	wantStatus := map[string]Status{
-		"linux-inventory": StatusImplemented, "container-inventory": StatusImplemented, "network-inventory": StatusImplemented,
+		"linux-inventory": StatusImplemented, "container-inventory": StatusImplemented, "kubernetes-inventory": StatusImplemented, "network-inventory": StatusImplemented,
 		"postgres-capability": StatusImplemented, "postgres-inventory": StatusImplemented, "vpn-inventory": StatusImplemented,
 		"proxy-inventory": StatusImplemented,
 	}

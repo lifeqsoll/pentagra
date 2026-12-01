@@ -89,6 +89,10 @@ func (c LinuxCollector) CollectModule(ctx context.Context, moduleID string) (Loc
 		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{containers: true}); err != nil {
 			return LocalSnapshot{}, err
 		}
+	case "kubernetes-inventory":
+		if err := collectKubernetesManifests(ctx, c.FS, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
 	case "network-inventory":
 		if err := c.collectLocalInterfaces(ctx, &snapshot); err != nil {
 			return LocalSnapshot{}, err

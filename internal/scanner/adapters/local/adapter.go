@@ -135,7 +135,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{evidence}}
 	result.Reason = sourceDegradationReason(snapshot.Sources)
-	if task.ModuleID == "container-inventory" && result.Reason != "" {
+	if (task.ModuleID == "container-inventory" || task.ModuleID == "kubernetes-inventory") && result.Reason != "" {
 		result.Status = report.ExecutionPartial
 	}
 	addSnapshotGraph(&result, snapshot, task.ModuleID, source, evidenceID)
@@ -154,7 +154,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 
 func knownLocalModule(moduleID string) bool {
 	switch moduleID {
-	case "linux-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory", "container-inventory":
+	case "linux-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory", "container-inventory", "kubernetes-inventory":
 		return true
 	default:
 		return false
@@ -313,7 +313,101 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 	if snapshot.Kubernetes {
 		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-orchestrator", "kubernetes"), Type: "orchestrator", Name: "Kubernetes", Description: "local Kubernetes configuration marker present", Source: source, Confidence: 0.8, EvidenceIDs: []string{evidenceID}})
 	}
+	for _, workload := range snapshot.KubernetesWorkloads {
+		workloadID := stableID("local-kubernetes-workload", workload.Kind, workload.Namespace, workload.Name)
+		workloadName := security.Redact(workload.Namespace + "/" + workload.Name)
+		result.Assets = append(result.Assets, report.Asset{ID: workloadID, Type: "kubernetes_workload", Name: workloadName, Description: security.Redact(workload.Kind + " from local static manifests"), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+			"host_pid": workload.HostPID, "host_network": workload.HostNetwork, "host_ipc": workload.HostIPC,
+		}})
+		result.Relations = append(result.Relations, localRelation(hostID, workloadID, report.RelationRuns, source, evidenceID, 0.99))
+		if moduleID == "kubernetes-inventory" {
+			addKubernetesWorkloadFindings(result, workload, workloadID, evidenceID, source)
+		}
+		for _, container := range workload.Containers {
+			containerID := stableID("local-kubernetes-container", workload.Kind, workload.Namespace, workload.Name, container.Name)
+			result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "kubernetes_container", Name: security.Redact(container.Name), Description: "container in " + workloadName, Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+				"image": security.Redact(container.Image), "privileged": container.Privileged,
+				"runs_as_root": container.RunsAsRoot, "allow_privilege_escalation": container.AllowPrivilegeEscalation,
+				"writable_rootfs": container.WritableRootFS, "unconfined_security_profile": container.UnconfinedSecurityProfile,
+				"dangerous_capabilities": container.DangerousCapabilities, "host_ports": container.HostPorts, "mounts": container.Mounts,
+			}})
+			result.Relations = append(result.Relations, localRelation(workloadID, containerID, report.RelationRuns, source, evidenceID, 0.99))
+			if moduleID == "kubernetes-inventory" {
+				addKubernetesContainerFindings(result, workload, container, containerID, evidenceID, source)
+			}
+		}
+	}
 	result.Assets = append([]report.Asset{host}, result.Assets...)
+}
+
+func addKubernetesWorkloadFindings(result *scanner.ModuleResult, workload audit.LocalKubernetesWorkload, workloadID, evidenceID, source string) {
+	name := security.Redact(workload.Namespace + "/" + workload.Name)
+	add := func(rule, title, detail, severity, remediation string) {
+		result.Findings = append(result.Findings, report.Finding{
+			ID:    stableID("kubernetes-finding", workload.Kind, workload.Namespace, workload.Name, rule),
+			Title: title, Description: detail, Rationale: detail, Category: "kubernetes_configuration", Severity: severity,
+			Asset: workloadID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
+			Confidence: 0.98, Remediation: remediation,
+		})
+	}
+	if workload.HostPID {
+		add("host-pid", "Kubernetes workload shares the host PID namespace", fmt.Sprintf("The local %s manifest for %s sets hostPID=true.", workload.Kind, name), "high", "Disable hostPID unless the workload has a documented host-level monitoring requirement.")
+	}
+	if workload.HostNetwork {
+		add("host-network", "Kubernetes workload shares the host network namespace", fmt.Sprintf("The local %s manifest for %s sets hostNetwork=true.", workload.Kind, name), "medium", "Use a dedicated pod network and expose only required service ports.")
+	}
+	if workload.HostIPC {
+		add("host-ipc", "Kubernetes workload shares the host IPC namespace", fmt.Sprintf("The local %s manifest for %s sets hostIPC=true.", workload.Kind, name), "medium", "Disable hostIPC unless the workload has a documented host-level IPC requirement.")
+	}
+}
+
+func addKubernetesContainerFindings(result *scanner.ModuleResult, workload audit.LocalKubernetesWorkload, container audit.LocalKubernetesContainer, containerID, evidenceID, source string) {
+	name := security.Redact(workload.Namespace + "/" + workload.Name + ":" + container.Name)
+	add := func(rule, title, detail, severity, remediation string) {
+		result.Findings = append(result.Findings, report.Finding{
+			ID:    stableID("kubernetes-finding", workload.Kind, workload.Namespace, workload.Name, container.Name, rule),
+			Title: title, Description: detail, Rationale: detail, Category: "kubernetes_configuration", Severity: severity,
+			Asset: containerID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
+			Confidence: 0.98, Remediation: remediation,
+		})
+	}
+	if container.Privileged {
+		add("privileged", "Kubernetes container runs privileged", fmt.Sprintf("The local manifest for %s sets privileged=true.", name), "high", "Remove privileged mode and grant only the specific capabilities and device access the workload requires.")
+	}
+	if container.RunsAsRoot {
+		add("root-user", "Kubernetes container explicitly runs as UID 0", fmt.Sprintf("The local manifest for %s sets runAsUser=0.", name), "medium", "Configure a dedicated non-root UID when the application supports it.")
+	}
+	if container.AllowPrivilegeEscalation {
+		add("allow-privilege-escalation", "Kubernetes container allows privilege escalation", fmt.Sprintf("The local manifest for %s sets allowPrivilegeEscalation=true.", name), "medium", "Set allowPrivilegeEscalation=false unless escalation is required and explicitly approved.")
+	}
+	if container.WritableRootFS != nil && *container.WritableRootFS {
+		add("writable-rootfs", "Kubernetes container root filesystem is writable", fmt.Sprintf("The local manifest for %s sets readOnlyRootFilesystem=false.", name), "low", "Set readOnlyRootFilesystem=true and provide explicit writable volumes for required data.")
+	}
+	if container.UnconfinedSecurityProfile {
+		add("unconfined-profile", "Kubernetes container uses an unconfined seccomp profile", fmt.Sprintf("The local manifest for %s sets seccompProfile.type=Unconfined.", name), "high", "Use the RuntimeDefault seccomp profile or a narrowly reviewed custom profile.")
+	}
+	for _, capability := range container.DangerousCapabilities {
+		add("capability-"+strings.ToLower(capability), "Kubernetes container adds dangerous capability: "+capability, fmt.Sprintf("The local manifest for %s adds Linux capability %s.", name, capability), "high", "Remove the added capability unless the workload has a documented need.")
+	}
+	for _, port := range container.HostPorts {
+		add(fmt.Sprintf("host-port-%d", port), "Kubernetes container binds a host port", fmt.Sprintf("The local manifest for %s publishes host port %d.", name, port), "medium", "Avoid hostPort where possible; expose the workload through a scoped Service or ingress policy instead.")
+	}
+	for index, mount := range container.Mounts {
+		if mount.RuntimeSocket {
+			add(fmt.Sprintf("runtime-socket-%d", index), "Kubernetes container mounts a container runtime socket", fmt.Sprintf("The local manifest for %s mounts a host runtime socket; the host path is omitted from evidence.", name), "high", "Remove the runtime socket mount or use a narrowly scoped proxy if orchestration access is required.")
+			continue
+		}
+		severity := "medium"
+		access := "read-only"
+		if mount.ReadWrite {
+			severity, access = "high", "writable"
+		}
+		if mount.Sensitive {
+			add(fmt.Sprintf("sensitive-hostpath-%d", index), "Kubernetes container mounts a sensitive host path", fmt.Sprintf("The local manifest for %s has a %s sensitive hostPath mount; the host path is omitted from evidence.", name, access), severity, "Remove broad hostPath mounts and expose only the minimum required files with read-only access.")
+		} else {
+			add(fmt.Sprintf("hostpath-%d", index), "Kubernetes container mounts a host path", fmt.Sprintf("The local manifest for %s has a %s hostPath mount; the host path is omitted from evidence.", name, access), severity, "Prefer a managed volume. If hostPath is required, make it read-only and restrict it to a dedicated path.")
+		}
+	}
 }
 
 func addContainerFindings(result *scanner.ModuleResult, container audit.LocalContainer, containerID, evidenceID, moduleID, source string) {

@@ -717,7 +717,7 @@ func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
 				collectedMu.Unlock()
 				return scanner.ModuleResult{Status: report.ExecutionCompleted}
 			})
-			return map[string]scanner.Adapter{"linux-inventory": adapter, "network-inventory": adapter, "container-inventory": adapter}, nil
+			return map[string]scanner.Adapter{"linux-inventory": adapter, "network-inventory": adapter, "container-inventory": adapter, "kubernetes-inventory": adapter}, nil
 		},
 		OpenStore: storage.Open,
 	}
@@ -729,8 +729,8 @@ func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
 	collectedMu.Lock()
 	collectedTasks := append([]scanner.Task(nil), collected...)
 	collectedMu.Unlock()
-	if len(collectedTasks) != 3 {
-		t.Fatalf("default local profile dispatched %d tasks, want Linux, network, and container modules: %#v", len(collectedTasks), collectedTasks)
+	if len(collectedTasks) != 4 {
+		t.Fatalf("default local profile dispatched %d tasks, want Linux, network, container, and Kubernetes modules: %#v", len(collectedTasks), collectedTasks)
 	}
 	for _, task := range collectedTasks {
 		if task.Target.Kind != target.KindLocal || task.Target.Host != "local" {

@@ -146,7 +146,7 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 	if err != nil {
 		t.Fatalf("buildScanAdapters(): %v", err)
 	}
-	for _, id := range []string{"linux-inventory", "container-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory"} {
+	for _, id := range []string{"linux-inventory", "container-inventory", "kubernetes-inventory", "network-inventory", "proxy-inventory", "vpn-inventory", "core-inventory"} {
 		adapter, ok := adapters[id].(localadapter.Adapter)
 		if !ok {
 			t.Errorf("%s adapter = %T, want local.Adapter", id, adapters[id])
@@ -155,7 +155,7 @@ func TestBuildScanAdaptersRegisterEveryLocalInventoryModule(t *testing.T) {
 		if adapter.Collector == nil || adapter.ToolStatus == nil {
 			t.Errorf("%s adapter dependencies were not registered: %#v", id, adapter)
 		}
-		if id == "linux-inventory" || id == "container-inventory" {
+		if id == "linux-inventory" || id == "container-inventory" || id == "kubernetes-inventory" {
 			collector, ok := adapter.Collector.(audit.LinuxCollector)
 			if !ok {
 				t.Fatalf("local collector has type %T, want audit.LinuxCollector", adapter.Collector)
@@ -283,7 +283,7 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 	local := localadapter.Adapter{Collector: collector}
 	dependencies := scanDependencies{
 		Adapters: func(string) (map[string]scanner.Adapter, error) {
-			return map[string]scanner.Adapter{"linux-inventory": local, "network-inventory": local, "container-inventory": local}, nil
+			return map[string]scanner.Adapter{"linux-inventory": local, "network-inventory": local, "container-inventory": local, "kubernetes-inventory": local}, nil
 		},
 		OpenStore: storage.Open,
 	}
@@ -297,7 +297,7 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 	}
 	collectedModules := collector.Modules()
 	sort.Strings(collectedModules)
-	if strings.Join(collectedModules, ",") != "container-inventory,linux-inventory,network-inventory" {
+	if strings.Join(collectedModules, ",") != "container-inventory,kubernetes-inventory,linux-inventory,network-inventory" {
 		t.Fatalf("collected modules = %#v", collectedModules)
 	}
 	commandCallsMu.Lock()
