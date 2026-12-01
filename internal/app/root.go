@@ -42,8 +42,8 @@ func NewRootCommand(version string) *cobra.Command {
 		SilenceErrors: true,
 		RunE:          runHome,
 	}
-	root.PersistentFlags().BoolP("verbose", "v", false, "Подробный вывод")
-	root.PersistentFlags().BoolP("quiet", "q", false, "Минимальный вывод")
+	root.PersistentFlags().BoolP("verbose", "v", false, "Enable verbose output")
+	root.PersistentFlags().BoolP("quiet", "q", false, "Reduce non-error output")
 	root.AddCommand(&cobra.Command{
 		Use:   "version",
 		Short: "Show the PENTAGRA version",

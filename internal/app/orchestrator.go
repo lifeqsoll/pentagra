@@ -49,7 +49,7 @@ type scanDependencies struct {
 	PostgresCredentials     *audit.PostgresCredentials
 }
 
-func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDependencies) *cobra.Command {
+func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
 	var targetInputs []string
 	var targetFile, profileID, scopeFile, outputPath string
 	var modulesToRun, excludedModules, portInputs []string
@@ -60,134 +60,42 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 	var dryRun, localMode, ackAuthorized, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "scan",
-		Short: "Run an authorized profile or planned module audit",
+		Short: "Run an authorized profile through the planner and adapters",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun, localMode) {
-				if profileID == "postgresql" {
-					configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, !dryRun, os.Getenv)
-					if err != nil {
-						return err
-					}
-					dependencies = configured
-				}
-				return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
+			if strings.TrimSpace(profileID) == "" {
+				return errors.New("scan requires --profile")
 			}
-			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
+			if profileID == "postgresql" {
+				configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, !dryRun, os.Getenv)
+				if err != nil {
+					return err
+				}
+				dependencies = configured
+			}
+			return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
 		},
 	}
 	command.Flags().StringVarP(&profileID, "profile", "p", "", "Profile from the built-in catalog")
-	command.Flags().StringArrayVarP(&targetInputs, "target", "t", nil, "Цель: домен, IP, CIDR или URL; можно повторять")
-	command.Flags().StringVar(&targetFile, "target-file", "", "Файл целей, по одной цели на строку")
-	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
-	command.Flags().StringArrayVar(&modulesToRun, "modules", nil, "Модуль для запуска; можно повторять")
-	command.Flags().StringArrayVar(&excludedModules, "exclude", nil, "Модуль, который нужно исключить; можно повторять")
-	command.Flags().StringVar(&preset, "preset", "", "Профиль запуска: passive, standard или deep")
-	command.Flags().IntVar(&threads, "threads", 0, "Максимальная параллельность (не выше лимита scope)")
-	command.Flags().IntVar(&rate, "rate", 0, "Максимальная скорость запросов в секунду (не выше лимита scope)")
-	command.Flags().DurationVar(&timeout, "timeout", 0, "Максимальный таймаут каждой задачи (не выше лимита модуля)")
-	command.Flags().StringArrayVar(&portInputs, "ports", nil, "Порты или диапазоны TCP, например 80,443,8000-8010")
-	command.Flags().BoolVar(&dryRun, "dry-run", false, "Показать разрешённый план без запуска инструментов и создания базы")
-	command.Flags().BoolVar(&localMode, "local", false, "Запустить локальный read-only профиль для цели local")
-	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку перечисленных целей")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
-	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить JSON-отчёт внутри workspace")
-	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Явная роль PostgreSQL для legacy-профиля (или PGUSER)")
-	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Явная база PostgreSQL для legacy-профиля (или PGDATABASE)")
-	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Имя переменной с паролем PostgreSQL для legacy-профиля")
+	command.Flags().StringArrayVarP(&targetInputs, "target", "t", nil, "Target: domain, IP address, CIDR, or URL; repeat to add targets")
+	command.Flags().StringVar(&targetFile, "target-file", "", "Read one target per line from a file")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the YAML authorization scope file")
+	command.Flags().StringArrayVar(&modulesToRun, "modules", nil, "Module to include; repeat to add modules")
+	command.Flags().StringArrayVar(&excludedModules, "exclude", nil, "Module to exclude; repeat to add modules")
+	command.Flags().StringVar(&preset, "preset", "", "Execution preset: passive, standard, or deep")
+	command.Flags().IntVar(&threads, "threads", 0, "Maximum task concurrency; cannot exceed the scope limit")
+	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed the scope limit")
+	command.Flags().DurationVar(&timeout, "timeout", 0, "Maximum task timeout; cannot exceed the module limit")
+	command.Flags().StringArrayVar(&portInputs, "ports", nil, "TCP ports or ranges, for example 80,443,8000-8010")
+	command.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and print the plan without running adapters or creating a scan record")
+	command.Flags().BoolVar(&localMode, "local", false, "Run a local read-only profile against the local host")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
+	command.Flags().StringVar(&outputPath, "output", "", "Atomically save a JSON report inside the workspace")
+	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Explicit PostgreSQL role for startup metadata and the read-only audit; defaults to PGUSER")
+	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Explicit PostgreSQL database for startup metadata and the read-only audit; defaults to PGDATABASE")
+	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Environment variable containing the PostgreSQL password; its value is never persisted")
 	return command
-}
-
-// The original profile runner remains compatible while explicit planner flags
-// use the resumable orchestrator.
-func runLegacyScan(cmd *cobra.Command, runner audit.Runner, profileID, targetInput, scopeFile, outputPath string, localMode, ackAuthorized, jsonOutput bool, pgUser, pgDatabase, pgPasswordEnv string) error {
-	if profileID == "" {
-		return errors.New("scan requires --profile")
-	}
-	if scopeFile == "" {
-		return errors.New("scan requires --scope with an explicit authorization scope")
-	}
-	if !ackAuthorized {
-		return errors.New("scan requires --ack-authorized to confirm authorization for the listed target")
-	}
-	if strings.TrimSpace(targetInput) == "" {
-		if !localMode {
-			return errors.New("scan requires --target; local profiles require --local")
-		}
-		targetInput = "local"
-	}
-	parsedTargets, err := target.Parse(targetInput)
-	if err != nil {
-		return fmt.Errorf("parse target: %w", err)
-	}
-	if len(parsedTargets) != 1 {
-		return errors.New("legacy profile scan accepts exactly one target; use --modules or --dry-run for orchestration")
-	}
-	authorized, err := readScope(scopeFile)
-	if err != nil {
-		return err
-	}
-	if profileID == "postgresql" {
-		if !validEnvironmentName(pgPasswordEnv) {
-			return errors.New("--pg-password-env must name a valid environment variable")
-		}
-		scanRunner := runner
-		if pgUser != "" {
-			scanRunner.Postgres.StartupUser = pgUser
-		}
-		if pgDatabase != "" {
-			scanRunner.Postgres.StartupDatabase = pgDatabase
-		}
-		password := os.Getenv(pgPasswordEnv)
-		if pgUser != "" && pgDatabase != "" && password != "" {
-			scanRunner.PostgresCredentials = &audit.PostgresCredentials{User: pgUser, Database: pgDatabase, Password: password}
-		}
-		runner = scanRunner
-	}
-	auditReport, err := runner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
-	if err != nil {
-		return fmt.Errorf("scan: %w", err)
-	}
-	if outputPath != "" {
-		outputPath, err = writeAuditReport(outputPath, auditReport)
-		if err != nil {
-			return err
-		}
-	}
-	if jsonOutput {
-		return report.WriteJSON(cmd.OutOrStdout(), auditReport)
-	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTAGRA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
-		return err
-	}
-	if outputPath != "" {
-		_, err = fmt.Fprintf(cmd.OutOrStdout(), "Report: %s\n", outputPath)
-	}
-	return err
-}
-
-func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []string, targetFile string, included, excluded, ports []string, dryRun, localMode bool) bool {
-	if localMode {
-		return true
-	}
-	for _, input := range targets {
-		if strings.EqualFold(strings.TrimSpace(input), "local") {
-			return true
-		}
-	}
-	switch profileID {
-	case "mail-security", "passive-attack-surface", "network-service-audit", "postgresql":
-		return true
-	}
-	if len(targets) > 1 || targetFile != "" || len(included) > 0 || len(excluded) > 0 || len(ports) > 0 || dryRun {
-		return true
-	}
-	for _, name := range []string{"preset", "threads", "rate", "timeout"} {
-		if cmd.Flags().Changed(name) {
-			return true
-		}
-	}
-	return false
 }
 
 func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string) error {
@@ -349,7 +257,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	var ackAuthorized, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "resume SCAN_ID",
-		Short: "Продолжить незавершённые задачи сохранённого скана",
+		Short: "Resume incomplete tasks in a saved scan",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if scopeFile == "" {
@@ -372,16 +280,16 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 			return resumeScan(cmd, dependencies, args[0], scopeFile, threads, rate, timeout, jsonOutput, outputPath)
 		},
 	}
-	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к актуальному YAML-файлу авторизации")
-	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить текущую авторизацию для сохранённых целей")
-	command.Flags().IntVar(&threads, "threads", 0, "Максимальная параллельность (не выше обоих scope)")
-	command.Flags().IntVar(&rate, "rate", 0, "Максимальная скорость запросов в секунду (не выше обоих scope)")
-	command.Flags().DurationVar(&timeout, "timeout", 0, "Таймаут задачи (не выше сохранённого лимита)")
-	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Явная роль PostgreSQL для passwordless StartupMessage и read-only audit")
-	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Явная база PostgreSQL для StartupMessage и read-only audit")
-	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Имя переменной окружения с паролем PostgreSQL; значение пароля не сохраняется")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
-	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить JSON-отчёт внутри workspace")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the current YAML authorization scope file")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm current authorization for the saved targets")
+	command.Flags().IntVar(&threads, "threads", 0, "Maximum concurrency; cannot exceed either scope limit")
+	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed either scope limit")
+	command.Flags().DurationVar(&timeout, "timeout", 0, "Task timeout; cannot exceed the saved limit")
+	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Explicit PostgreSQL role for passwordless startup metadata and the read-only audit")
+	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Explicit PostgreSQL database for startup metadata and the read-only audit")
+	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Environment variable containing the PostgreSQL password; its value is never persisted")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
+	command.Flags().StringVar(&outputPath, "output", "", "Atomically save a JSON report inside the workspace")
 	return command
 }
 

@@ -38,7 +38,7 @@ cd dist && sha256sum -c SHA256SUMS
 - Provides searchable Markdown research notes with tags, `[[wikilinks]]`, backlinks, revision history, bounded attachments, and an Obsidian-compatible ZIP export.
 - Exports graph data as JSON, GraphML, CSV, Mermaid, or DOT. SVG and PNG graph images are rendered locally in the browser.
 
-Scan coverage differs between the built-in single-target profile runner and the multi-target planner/orchestrator. Every built-in module marked implemented currently has a planner adapter; the adapters and remaining coverage limits are described in [Current Execution Coverage](docs/CAPABILITIES.md).
+Every scan profile, including single-target and local scans, uses the same planner and orchestrator. All built-in modules marked implemented have adapters; their behavior and remaining coverage limits are described in [Current Execution Coverage](docs/CAPABILITIES.md).
 
 ## Run an authorized audit
 

@@ -75,11 +75,11 @@ Supported presets are `passive`, `standard`, and `deep`. Presets change the sele
 
 ### Execution path and adapter coverage
 
-A single-target scan without planner-specific options uses the built-in profile runner, except `mail-security`, `passive-attack-surface`, and `network-service-audit`, which route automatically to the planner/orchestrator. Adding `--modules`, `--exclude`, `--ports`, `--target-file`, multiple targets, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` also selects the planner/orchestrator path.
+Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
 
-All implemented built-in modules have planner adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL checks. `penta modules list` shows catalog state, planner adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes. Planner runs do not fall back to the built-in profile runner.
+All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
-The PostgreSQL and local inventory profiles are available through the built-in profile runner, which accepts one target and does not create resumable SQLite scan tasks. The `proxy-vpn` profile is also available there. For exact profile/module coverage and the remaining technical limits, see [Current Execution Coverage](CAPABILITIES.md).
+PostgreSQL, Proxy/VPN, web, email, network, and local inventory profiles all create resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
 
 | Option | Meaning |
 |---|---|

@@ -1,6 +1,6 @@
 # Current Execution Coverage
 
-PENTAGRA currently has two scan paths. The built-in profile runner handles one target at a time and writes a JSON report. The planner and orchestrator handle multi-target plans, module selection, presets, scheduling, SQLite checkpoints, and resume. All built-in modules marked `implemented` have a planner adapter.
+Every `penta scan` profile uses the planner and orchestrator, including single-target and local scans. The unified path handles module selection, presets, scheduling, SQLite checkpoints, and resume. All built-in modules marked `implemented` have a planner adapter.
 
 ## Orchestrator adapters
 
@@ -23,23 +23,9 @@ These modules currently have adapters registered in the planner/orchestrator:
 
 `penta modules list` reports catalog state, planner adapter availability, and installed status for required external tools in separate columns. A missing adapter is rejected during preflight before the scan database is opened or a scan record is created. Missing external tools still produce the adapter's explicit skip/failure result.
 
-## Built-in profile runner
+## Scan path
 
-When `penta scan` receives one target and no planner-specific options, it uses the built-in profile runner. It currently supports:
-
-- Web metadata profiles: `https-landing`, `web-application`, and `rest-api`.
-- `dns-server`.
-- PostgreSQL external protocol checks, optional authenticated catalog-only checks, and local configuration checks through `postgresql`.
-- Remote or local `proxy-vpn` metadata collection.
-- Local read-only profiles: `linux-vps`, `internal-network`, `vpn`, and `proxy-infrastructure`.
-
-This path does not use the orchestrator scheduler or its SQLite task checkpoints and cannot resume a profile run.
-
-## Which path a scan uses
-
-Planner/orchestrator mode is selected for `mail-security`, `passive-attack-surface`, and `network-service-audit`, and when the command includes multiple `--target` values, `--target-file`, `--modules`, `--exclude`, `--ports`, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` option. `--dry-run` only prints the plan. Adapter coverage is checked before a real scan starts; the planner does not fall back to the built-in profile implementation.
-
-The profiles `mail-security`, `passive-attack-surface`, and `network-service-audit` use modules that are all registered in the orchestrator and route there automatically. Web, PostgreSQL, proxy/VPN, and local inventory modules also have adapters when explicitly selected in planner mode.
+Every `penta scan` profile uses the planner and orchestrator, including single-target and local profiles. The same scope checks, module adapters, task checkpoints, report normalization, and resume behavior apply throughout. `--modules`, `--exclude`, `--ports`, `--target-file`, `--preset`, `--threads`, `--rate`, and `--timeout` customize that plan. `--dry-run` validates and prints the plan without running adapters or creating a scan record.
 
 ## Coverage limits
 

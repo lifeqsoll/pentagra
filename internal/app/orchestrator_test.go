@@ -10,7 +10,6 @@ import (
 	"testing"
 	"testing/fstest"
 
-	"github.com/spf13/cobra"
 	"penta/internal/audit"
 	"penta/internal/modules"
 	"penta/internal/report"
@@ -23,12 +22,6 @@ import (
 	"penta/internal/target"
 	builtinmodules "penta/modules"
 )
-
-func TestPostgreSQLProfileUsesOrchestratorByDefault(t *testing.T) {
-	if !shouldUseOrchestrator(&cobra.Command{}, "postgresql", []string{"db.example.test"}, "", nil, nil, nil, false, false) {
-		t.Fatal("postgresql profile should use the resumable module orchestrator by default")
-	}
-}
 
 func TestScanStatusReflectsPartialModuleOutcomes(t *testing.T) {
 	got := scanStatus(context.Background(), map[string]scanner.TaskResult{
@@ -60,7 +53,7 @@ func TestPostgreSQLCLIUsesAdaptersAndDoesNotPersistRuntimePassword(t *testing.T)
 		OpenStore: storage.Open,
 		NewScanID: func() (string, error) { return scanID, nil },
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	var output strings.Builder
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -289,7 +282,7 @@ func TestOrchestratorRunsLocalModulesAgainstFakeReadOnlySources(t *testing.T) {
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	var output strings.Builder
 	command.SetOut(&output)
 	command.SetErr(&output)

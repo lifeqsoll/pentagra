@@ -19,15 +19,21 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 
 	"penta/internal/audit"
+	"penta/internal/modules"
+	"penta/internal/profiles"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/storage"
 	"penta/internal/target"
 	toolmanager "penta/internal/tools"
+	builtinmodules "penta/modules"
+	builtinprofiles "penta/profiles"
 	"testing/fstest"
 )
 
@@ -40,6 +46,78 @@ func runCommand(t *testing.T, args ...string) (string, error) {
 	cmd.SetArgs(args)
 	err := cmd.Execute()
 	return output.String(), err
+}
+
+// newScanCommandWithRunner keeps the old built-in profile runner available to
+// tests that exercise its lower-level collectors. The registered CLI command
+// always uses the orchestrator.
+func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
+	var profileID, targetInput, scopeFile string
+	pgUser, pgDatabase, pgPasswordEnv := "", "", "PGPASSWORD"
+	var localMode, ackAuthorized, jsonOutput bool
+	command := &cobra.Command{
+		Use:   "scan-test",
+		Short: "Run a built-in profile collector test",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			if profileID == "" {
+				return errors.New("scan requires --profile")
+			}
+			if scopeFile == "" {
+				return errors.New("scan requires --scope with an explicit authorization scope")
+			}
+			if !ackAuthorized {
+				return errors.New("scan requires --ack-authorized to confirm authorization for the listed target")
+			}
+			if strings.TrimSpace(targetInput) == "" {
+				if !localMode {
+					return errors.New("scan requires --target; local profiles require --local")
+				}
+				targetInput = "local"
+			}
+			parsedTargets, err := target.Parse(targetInput)
+			if err != nil {
+				return fmt.Errorf("parse target: %w", err)
+			}
+			if len(parsedTargets) != 1 {
+				return errors.New("scan accepts exactly one target")
+			}
+			authorized, err := readScope(scopeFile)
+			if err != nil {
+				return err
+			}
+			if profileID == "postgresql" {
+				if !validEnvironmentName(pgPasswordEnv) {
+					return errors.New("--pg-password-env must name a valid environment variable")
+				}
+				if pgUser != "" {
+					runner.Postgres.StartupUser = pgUser
+				}
+				if pgDatabase != "" {
+					runner.Postgres.StartupDatabase = pgDatabase
+				}
+				password := os.Getenv(pgPasswordEnv)
+				if pgUser != "" && pgDatabase != "" && password != "" {
+					runner.PostgresCredentials = &audit.PostgresCredentials{User: pgUser, Database: pgDatabase, Password: password}
+				}
+			}
+			auditReport, err := runner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
+			if err != nil {
+				return fmt.Errorf("scan: %w", err)
+			}
+			return report.WriteJSON(cmd.OutOrStdout(), auditReport)
+		},
+	}
+	command.Flags().StringVarP(&profileID, "profile", "p", "", "Audit profile ID")
+	command.Flags().StringVarP(&targetInput, "target", "t", "", "Domain, IP address, CIDR, or URL")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the YAML authorization scope file")
+	command.Flags().BoolVar(&localMode, "local", false, "Run a local read-only profile")
+	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Explicit PostgreSQL role")
+	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Explicit PostgreSQL database")
+	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Environment variable containing the PostgreSQL password")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
+	return command
 }
 
 func TestRootCommandsAreRegistered(t *testing.T) {
@@ -355,7 +433,7 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
 	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
-	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{})
+	command := newScanCommandWithDependencies(scanDependencies{})
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -375,7 +453,7 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	}
 }
 
-func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
+func TestOrchestratedProfilesUseAdaptersByDefault(t *testing.T) {
 	tests := []struct {
 		profile string
 		target  string
@@ -402,7 +480,7 @@ func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
 				Adapters:  func(string) (map[string]scanner.Adapter, error) { return adapters, nil },
 				OpenStore: storage.Open,
 			}
-			command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+			command := newScanCommandWithDependencies(dependencies)
 			var output bytes.Buffer
 			command.SetOut(&output)
 			command.SetErr(&output)
@@ -417,12 +495,154 @@ func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
 	}
 }
 
+func TestEveryImplementedProfileUsesOrchestratorByDefault(t *testing.T) {
+	t.Setenv("PGUSER", "")
+	t.Setenv("PGDATABASE", "")
+	t.Setenv("PGPASSWORD", "")
+	profileRegistry, err := profiles.LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moduleRegistry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapterIDs := make(map[string]scanner.Adapter)
+	for _, module := range moduleRegistry.List() {
+		adapterIDs[module.ID] = scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		})
+	}
+	for _, profile := range profileRegistry.List() {
+		if profile.Status != profiles.StatusImplemented {
+			continue
+		}
+		t.Run(profile.ID, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PENTA_ROOT", root)
+			scopePath := writeCompletePlannerScope(t)
+			var calls atomic.Int32
+			adapters := make(map[string]scanner.Adapter, len(adapterIDs))
+			for moduleID := range adapterIDs {
+				adapters[moduleID] = scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+					calls.Add(1)
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				})
+			}
+			dependencies := scanDependencies{
+				Adapters:  func(string) (map[string]scanner.Adapter, error) { return adapters, nil },
+				OpenStore: storage.Open,
+			}
+			command := newScanCommandWithDependencies(dependencies)
+			var output bytes.Buffer
+			command.SetOut(&output)
+			command.SetErr(&output)
+			args := []string{"-p", profile.ID, "-s", scopePath, "--ack-authorized", "--json"}
+			if isLocalProfile(profile.ID) {
+				args = append(args, "--local")
+			} else {
+				args = append(args, "-t", defaultProfileTestTarget(profile.ID))
+			}
+			command.SetArgs(args)
+			if err := command.Execute(); err != nil {
+				t.Fatalf("default profile scan: %v; output=%s", err, output.String())
+			}
+			if calls.Load() == 0 {
+				t.Fatal("profile was handled outside the planner adapter path")
+			}
+			if _, err := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); err != nil {
+				t.Fatalf("default scan did not create the orchestrator database: %v", err)
+			}
+		})
+	}
+}
+
+func TestCommandHelpAndFlagDescriptionsUseEnglish(t *testing.T) {
+	root := NewRootCommand("test")
+	var inspect func(*cobra.Command)
+	inspect = func(command *cobra.Command) {
+		t.Helper()
+		for label, value := range map[string]string{"short": command.Short, "long": command.Long, "example": command.Example} {
+			for _, character := range value {
+				if unicode.Is(unicode.Cyrillic, character) {
+					t.Errorf("command %q %s contains non-English help text %q", command.CommandPath(), label, value)
+					break
+				}
+			}
+		}
+		command.Flags().VisitAll(func(flag *pflag.Flag) {
+			for _, character := range flag.Usage {
+				if unicode.Is(unicode.Cyrillic, character) {
+					t.Errorf("command %q flag --%s contains non-English help text %q", command.CommandPath(), flag.Name, flag.Usage)
+					break
+				}
+			}
+		})
+		for _, child := range command.Commands() {
+			inspect(child)
+		}
+	}
+	inspect(root)
+}
+
+func isLocalProfile(profileID string) bool {
+	switch profileID {
+	case "internal-network", "linux-vps", "vpn", "proxy-infrastructure":
+		return true
+	default:
+		return false
+	}
+}
+
+func defaultProfileTestTarget(profileID string) string {
+	switch profileID {
+	case "https-landing", "web-application", "rest-api":
+		return "https://127.0.0.1:443"
+	case "mail-security":
+		return "mail.example.test:25"
+	case "postgresql":
+		return "127.0.0.1:5432"
+	case "proxy-vpn":
+		return "http://127.0.0.1:80"
+	case "dns-server", "passive-attack-surface":
+		return "example.test"
+	default:
+		return "127.0.0.1"
+	}
+}
+
+func writeCompletePlannerScope(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := `engagement:
+  name: planner default routing test
+  authorized: true
+targets:
+  domains: [example.test, mail.example.test]
+  ips: [127.0.0.1]
+policy:
+  passive: true
+  active_scanning: true
+  authenticated_audit: true
+  max_rate: 1000
+  max_concurrency: 64
+  max_hosts: 32
+  allowed_ports: [22, 25, 80, 110, 143, 443, 465, 5432, 587, 993, 995]
+  allowed_methods: [DNS_QUERY, SUBDOMAIN_DISCOVERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, TLS_HANDSHAKE, HEAD, NUCLEI_HTTP_SAFE, NETWORK_SERVICE_AUDIT, PG_SSL_REQUEST, PG_AUTH_READONLY, LOCAL_READ]
+  allowed_categories: [dns, email, http, tls, vulnerability, network, postgresql, local_inventory]
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
 func TestMissingPlannerAdapterFailsBeforeOpeningOrCreatingScanDatabase(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
 	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
 	openCalls := 0
-	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{
+	command := newScanCommandWithDependencies(scanDependencies{
 		Adapters:  func(string) (map[string]scanner.Adapter, error) { return map[string]scanner.Adapter{}, nil },
 		OpenStore: func(string) (*storage.Store, error) { openCalls++; return nil, errors.New("unexpected store open") },
 	})
@@ -458,7 +678,7 @@ func TestOrchestratedLocalModeCreatesLocalTargetWithoutNetworkInput(t *testing.T
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -497,7 +717,7 @@ func TestLocalFlagRoutesDefaultProfileThroughPlanner(t *testing.T) {
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	command.SetArgs([]string{"--profile", "linux-vps", "--local", "--scope", scopePath, "--ack-authorized", "--json"})
 	if err := command.Execute(); err != nil {
 		t.Fatalf("default local profile planner run: %v", err)
@@ -526,7 +746,7 @@ func TestOrchestratedLocalModeRejectsRemoteTargetBeforeAdapter(t *testing.T) {
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--local", "--target", "example.org", "--scope", scopePath, "--ack-authorized"})
 	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "--local") {
 		t.Fatalf("local mode with a remote target error = %v, want an explicit local-target error", err)
@@ -550,7 +770,7 @@ func TestOrchestratedLocalModeRejectsRemoteOnlyProfileBeforeAdapter(t *testing.T
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	command.SetArgs([]string{"--profile", "mail-security", "--modules", "email-dns-audit", "--local", "--scope", scopePath, "--ack-authorized"})
 	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "does not support --local") {
 		t.Fatalf("local mode with a remote profile error = %v, want unsupported-profile error", err)
@@ -574,7 +794,7 @@ func TestOrchestratedLocalTargetRequiresLocalFlag(t *testing.T) {
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--target", "local", "--scope", scopePath, "--ack-authorized"})
 	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "local planner targets require --local") {
 		t.Fatalf("local target without local flag error = %v, want explicit-mode error", err)
@@ -598,7 +818,7 @@ func TestOrchestratedLocalScopeDenialSkipsAdapter(t *testing.T) {
 		},
 		OpenStore: storage.Open,
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command := newScanCommandWithDependencies(dependencies)
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -636,7 +856,7 @@ func TestOrchestratedScanTargetFileKeepsOutOfScopeTargetsDenied(t *testing.T) {
 	if err := os.WriteFile(targetFile, []byte("127.0.0.1\nexample.org\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	command := newScanCommandWithDependencies(audit.Runner{}, scanDependencies{})
+	command := newScanCommandWithDependencies(scanDependencies{})
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -662,7 +882,7 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 			return scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{{ID: "ev-dns", Kind: "dns_answer", SourceTool: "dnsx", Content: "127.0.0.1"}}, Assets: []report.Asset{{ID: "asset-host", Type: "host", Name: "localhost", Address: "127.0.0.1", Source: "dns-inventory", Confidence: 1, EvidenceIDs: []string{"ev-dns"}}}}
 		})}, nil
 	}}
-	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	command := newScanCommandWithDependencies(deps)
 	var firstOutput bytes.Buffer
 	command.SetOut(&firstOutput)
 	command.SetErr(&firstOutput)
@@ -729,7 +949,7 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "retry me"}
 		})}, nil
 	}}
-	scanCommand := newScanCommandWithDependencies(audit.Runner{}, deps)
+	scanCommand := newScanCommandWithDependencies(deps)
 	var scanOutput bytes.Buffer
 	scanCommand.SetOut(&scanOutput)
 	scanCommand.SetErr(&scanOutput)
@@ -770,7 +990,7 @@ func TestOrchestratedScanPersistsCancellation(t *testing.T) {
 			return scanner.ModuleResult{Status: report.ExecutionCompleted}
 		})}, nil
 	}}
-	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	command := newScanCommandWithDependencies(deps)
 	ctx, cancel := context.WithCancel(context.Background())
 	command.SetContext(ctx)
 	var output bytes.Buffer
@@ -802,7 +1022,7 @@ func TestOrchestratedScanPersistsToolSkipReason(t *testing.T) {
 			return scanner.ModuleResult{Status: report.ExecutionSkippedMissingTool, Reason: "dnsx is not installed"}
 		})}, nil
 	}}
-	command := newScanCommandWithDependencies(audit.Runner{}, deps)
+	command := newScanCommandWithDependencies(deps)
 	var output bytes.Buffer
 	command.SetOut(&output)
 	command.SetErr(&output)
@@ -852,7 +1072,13 @@ func TestScanRunsBoundedWebProfileOnLoopback(t *testing.T) {
 	defer server.Close()
 	port := testServerPort(t, server.URL)
 	scopePath := writeProfileScope(t, port, "http", "HEAD")
-	output, err := runCommand(t, "scan", "-p", "web-application", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json")
+	command := newScanCommandWithRunner(audit.NewRunner())
+	var outputBuffer bytes.Buffer
+	command.SetOut(&outputBuffer)
+	command.SetErr(&outputBuffer)
+	command.SetArgs([]string{"-p", "web-application", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json"})
+	err := command.Execute()
+	output := outputBuffer.String()
 	if err != nil {
 		t.Fatalf("loopback scan: %v; output=%s", err, output)
 	}
@@ -885,7 +1111,13 @@ func TestScanRunsProxyVPNPanelDetectionOnLoopback(t *testing.T) {
 	defer server.Close()
 	port := testServerPort(t, server.URL)
 	scopePath := writeProfileScope(t, port, "http", "HEAD")
-	output, err := runCommand(t, "scan", "-p", "proxy-vpn", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json")
+	command := newScanCommandWithRunner(audit.NewRunner())
+	var outputBuffer bytes.Buffer
+	command.SetOut(&outputBuffer)
+	command.SetErr(&outputBuffer)
+	command.SetArgs([]string{"-p", "proxy-vpn", "-t", server.URL, "--scope", scopePath, "--ack-authorized", "--json"})
+	err := command.Execute()
+	output := outputBuffer.String()
 	if err != nil {
 		t.Fatalf("loopback Proxy/VPN scan: %v; output=%s", err, output)
 	}
@@ -1242,15 +1474,10 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "accepts 1 arg") || strings.Contains(err.Error(), "not available yet") {
 		t.Fatalf("resume should be a real command requiring a scan ID, output=%q err=%v", output, err)
 	}
-	for _, item := range []struct {
-		name  string
-		phase string
-	}{
-		{"compare", "Phase 9"}, {"update", "Phase 9"},
-	} {
-		output, err := runCommand(t, item.name)
-		if err == nil || !strings.Contains(err.Error(), item.phase) || !strings.Contains(err.Error(), "not available yet") {
-			t.Errorf("%s should remain an explicit placeholder, output=%q err=%v", item.name, output, err)
+	for _, name := range []string{"compare", "update"} {
+		output, err := runCommand(t, name)
+		if err == nil || !strings.Contains(err.Error(), "unavailable") || strings.Contains(err.Error(), "Phase") {
+			t.Errorf("%s should report its plain unavailable status, output=%q err=%v", name, output, err)
 		}
 	}
 }

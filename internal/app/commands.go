@@ -2,7 +2,6 @@ package app
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,7 +13,6 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
-	"penta/internal/audit"
 	"penta/internal/config"
 	"penta/internal/modules"
 	"penta/internal/profiles"
@@ -22,7 +20,6 @@ import (
 	"penta/internal/scanner"
 	"penta/internal/scope"
 	"penta/internal/storage"
-	"penta/internal/target"
 	toolmanager "penta/internal/tools"
 	builtinmodules "penta/modules"
 	builtinprofiles "penta/profiles"
@@ -42,127 +39,13 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newDetectCommand())
 	root.AddCommand(newScanCommand())
 	root.AddCommand(newResumeCommand())
-	for _, item := range []struct {
-		name  string
-		phase int
-	}{
-		{name: "compare", phase: 9},
-		{name: "update", phase: 9},
-	} {
-		root.AddCommand(unavailableCommand(item.name, item.phase))
+	for _, name := range []string{"compare", "update"} {
+		root.AddCommand(unavailableCommand(name))
 	}
 }
 
 func newScanCommand() *cobra.Command {
-	runner := audit.NewRunner()
-	runner.Local = audit.LinuxCollector{}
-	runner.ToolStatus = scanToolStatusProvider{factory: defaultToolManagerFactory}
-	return newScanCommandWithDependencies(runner, scanDependencies{})
-}
-
-type scanToolStatusProvider struct {
-	factory toolManagerFactory
-}
-
-func (provider scanToolStatusProvider) StatusForIDs(ctx context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	factory := provider.factory
-	if factory == nil {
-		factory = defaultToolManagerFactory
-	}
-	manager, err := factory("")
-	if err != nil {
-		return nil, err
-	}
-	return manager.StatusForIDs(ctx, ids)
-}
-
-func newScanCommandWithRunner(runner audit.Runner) *cobra.Command {
-	var profileID, targetInput, scopeFile, outputPath string
-	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
-	var localMode, ackAuthorized, jsonOutput bool
-	command := &cobra.Command{
-		Use:   "scan",
-		Short: "Выполнить один ограниченный профиль в разрешённой области",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			if profileID == "" {
-				return errors.New("scan requires --profile")
-			}
-			if scopeFile == "" {
-				return errors.New("scan requires --scope with an explicit authorization scope")
-			}
-			if !ackAuthorized {
-				return errors.New("scan requires --ack-authorized to confirm authorization for the listed target")
-			}
-			if strings.TrimSpace(targetInput) == "" {
-				if !localMode {
-					return errors.New("scan requires --target; local profiles require --local")
-				}
-				targetInput = "local"
-			}
-			parsedTargets, err := target.Parse(targetInput)
-			if err != nil {
-				return fmt.Errorf("parse target: %w", err)
-			}
-			if len(parsedTargets) != 1 {
-				return errors.New("scan accepts exactly one target")
-			}
-			authorized, err := readScope(scopeFile)
-			if err != nil {
-				return err
-			}
-			scanRunner := runner
-			if profileID == "postgresql" {
-				if !validEnvironmentName(pgPasswordEnv) {
-					return errors.New("--pg-password-env must name a valid environment variable")
-				}
-				if pgUser != "" {
-					scanRunner.Postgres.StartupUser = pgUser
-				}
-				if pgDatabase != "" {
-					scanRunner.Postgres.StartupDatabase = pgDatabase
-				}
-				password := os.Getenv(pgPasswordEnv)
-				if pgUser != "" && pgDatabase != "" && password != "" {
-					scanRunner.PostgresCredentials = &audit.PostgresCredentials{User: pgUser, Database: pgDatabase, Password: password}
-				}
-			}
-			auditReport, err := scanRunner.Run(cmd.Context(), profileID, parsedTargets[0], authorized, localMode)
-			if err != nil {
-				return fmt.Errorf("scan: %w", err)
-			}
-			if outputPath != "" {
-				outputPath, err = writeAuditReport(outputPath, auditReport)
-				if err != nil {
-					return err
-				}
-			}
-			if jsonOutput {
-				return report.WriteJSON(cmd.OutOrStdout(), auditReport)
-			}
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "PENTAGRA PROFILE REPORT\nProfile: %s\nEvidence: %d\nFindings: %d\n", profileID, len(auditReport.Evidence), len(auditReport.Findings)); err != nil {
-				return err
-			}
-			if outputPath != "" {
-				_, err = fmt.Fprintf(cmd.OutOrStdout(), "Report: %s\n", outputPath)
-			}
-			return err
-		},
-	}
-	command.Flags().StringVarP(&profileID, "profile", "p", "", "Профиль: https-landing, web-application, rest-api, dns-server, postgresql, linux-vps, internal-network, vpn, proxy-infrastructure или proxy-vpn")
-	command.Flags().StringVarP(&targetInput, "target", "t", "", "Одна цель: домен, IP или URL; для --local можно опустить")
-	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
-	command.Flags().BoolVar(&localMode, "local", false, "Запустить локальный read-only профиль для цели local")
-	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Явная роль PostgreSQL для безпарольной StartupMessage и optional read-only аудита (или PGUSER)")
-	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Явная база PostgreSQL для StartupMessage и read-only аудита (или PGDATABASE)")
-	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Имя переменной окружения с паролем PostgreSQL; значение пароля не передаётся в argv и не попадает в отчёт")
-	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку цели")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
-	command.Flags().StringVar(&outputPath, "output", "", "Атомарно сохранить приватный JSON-отчёт внутри workspace")
-	return command
+	return newScanCommandWithDependencies(scanDependencies{})
 }
 
 func validEnvironmentName(name string) bool {
@@ -177,14 +60,14 @@ func validEnvironmentName(name string) bool {
 	return true
 }
 
-func unavailableCommand(name string, phase int) *cobra.Command {
+func unavailableCommand(name string) *cobra.Command {
 	return &cobra.Command{
 		Use:                name + " [flags]",
-		Short:              fmt.Sprintf("Недоступно до реализации Phase %d", phase),
+		Short:              "Unavailable",
 		DisableFlagParsing: true,
 		Args:               cobra.ArbitraryArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return fmt.Errorf("%s is not available yet (Phase %d)", cmd.Name(), phase)
+			return fmt.Errorf("%s is unavailable", cmd.Name())
 		},
 	}
 }
@@ -307,7 +190,7 @@ func pathWithin(root, candidate string) bool {
 func newProfilesCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "profiles",
-		Short: "Список встроенных профилей аудита",
+		Short: "List built-in audit profiles",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 && args[0] != "list" {
@@ -522,7 +405,7 @@ func newDoctorCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 			return writeToolStatuses(cmd.OutOrStdout(), statuses)
 		},
 	}
-	command.Flags().StringVar(&configFile, "config", "", "Путь к YAML-конфигурации")
+	command.Flags().StringVar(&configFile, "config", "", "Path to the YAML configuration file")
 	return command
 }
 
@@ -530,7 +413,7 @@ func newConfigCommand() *cobra.Command {
 	var file string
 	command := &cobra.Command{
 		Use:   "config",
-		Short: "Показать локальную конфигурацию",
+		Short: "Show the local configuration",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if len(args) == 1 && args[0] != "show" {
@@ -548,19 +431,19 @@ func newConfigCommand() *cobra.Command {
 			return err
 		},
 	}
-	command.Flags().StringVar(&file, "file", "", "Путь к YAML-конфигурации")
+	command.Flags().StringVar(&file, "file", "", "Path to the YAML configuration file")
 	return command
 }
 
 func newScopeCommand() *cobra.Command {
 	command := &cobra.Command{
 		Use:   "scope",
-		Short: "Проверить разрешение действия по файлу scope",
+		Short: "Check an action against an authorization scope",
 		Args:  cobra.ExactArgs(1),
 	}
 	check := &cobra.Command{
 		Use:   "check",
-		Short: "Проверить одно действие без сетевого обращения",
+		Short: "Check one action without making a network request",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			file, _ := cmd.Flags().GetString("file")
@@ -598,15 +481,15 @@ func newScopeCommand() *cobra.Command {
 			return err
 		},
 	}
-	check.Flags().String("file", "", "Путь к YAML-файлу scope")
-	check.Flags().String("host", "", "Хост или IP для проверки")
-	check.Flags().Int("port", 0, "Порт действия")
-	check.Flags().String("action", string(scope.ActionPassive), "Тип действия: passive, active, authenticated, config_read")
-	check.Flags().String("category", "", "Категория действия")
-	check.Flags().String("method", "", "Метод действия")
-	check.Flags().Int("rate", 1, "Запрашиваемая частота")
-	check.Flags().Int("concurrency", 1, "Запрашиваемая параллельность")
-	check.Flags().Int("hosts", 1, "Количество хостов")
+	check.Flags().String("file", "", "Path to the YAML scope file")
+	check.Flags().String("host", "", "Host name or IP address to check")
+	check.Flags().Int("port", 0, "Port required by the action")
+	check.Flags().String("action", string(scope.ActionPassive), "Action type: passive, active, authenticated, or config_read")
+	check.Flags().String("category", "", "Action category")
+	check.Flags().String("method", "", "Action method")
+	check.Flags().Int("rate", 1, "Requested request rate")
+	check.Flags().Int("concurrency", 1, "Requested concurrency")
+	check.Flags().Int("hosts", 1, "Number of requested hosts")
 	command.AddCommand(check)
 	return command
 }
@@ -615,7 +498,7 @@ func newReportCommand() *cobra.Command {
 	var input, outputPath, format string
 	command := &cobra.Command{
 		Use:   "report",
-		Short: "Проверить и экспортировать существующий JSON-отчёт",
+		Short: "Validate and export an existing JSON report",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if input == "" {
@@ -675,9 +558,9 @@ func newReportCommand() *cobra.Command {
 			return nil
 		},
 	}
-	command.Flags().StringVar(&input, "input", "", "Путь к существующему JSON-отчёту")
-	command.Flags().StringVarP(&outputPath, "output", "o", "", "Новый путь вывода; существующие файлы не перезаписываются")
-	command.Flags().StringVar(&format, "format", "markdown", "Формат: markdown или json")
+	command.Flags().StringVar(&input, "input", "", "Path to the existing JSON report")
+	command.Flags().StringVarP(&outputPath, "output", "o", "", "Output path; existing files are never overwritten")
+	command.Flags().StringVar(&format, "format", "markdown", "Output format: markdown or json")
 	return command
 }
 

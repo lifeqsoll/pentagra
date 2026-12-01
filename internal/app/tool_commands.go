@@ -25,15 +25,15 @@ func newToolsCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 	var configPath string
 	command := &cobra.Command{
 		Use:   "tools",
-		Short: "Просмотреть и управлять локальными инструментами",
+		Short: "Inspect and manage local security tools",
 		Args:  cobra.NoArgs,
 	}
-	command.PersistentFlags().StringVar(&configPath, "config", "", "Путь к YAML-конфигурации")
+	command.PersistentFlags().StringVar(&configPath, "config", "", "Path to the YAML configuration file")
 
 	var listJSON bool
 	list := &cobra.Command{
 		Use:   "list",
-		Short: "Показать встроенный каталог инструментов",
+		Short: "List tools available in the built-in catalog",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			manager, err := factory(configPath)
@@ -55,12 +55,12 @@ func newToolsCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 			return nil
 		},
 	}
-	list.Flags().BoolVar(&listJSON, "json", false, "Вывести JSON")
+	list.Flags().BoolVar(&listJSON, "json", false, "Print JSON output")
 
 	var statusJSON bool
 	status := &cobra.Command{
 		Use:   "status",
-		Short: "Проверить версии локально доступных инструментов",
+		Short: "Check versions of locally available tools",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			manager, err := factory(configPath)
@@ -77,7 +77,7 @@ func newToolsCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 			return writeToolStatuses(cmd.OutOrStdout(), statuses)
 		},
 	}
-	status.Flags().BoolVar(&statusJSON, "json", false, "Вывести JSON")
+	status.Flags().BoolVar(&statusJSON, "json", false, "Print JSON output")
 
 	command.AddCommand(list, status, newToolInstallCommand("install", factory, &configPath), newToolInstallCommand("update", factory, &configPath))
 	return command
@@ -89,7 +89,7 @@ func newToolInstallCommand(action string, factory toolManagerFactory, configPath
 	var reportPath string
 	command := &cobra.Command{
 		Use:   action + " <tool-id>",
-		Short: "Установить закреплённую версию инструмента в workspace",
+		Short: "Install the catalog-pinned tool version into the workspace",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if !confirmed {
@@ -106,9 +106,9 @@ func newToolInstallCommand(action string, factory toolManagerFactory, configPath
 			return writeSetupResult(cmd, manager, report, reportPath, jsonOutput)
 		},
 	}
-	command.Flags().BoolVar(&confirmed, "yes", false, "Подтвердить загрузку и сборку выбранных инструментов")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
-	command.Flags().StringVar(&reportPath, "report", "", "Сохранить локальный JSON-отчёт внутри workspace")
+	command.Flags().BoolVar(&confirmed, "yes", false, "Confirm downloading and building the selected tools")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
+	command.Flags().StringVar(&reportPath, "report", "", "Save a local JSON report inside the workspace")
 	return command
 }
 
@@ -125,7 +125,7 @@ func newSetupCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 	var reportPath string
 	command := &cobra.Command{
 		Use:   "setup",
-		Short: "Установить набор закреплённых инструментов PENTAGRA",
+		Short: "Install a catalog-pinned PENTAGRA tool set",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if (preset == "") == (profile == "") {
@@ -156,12 +156,12 @@ func newSetupCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 			return writeSetupResult(cmd, manager, report, reportPath, jsonOutput)
 		},
 	}
-	command.Flags().StringVar(&preset, "preset", "", "Набор инструментов: core или full")
-	command.Flags().StringVar(&profile, "profile", "", "Выбрать инструменты для профиля")
-	command.Flags().BoolVar(&confirmed, "yes", false, "Подтвердить загрузку и сборку выбранных инструментов")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести JSON-отчёт")
-	command.Flags().StringVar(&reportPath, "report", "", "Сохранить локальный JSON-отчёт внутри workspace")
-	command.Flags().StringVar(&configPath, "config", "", "Путь к YAML-конфигурации")
+	command.Flags().StringVar(&preset, "preset", "", "Tool set: core or full")
+	command.Flags().StringVar(&profile, "profile", "", "Select tools required by a profile")
+	command.Flags().BoolVar(&confirmed, "yes", false, "Confirm downloading and building the selected tools")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
+	command.Flags().StringVar(&reportPath, "report", "", "Save a local JSON report inside the workspace")
+	command.Flags().StringVar(&configPath, "config", "", "Path to the YAML configuration file")
 	return command
 }
 

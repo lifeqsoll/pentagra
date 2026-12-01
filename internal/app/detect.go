@@ -32,7 +32,7 @@ func newDetectCommand() *cobra.Command {
 	var ackAuthorized, nonInteractive, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "detect",
-		Short: "Определить инфраструктурные признаки в разрешённой области",
+		Short: "Identify infrastructure metadata within the authorized scope",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if len(targets) == 0 && targetFile == "" {
@@ -97,13 +97,13 @@ func newDetectCommand() *cobra.Command {
 			return writeDetectionText(cmd.OutOrStdout(), output)
 		},
 	}
-	command.Flags().StringArrayVarP(&targets, "target", "t", nil, "Цель аудита; повторяйте флаг или задавайте список через запятую")
-	command.Flags().StringVar(&targetFile, "target-file", "", "Текстовый файл со списком целей, по одной на строку")
-	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Путь к YAML-файлу с разрешённой областью аудита")
-	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Подтвердить наличие разрешения на проверку всех целей")
-	command.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Не задавать вопросы; незаданные поля получают значение unknown")
-	command.Flags().BoolVar(&jsonOutput, "json", false, "Вывести структурированный JSON с доказательствами и неизвестными полями")
-	command.Flags().StringVar(&answersFile, "answers-file", "", "Путь к локальному файлу сохранённых ответов; по умолчанию используется каталог проекта")
+	command.Flags().StringArrayVarP(&targets, "target", "t", nil, "Audit target; repeat the flag or provide a comma-separated list")
+	command.Flags().StringVar(&targetFile, "target-file", "", "Text file with one target per line")
+	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the YAML authorization scope file")
+	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
+	command.Flags().BoolVar(&nonInteractive, "non-interactive", false, "Do not prompt; unanswered fields remain unknown")
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print structured JSON with evidence and unknown fields")
+	command.Flags().StringVar(&answersFile, "answers-file", "", "Path to saved local answers; defaults to the workspace")
 	return command
 }
 
