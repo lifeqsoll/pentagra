@@ -28,6 +28,11 @@ type Adapter struct {
 	Resolver Resolver
 }
 
+const nmapScriptTimeout = "10s"
+
+const nmapStandardScripts = "smb-protocols,smb2-security-mode,ssh2-enum-algos"
+const nmapDeepScripts = "rdp-enum-encryption,smb-protocols,smb-security-mode,smb2-security-mode,ssh2-enum-algos"
+
 func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.ModuleResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -203,7 +208,12 @@ func BuildArgs(task scanner.Task, requestedTargets []string) ([]string, []string
 	} else {
 		args = append(args, "--version-light")
 	}
+	scripts := nmapStandardScripts
+	if task.Preset == "deep" {
+		scripts = nmapDeepScripts
+	}
 	args = append(args,
+		"--script", scripts, "--script-timeout", nmapScriptTimeout,
 		"--max-rate", strconv.Itoa(task.Rate),
 		"--max-parallelism", strconv.Itoa(task.Concurrency),
 		"-p", strconv.Itoa(task.Port), "--reason", "-oX", "-", "--",
@@ -244,6 +254,13 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 		if len(host.Hostnames) > 0 {
 			hostAsset.Name = host.Hostnames[0]
 		}
+		for _, script := range host.Scripts {
+			if evidence, ok := nmapScriptEvidence(host.Address, 0, script, collectedAt); ok {
+				result.Evidence = append(result.Evidence, evidence)
+				hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, evidence.ID)
+				addNmapScriptFindings(&result, hostID, host.Address, 0, script, evidence.ID)
+			}
+		}
 		for _, port := range host.Ports {
 			serviceName := port.Service
 			if serviceName == "" {
@@ -282,6 +299,14 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 				Name: security.Redact(serviceName), Version: version, Source: "nmap", Confidence: confidence,
 				EvidenceIDs: []string{evidenceID},
 			}
+			for _, script := range port.Scripts {
+				if scriptEvidence, ok := nmapScriptEvidence(host.Address, port.Port, script, collectedAt); ok {
+					result.Evidence = append(result.Evidence, scriptEvidence)
+					service.EvidenceIDs = append(service.EvidenceIDs, scriptEvidence.ID)
+					hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, scriptEvidence.ID)
+					addNmapScriptFindings(&result, hostID, host.Address, port.Port, script, scriptEvidence.ID)
+				}
+			}
 			hostAsset.Services = append(hostAsset.Services, service)
 			hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, evidenceID)
 			if port.State == "open" {
@@ -304,6 +329,141 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 			result.Relations = append(result.Relations, graphRelation(domainAssetID, hostID, report.RelationResolvesTo, resolutionEvidenceID, 0.95))
 		}
 	}
+	return result
+}
+
+func nmapScriptEvidence(address string, port int, script ScriptResult, collectedAt time.Time) (report.Evidence, bool) {
+	scriptID := strings.TrimSpace(script.ID)
+	output := safeNmapScriptOutput(script.Output)
+	if !knownNmapScript(scriptID) || output == "" {
+		return report.Evidence{}, false
+	}
+	location := "host"
+	if port > 0 {
+		location = fmt.Sprintf("TCP port %d", port)
+	}
+	content := fmt.Sprintf("script=%s; output=%s", scriptID, output)
+	id := stableID("evidence", fmt.Sprintf("nmap-script|%s|%d|%s|%s", address, port, scriptID, output))
+	return report.Evidence{
+		ID: id, Kind: "nmap_script", SourceTool: "nmap",
+		Summary: fmt.Sprintf("Nmap %s script returned metadata for %s on %s", scriptID, address, location),
+		Content: security.Redact(content), CollectedAt: collectedAt,
+	}, true
+}
+
+func knownNmapScript(id string) bool {
+	switch id {
+	case "smb-protocols", "smb2-security-mode", "ssh2-enum-algos", "smb-security-mode", "rdp-enum-encryption":
+		return true
+	default:
+		return false
+	}
+}
+
+type nmapScriptObservation struct {
+	rule        string
+	title       string
+	observed    string
+	impact      string
+	severity    string
+	remediation string
+}
+
+func addNmapScriptFindings(result *scanner.ModuleResult, hostID, address string, port int, script ScriptResult, evidenceID string) {
+	for _, observation := range nmapScriptObservations(script) {
+		detail := fmt.Sprintf("Nmap script %s observed %s on %s", script.ID, observation.observed, address)
+		if port > 0 {
+			detail += fmt.Sprintf(" port %d", port)
+		}
+		result.Findings = append(result.Findings, report.Finding{
+			ID:    stableID("nmap-script-finding", fmt.Sprintf("%s|%d|%s|%s", address, port, script.ID, observation.rule)),
+			Title: observation.title, Description: detail + ". " + observation.impact,
+			Rationale: detail + ". " + observation.impact, Category: "network_service_configuration",
+			Severity: observation.severity, Asset: hostID, EvidenceID: evidenceID,
+			EvidenceIDs: []string{evidenceID}, SourceTool: "nmap", Confidence: 0.98,
+			Remediation: observation.remediation,
+		})
+	}
+}
+
+func nmapScriptObservations(script ScriptResult) []nmapScriptObservation {
+	output := safeNmapScriptOutput(script.Output)
+	lower := strings.ToLower(output)
+	if output == "" {
+		return nil
+	}
+	switch script.ID {
+	case "smb-protocols":
+		if strings.Contains(lower, "smbv1") || strings.Contains(lower, "nt lm 0.12") {
+			return []nmapScriptObservation{{
+				rule: "smbv1-enabled", title: "SMBv1 protocol is enabled", observed: "the SMBv1 dialect",
+				impact: "SMBv1 is obsolete and exposes the service to well-known protocol weaknesses.", severity: "high",
+				remediation: "Disable SMBv1 and verify clients use SMBv2 or SMBv3.",
+			}}
+		}
+	case "smb2-security-mode", "smb-security-mode":
+		normalized := strings.ReplaceAll(lower, "_", " ")
+		if strings.Contains(normalized, "message signing disabled") || strings.Contains(normalized, "message signing enabled but not required") || strings.Contains(normalized, "message signing supported but not required") {
+			return []nmapScriptObservation{{
+				rule: "smb-signing-not-required", title: "SMB message signing is not required", observed: "SMB message signing disabled or not required",
+				impact: "Clients may negotiate unsigned SMB messages, increasing exposure to relay and on-path tampering risks.", severity: "medium",
+				remediation: "Require SMB message signing on the server and verify client compatibility.",
+			}}
+		}
+	case "ssh2-enum-algos":
+		weak := weakSSHAlgorithms(output)
+		observations := make([]nmapScriptObservation, 0, len(weak))
+		for _, algorithm := range weak {
+			observations = append(observations, nmapScriptObservation{
+				rule:     "weak-ssh-algorithm-" + strings.ToLower(algorithm),
+				title:    "SSH offers a deprecated cryptographic algorithm",
+				observed: "SSH algorithm " + algorithm,
+				impact:   "Deprecated SSH algorithms can weaken confidentiality or integrity when negotiated by a compatible client.",
+				severity: "medium", remediation: "Disable deprecated SSH key, key-exchange, cipher, and MAC algorithms; keep only currently supported strong options.",
+			})
+		}
+		return observations
+	case "rdp-enum-encryption":
+		observed := ""
+		for _, cipher := range []string{"40-bit rc4", "56-bit rc4"} {
+			if strings.Contains(lower, cipher+": success") {
+				if observed != "" {
+					observed += ", "
+				}
+				observed += cipher
+			}
+		}
+		if observed == "" && strings.Contains(lower, "rdp encryption level: low") {
+			observed = "low RDP encryption level"
+		}
+		if observed != "" {
+			return []nmapScriptObservation{{
+				rule: "weak-rdp-encryption", title: "RDP accepts weak encryption",
+				observed: observed, impact: "Weak RDP encryption may not provide adequate confidentiality for remote sessions.",
+				severity: "medium", remediation: "Disable weak RDP encryption options and require a strong security layer and encryption level.",
+			}}
+		}
+	}
+	return nil
+}
+
+func weakSSHAlgorithms(output string) []string {
+	known := map[string]struct{}{
+		"arcfour": {}, "arcfour128": {}, "arcfour256": {}, "blowfish-cbc": {}, "cast128-cbc": {},
+		"diffie-hellman-group1-sha1": {}, "3des-cbc": {}, "hmac-md5": {}, "hmac-md5-96": {}, "ssh-dss": {}, "ssh-rsa": {},
+	}
+	matched := make(map[string]struct{})
+	for _, field := range strings.Fields(strings.ToLower(output)) {
+		algorithm := strings.Trim(field, "[](){}:;,.")
+		if _, ok := known[algorithm]; ok {
+			matched[algorithm] = struct{}{}
+		}
+	}
+	result := make([]string, 0, len(matched))
+	for algorithm := range matched {
+		result = append(result, algorithm)
+	}
+	sort.Strings(result)
 	return result
 }
 

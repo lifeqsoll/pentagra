@@ -15,12 +15,19 @@ import (
 )
 
 const maxNmapTextRunes = 512
+const maxNmapScriptOutputRunes = 2048
+
+type ScriptResult struct {
+	ID     string
+	Output string
+}
 
 type Host struct {
 	Address   string
 	State     string
 	Hostnames []string
 	Ports     []Port
+	Scripts   []ScriptResult
 }
 
 type Port struct {
@@ -32,6 +39,7 @@ type Port struct {
 	Product   string
 	Version   string
 	ExtraInfo string
+	Scripts   []ScriptResult
 }
 
 type wireHost struct {
@@ -60,8 +68,15 @@ type wireHost struct {
 				Version   string `xml:"version,attr"`
 				ExtraInfo string `xml:"extrainfo,attr"`
 			} `xml:"service"`
+			Scripts []wireScript `xml:"script"`
 		} `xml:"port"`
 	} `xml:"ports"`
+	HostScripts []wireScript `xml:"hostscript>script"`
+}
+
+type wireScript struct {
+	ID     string `xml:"id,attr"`
+	Output string `xml:"output,attr"`
 }
 
 // ParseXML streams Nmap's machine-readable XML, retaining valid hosts decoded
@@ -138,7 +153,10 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 	if !address.IsValid() {
 		return Host{}, false, nil
 	}
-	host := Host{Address: address.String(), State: normalizedHostState(raw.Status.State)}
+	host := Host{
+		Address: address.String(), State: normalizedHostState(raw.Status.State),
+		Scripts: normalizeScriptResults(raw.HostScripts),
+	}
 	seenNames := make(map[string]struct{}, len(raw.Hostnames))
 	for _, item := range raw.Hostnames {
 		parsed, err := target.Parse(strings.TrimSpace(item.Name))
@@ -173,6 +191,7 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 			Port: port, Protocol: protocol, State: state, Reason: safeText(rawPort.State.Reason),
 			Service: safeText(rawPort.Service.Name), Product: safeText(rawPort.Service.Product),
 			Version: safeText(rawPort.Service.Version), ExtraInfo: safeText(rawPort.Service.ExtraInfo),
+			Scripts: normalizeScriptResults(rawPort.Scripts),
 		})
 	}
 	sort.Slice(host.Ports, func(i, j int) bool {
@@ -182,6 +201,27 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 		return host.Ports[i].Protocol < host.Ports[j].Protocol
 	})
 	return host, true, nil
+}
+
+func normalizeScriptResults(input []wireScript) []ScriptResult {
+	result := make([]ScriptResult, 0, len(input))
+	for _, raw := range input {
+		id := safeText(raw.ID)
+		if id == "" {
+			continue
+		}
+		result = append(result, ScriptResult{ID: id, Output: safeNmapScriptOutput(raw.Output)})
+	}
+	return mergeScriptResults(nil, result)
+}
+
+func safeNmapScriptOutput(value string) string {
+	value = security.Redact(strings.TrimSpace(value))
+	runes := []rune(value)
+	if len(runes) > maxNmapScriptOutputRunes {
+		return string(runes[:maxNmapScriptOutputRunes])
+	}
+	return value
 }
 
 func normalizedHostState(value string) string {
@@ -221,6 +261,7 @@ func mergeAndSortHosts(input []Host) []Host {
 		if current.State == "unknown" && host.State != "unknown" {
 			current.State = host.State
 		}
+		current.Scripts = mergeScriptResults(current.Scripts, host.Scripts)
 		nameSet := make(map[string]struct{}, len(current.Hostnames)+len(host.Hostnames))
 		for _, name := range append(current.Hostnames, host.Hostnames...) {
 			nameSet[name] = struct{}{}
@@ -230,14 +271,18 @@ func mergeAndSortHosts(input []Host) []Host {
 			current.Hostnames = append(current.Hostnames, name)
 		}
 		sort.Strings(current.Hostnames)
-		portSet := make(map[string]struct{}, len(current.Ports))
-		for _, port := range current.Ports {
-			portSet[portKey(port)] = struct{}{}
+		portIndices := make(map[string]int, len(current.Ports))
+		for index, port := range current.Ports {
+			portIndices[portKey(port)] = index
 		}
 		for _, port := range host.Ports {
-			if _, duplicate := portSet[portKey(port)]; !duplicate {
-				current.Ports = append(current.Ports, port)
+			key := portKey(port)
+			if index, duplicate := portIndices[key]; duplicate {
+				current.Ports[index].Scripts = mergeScriptResults(current.Ports[index].Scripts, port.Scripts)
+				continue
 			}
+			portIndices[key] = len(current.Ports)
+			current.Ports = append(current.Ports, port)
 		}
 		sort.Slice(current.Ports, func(i, j int) bool {
 			if current.Ports[i].Port != current.Ports[j].Port {
@@ -256,6 +301,26 @@ func mergeAndSortHosts(input []Host) []Host {
 	for _, address := range addresses {
 		result = append(result, byAddress[address])
 	}
+	return result
+}
+
+func mergeScriptResults(left, right []ScriptResult) []ScriptResult {
+	seen := make(map[string]struct{}, len(left)+len(right))
+	result := make([]ScriptResult, 0, len(left)+len(right))
+	for _, script := range append(append([]ScriptResult(nil), left...), right...) {
+		key := script.ID + "\x00" + script.Output
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, script)
+	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].ID != result[j].ID {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].Output < result[j].Output
+	})
 	return result
 }
 

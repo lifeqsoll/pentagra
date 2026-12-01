@@ -71,7 +71,7 @@ penta scan --profile network-service-audit --target AUTHORIZED_IP \
 
 The mail profile audits MX, SPF, and DMARC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail.
 
-Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `deep` raises Nmap service-detection intensity and includes additional pinned medium-severity Nuclei HEAD templates; `standard` uses info/low Nuclei templates. Scope policy remains authoritative in every preset. Nmap uses TCP connect and service/version detection; its adapter does not enable NSE scripts or OS detection.
+Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `standard` uses light Nmap service detection and fixed SMB/SSH NSE metadata checks. `deep` raises Nmap service-detection intensity, adds SMB/RDP NSE metadata checks, and includes additional pinned medium-severity Nuclei HEAD templates. Both active presets remain subject to the same scope, selected ports, rate, concurrency, and timeout limits. Nmap does not accept arbitrary scripts or enable OS detection or host-discovery expansion.
 
 ### Execution path and adapter coverage
 

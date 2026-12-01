@@ -2,6 +2,7 @@ package nmap
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/netip"
@@ -73,6 +74,158 @@ func TestParseXMLReadsIPv4IPv6PortStatesAndServiceMetadata(t *testing.T) {
 	}
 }
 
+func TestParseXMLPreservesHostAndPortScriptResults(t *testing.T) {
+	fixture := `<?xml version="1.0"?>
+<nmaprun scanner="nmap">
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.15" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="445">
+        <state state="open"/>
+        <service name="microsoft-ds"/>
+        <script id="smb2-security-mode" output="3.1.1:&#10;Message signing enabled but not required"/>
+      </port>
+    </ports>
+    <hostscript>
+      <script id="smb-protocols" output="NT LM 0.12 (SMBv1)"/>
+    </hostscript>
+  </host>
+</nmaprun>`
+	hosts, err := ParseXML([]byte(fixture))
+	if err != nil {
+		t.Fatalf("ParseXML(): %v", err)
+	}
+	if len(hosts) != 1 || len(hosts[0].Ports) != 1 {
+		t.Fatalf("parsed hosts = %#v", hosts)
+	}
+	var hostJSON, portJSON map[string]json.RawMessage
+	encodedHost, err := json.Marshal(hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encodedHost, &hostJSON); err != nil {
+		t.Fatal(err)
+	}
+	encodedPort, err := json.Marshal(hosts[0].Ports[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(encodedPort, &portJSON); err != nil {
+		t.Fatal(err)
+	}
+	hostScripts := decodeTestScripts(t, hostJSON["Scripts"])
+	portScripts := decodeTestScripts(t, portJSON["Scripts"])
+	if len(hostScripts) != 1 || hostScripts[0].ID != "smb-protocols" || !strings.Contains(hostScripts[0].Output, "SMBv1") {
+		t.Fatalf("host script results = %#v", hostScripts)
+	}
+	if len(portScripts) != 1 || portScripts[0].ID != "smb2-security-mode" || !strings.Contains(portScripts[0].Output, "not required") {
+		t.Fatalf("port script results = %#v", portScripts)
+	}
+}
+
+func TestParseXMLBoundsAndRedactsScriptOutput(t *testing.T) {
+	output := "Bearer bearer-secret-value; token=token-secret-value; " + strings.Repeat("x", 4096)
+	fixture := fmt.Sprintf(`<nmaprun><host><status state="up"/><address addr="192.0.2.16" addrtype="ipv4"/><hostscript><script id="smb-protocols" output="%s"/></hostscript></host></nmaprun>`, output)
+	hosts, err := ParseXML([]byte(fixture))
+	if err != nil {
+		t.Fatalf("ParseXML(): %v", err)
+	}
+	if len(hosts) != 1 {
+		t.Fatalf("hosts = %#v", hosts)
+	}
+	encoded, err := json.Marshal(hosts[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hostJSON map[string]json.RawMessage
+	if err := json.Unmarshal(encoded, &hostJSON); err != nil {
+		t.Fatal(err)
+	}
+	scripts := decodeTestScripts(t, hostJSON["Scripts"])
+	if len(scripts) != 1 {
+		t.Fatalf("scripts = %#v", scripts)
+	}
+	if len([]rune(scripts[0].Output)) > 2048 {
+		t.Fatalf("script output has %d runes, limit is 2048", len([]rune(scripts[0].Output)))
+	}
+	if strings.Contains(scripts[0].Output, "bearer-secret-value") || strings.Contains(scripts[0].Output, "token-secret-value") || !strings.Contains(scripts[0].Output, "[REDACTED]") {
+		t.Fatalf("script output was not safely redacted: %q", scripts[0].Output)
+	}
+}
+
+func TestNormalizeScriptResultsCreateEvidenceAndConfirmedFindings(t *testing.T) {
+	fixture := `<?xml version="1.0"?>
+<nmaprun scanner="nmap">
+  <host>
+    <status state="up"/>
+    <address addr="192.0.2.17" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="445"><state state="open"/><service name="microsoft-ds"/><script id="smb2-security-mode" output="3.1.1: Message signing enabled but not required"/></port>
+      <port protocol="tcp" portid="22"><state state="open"/><service name="ssh"/><script id="ssh2-enum-algos" output="diffie-hellman-group1-sha1 aes128-ctr"/></port>
+      <port protocol="tcp" portid="3389"><state state="open"/><service name="ms-wbt-server"/><script id="rdp-enum-encryption" output="40-bit RC4: SUCCESS"/></port>
+      <port protocol="tcp" portid="8080"><state state="open"/><service name="http"/><script id="unrecognized-test-script" output="SMBv1 is not evidence for this script"/></port>
+    </ports>
+    <hostscript><script id="smb-protocols" output="NT LM 0.12 (SMBv1)"/></hostscript>
+  </host>
+</nmaprun>`
+	hosts, err := ParseXML([]byte(fixture))
+	if err != nil {
+		t.Fatalf("ParseXML(): %v", err)
+	}
+	task := scanner.Task{ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "192.0.2.17"}}
+	result := Normalize(task, hosts)
+	if len(result.Findings) != 4 {
+		t.Fatalf("Nmap script findings = %#v, want four confirmed findings", result.Findings)
+	}
+	evidence := make(map[string]report.Evidence, len(result.Evidence))
+	for _, item := range result.Evidence {
+		evidence[item.ID] = item
+	}
+	var hostID string
+	for _, asset := range result.Assets {
+		if asset.Type == "host" && asset.Address == "192.0.2.17" {
+			hostID = asset.ID
+		}
+	}
+	if hostID == "" {
+		t.Fatalf("host asset missing: %#v", result.Assets)
+	}
+	for _, finding := range result.Findings {
+		if finding.Asset != hostID || finding.EvidenceID == "" || finding.EvidenceID != evidence[finding.EvidenceID].ID || finding.SourceTool != "nmap" || finding.Confidence <= 0 || finding.Remediation == "" {
+			t.Errorf("script finding lacks host, evidence, provenance, confidence or remediation: %#v", finding)
+		}
+		if finding.CVE != "" || finding.CVSS != nil {
+			t.Errorf("Nmap script finding invented CVE/CVSS: %#v", finding)
+		}
+	}
+	allOutput, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(allOutput), "unrecognized-test-script") {
+		t.Errorf("unknown scripts must not produce normalized records or findings: %s", allOutput)
+	}
+}
+
+func decodeTestScripts(t *testing.T, raw json.RawMessage) []struct {
+	ID     string
+	Output string
+} {
+	t.Helper()
+	var scripts []struct {
+		ID     string
+		Output string
+	}
+	if len(raw) == 0 {
+		t.Fatal("script results are missing")
+	}
+	if err := json.Unmarshal(raw, &scripts); err != nil {
+		t.Fatalf("decode script results: %v", err)
+	}
+	return scripts
+}
+
 func TestParseXMLReturnsPartialRecordsOnTruncation(t *testing.T) {
 	truncated := strings.TrimSuffix(nmapFixture, "</nmaprun>") + "<host>"
 	hosts, err := ParseXML([]byte(truncated))
@@ -96,7 +249,7 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 			t.Errorf("arguments %q do not contain %q", joined, expected)
 		}
 	}
-	if strings.Contains(joined, "-A") || strings.Contains(joined, "--script") || len(targets) != 1 || targets[0] != "192.0.2.10" {
+	if strings.Contains(joined, "-A") || len(targets) != 1 || targets[0] != "192.0.2.10" {
 		t.Fatalf("unexpected intrusive arguments or targets: %q %v", joined, targets)
 	}
 	standardTask := task
@@ -108,6 +261,52 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 	if !strings.Contains(strings.Join(standardArgs, " "), "-Pn") || !strings.Contains(strings.Join(standardArgs, " "), "--disable-arp-ping") || !strings.Contains(strings.Join(standardArgs, " "), "--version-light") || strings.Contains(strings.Join(standardArgs, " "), "--version-intensity") {
 		t.Fatalf("standard Nmap preset did not use light service detection: %v", standardArgs)
 	}
+}
+
+func TestBuildArgsSelectsFixedNSEScriptsByPreset(t *testing.T) {
+	tests := []struct {
+		name    string
+		preset  string
+		scripts string
+	}{
+		{name: "standard", preset: "standard", scripts: "smb-protocols,smb2-security-mode,ssh2-enum-algos"},
+		{name: "deep", preset: "deep", scripts: "rdp-enum-encryption,smb-protocols,smb-security-mode,smb2-security-mode,ssh2-enum-algos"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			task := scanner.Task{
+				Target: target.Target{Kind: target.KindAddress, Host: "192.0.2.10"},
+				Port:   445, Rate: 5, Concurrency: 2, Preset: test.preset,
+			}
+			args, _, err := BuildArgs(task, []string{"192.0.2.10"})
+			if err != nil {
+				t.Fatalf("BuildArgs(): %v", err)
+			}
+			if got := argValue(args, "--script"); got != test.scripts {
+				t.Errorf("Nmap selected scripts = %q, want exact allowlist %q", got, test.scripts)
+			}
+			if got := argValue(args, "--script-timeout"); got != "10s" {
+				t.Errorf("script timeout = %q, want 10s", got)
+			}
+			for _, arg := range args {
+				if arg == "-sC" || arg == "--script-args" || arg == "--script-args-file" {
+					t.Errorf("Nmap args contain an unreviewed script selector or argument option %q", arg)
+				}
+			}
+			if args[len(args)-1] != "192.0.2.10" || args[len(args)-2] != "--" {
+				t.Fatalf("targets are not separated from options: %v", args)
+			}
+		})
+	}
+}
+
+func argValue(args []string, name string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == name {
+			return args[i+1]
+		}
+	}
+	return ""
 }
 
 func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {
