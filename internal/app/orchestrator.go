@@ -58,7 +58,7 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun) {
-				return runOrchestratedScan(cmd, dependencies, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
+				return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
 			}
 			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
 		},
@@ -169,7 +169,7 @@ func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []strin
 	return false
 }
 
-func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string) error {
+func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string) error {
 	if profileID == "" {
 		return errors.New("orchestrated scan requires --profile")
 	}
@@ -188,6 +188,12 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if timeout < 0 {
 		return errors.New("--timeout must be positive when specified")
 	}
+	if localMode && !supportsLocalPlannerProfile(profileID) {
+		return fmt.Errorf("profile %q does not support --local planner execution", profileID)
+	}
+	if localMode && targetFile != "" {
+		return errors.New("--local cannot be combined with --target-file")
+	}
 	if cmd.Flags().Changed("threads") && threads == 0 || cmd.Flags().Changed("rate") && rate == 0 || cmd.Flags().Changed("timeout") && timeout == 0 {
 		return errors.New("--threads, --rate, and --timeout must be positive when specified")
 	}
@@ -199,12 +205,26 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 		}
 		inputs = append(inputs, string(content))
 	}
+	if localMode && len(inputs) == 0 {
+		inputs = []string{"local"}
+	}
 	if len(inputs) == 0 {
 		return errors.New("orchestrated scan requires --target or --target-file")
 	}
 	parsedTargets, err := target.Parse(strings.Join(inputs, "\n"))
 	if err != nil {
 		return fmt.Errorf("parse targets: %w", err)
+	}
+	if localMode {
+		if len(parsedTargets) != 1 || parsedTargets[0].Kind != target.KindLocal {
+			return errors.New("--local planner mode requires exactly the local target; do not combine it with network targets")
+		}
+	} else {
+		for _, parsedTarget := range parsedTargets {
+			if parsedTarget.Kind == target.KindLocal {
+				return errors.New("local planner targets require --local")
+			}
+		}
 	}
 	portSelection, err := parsePortSelection(portInputs)
 	if err != nil {
@@ -283,6 +303,15 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 		return fmt.Errorf("scan %s: persist progress: %w", scanID, persistErr)
 	}
 	return writeScanResult(cmd, finalReport, outputPath, jsonOutput)
+}
+
+func supportsLocalPlannerProfile(profileID string) bool {
+	switch profileID {
+	case "linux-vps", "internal-network", "vpn", "proxy-infrastructure", "proxy-vpn":
+		return true
+	default:
+		return false
+	}
 }
 
 func newResumeCommand() *cobra.Command {

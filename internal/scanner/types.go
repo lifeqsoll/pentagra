@@ -25,6 +25,7 @@ type Plan struct {
 type Task struct {
 	ID                 string                 `json:"id"`
 	ModuleID           string                 `json:"module_id"`
+	ProfileID          string                 `json:"profile_id"`
 	Target             target.Target          `json:"target"`
 	Port               int                    `json:"port,omitempty"`
 	Action             scope.Action           `json:"action"`

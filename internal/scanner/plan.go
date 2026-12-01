@@ -139,7 +139,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 			}
 			for _, port := range ports {
 				task := Task{
-					ModuleID: module.ID, Target: endpoint, Port: port, Action: action,
+					ModuleID: module.ID, ProfileID: profileID, Target: endpoint, Port: port, Action: action,
 					Category: category, Method: method,
 					Rate:        minInt(module.RateLimit, authorized.Policy.MaxRate),
 					Concurrency: authorized.Policy.MaxConcurrency, HostsRequested: totalHosts,

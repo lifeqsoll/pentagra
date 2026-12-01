@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"encoding/json"
 	"fmt"
 	"reflect"
 	"testing"
@@ -77,6 +78,26 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	}
 	if plan.Tasks[2].Preset != "standard" || len(plan.Tasks[2].Dependencies) != 1 || plan.Tasks[2].Dependencies[0] != plan.Tasks[1].ID {
 		t.Fatalf("http task is missing preset or resolved dependency: %#v", plan.Tasks[2])
+	}
+}
+
+func TestBuildPlanIncludesProfileIDInEveryTask(t *testing.T) {
+	plan, err := BuildPlan("web", []string{"http-analysis"}, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range plan.Tasks {
+		encoded, err := json.Marshal(task)
+		if err != nil {
+			t.Fatalf("marshal task %q: %v", task.ModuleID, err)
+		}
+		var fields map[string]any
+		if err := json.Unmarshal(encoded, &fields); err != nil {
+			t.Fatalf("unmarshal task %q: %v", task.ModuleID, err)
+		}
+		if fields["profile_id"] != "web" {
+			t.Errorf("task %q profile_id = %v, want web", task.ModuleID, fields["profile_id"])
+		}
 	}
 }
 

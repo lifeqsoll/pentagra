@@ -26,6 +26,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/storage"
+	"penta/internal/target"
 	toolmanager "penta/internal/tools"
 	"testing/fstest"
 )
@@ -387,6 +388,145 @@ func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
 				t.Fatal("profile completed without dispatching any registered adapter")
 			}
 		})
+	}
+}
+
+func TestOrchestratedLocalModeCreatesLocalTargetWithoutNetworkInput(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
+	var collected []scanner.Task
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"linux-inventory": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+					collected = append(collected, task)
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				}),
+			}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--local", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("orchestrated local scan: %v; output=%s", err, output.String())
+	}
+	if len(collected) != 1 || collected[0].Target.Kind != target.KindLocal || collected[0].Target.Host != "local" {
+		t.Fatalf("adapter received local tasks %#v, want one local target", collected)
+	}
+	encoded, err := json.Marshal(collected[0])
+	if err != nil {
+		t.Fatalf("marshal adapter task: %v", err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		t.Fatalf("unmarshal adapter task: %v", err)
+	}
+	if fields["profile_id"] != "linux-vps" {
+		t.Fatalf("adapter task profile_id = %v, want linux-vps", fields["profile_id"])
+	}
+}
+
+func TestOrchestratedLocalModeRejectsRemoteTargetBeforeAdapter(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
+	calls := 0
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"linux-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				calls++
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--local", "--target", "example.org", "--scope", scopePath, "--ack-authorized"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "--local") {
+		t.Fatalf("local mode with a remote target error = %v, want an explicit local-target error", err)
+	}
+	if calls != 0 {
+		t.Fatalf("adapter ran %d times for an invalid local target", calls)
+	}
+}
+
+func TestOrchestratedLocalModeRejectsRemoteOnlyProfileBeforeAdapter(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
+	calls := 0
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"email-dns-audit": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				calls++
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command.SetArgs([]string{"--profile", "mail-security", "--modules", "email-dns-audit", "--local", "--scope", scopePath, "--ack-authorized"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "does not support --local") {
+		t.Fatalf("local mode with a remote profile error = %v, want unsupported-profile error", err)
+	}
+	if calls != 0 {
+		t.Fatalf("adapter ran %d times for an unsupported local profile", calls)
+	}
+}
+
+func TestOrchestratedLocalTargetRequiresLocalFlag(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.1")
+	calls := 0
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"linux-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				calls++
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--target", "local", "--scope", scopePath, "--ack-authorized"})
+	if err := command.Execute(); err == nil || !strings.Contains(err.Error(), "local planner targets require --local") {
+		t.Fatalf("local target without local flag error = %v, want explicit-mode error", err)
+	}
+	if calls != 0 {
+		t.Fatalf("adapter ran %d times without explicit local mode", calls)
+	}
+}
+
+func TestOrchestratedLocalScopeDenialSkipsAdapter(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeLocalPlannerScope(t, "127.0.0.2")
+	calls := 0
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"linux-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				calls++
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+		OpenStore: storage.Open,
+	}
+	command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "linux-vps", "--modules", "linux-inventory", "--local", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("scope-denied local scan should report task status: %v; output=%s", err, output.String())
+	}
+	if calls != 0 || !strings.Contains(output.String(), string(report.ExecutionDeniedScope)) {
+		t.Fatalf("local scope denial calls/output = %d/%s", calls, output.String())
 	}
 }
 
@@ -1100,6 +1240,28 @@ policy:
   allowed_methods: [DNS_QUERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, SUBDOMAIN_DISCOVERY, NETWORK_SERVICE_AUDIT]
   allowed_categories: [dns, email, network]
 `
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writeLocalPlannerScope(t *testing.T, ip string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := `engagement:
+  name: planner local inventory test
+  authorized: true
+targets:
+  ips: [%s]
+policy:
+  active_scanning: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_categories: [local_inventory]
+`
+	contents = fmt.Sprintf(contents, ip)
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}
