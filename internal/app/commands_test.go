@@ -348,6 +348,48 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	}
 }
 
+func TestProfilesWithoutLegacyRunnerUseOrchestratorByDefault(t *testing.T) {
+	tests := []struct {
+		profile string
+		target  string
+		modules []string
+	}{
+		{profile: "mail-security", target: "mail.example.test", modules: []string{"dns-inventory", "email-dns-audit", "mail-starttls-audit"}},
+		{profile: "passive-attack-surface", target: "mail.example.test", modules: []string{"dns-inventory", "passive-subdomain-discovery"}},
+		{profile: "network-service-audit", target: "127.0.0.1", modules: []string{"network-service-audit"}},
+	}
+	for _, test := range tests {
+		t.Run(test.profile, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PENTA_ROOT", root)
+			scopePath := writePlannerRoutingScope(t)
+			calls := 0
+			adapters := make(map[string]scanner.Adapter, len(test.modules))
+			for _, moduleID := range test.modules {
+				adapters[moduleID] = scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+					calls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				})
+			}
+			dependencies := scanDependencies{
+				Adapters:  func(string) (map[string]scanner.Adapter, error) { return adapters, nil },
+				OpenStore: storage.Open,
+			}
+			command := newScanCommandWithDependencies(audit.Runner{}, dependencies)
+			var output bytes.Buffer
+			command.SetOut(&output)
+			command.SetErr(&output)
+			command.SetArgs([]string{"--profile", test.profile, "--target", test.target, "--scope", scopePath, "--ack-authorized", "--json"})
+			if err := command.Execute(); err != nil {
+				t.Fatalf("profile should use orchestrator adapters by default: %v; output=%s", err, output.String())
+			}
+			if calls == 0 {
+				t.Fatal("profile completed without dispatching any registered adapter")
+			}
+		})
+	}
+}
+
 func TestScanDatabaseCannotEscapeWorkspaceThroughSymlink(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
@@ -1033,6 +1075,31 @@ policy:
   allowed_methods: [%s]
   allowed_categories: [%s]
 `, port, method, category)
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func writePlannerRoutingScope(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "scope.yaml")
+	contents := `engagement:
+  name: planner profile routing test
+  authorized: true
+targets:
+  domains: [mail.example.test]
+  ips: [127.0.0.1]
+policy:
+  passive: true
+  active_scanning: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 4
+  allowed_ports: [25, 465, 587, 110, 995, 143, 993, 80, 443]
+  allowed_methods: [DNS_QUERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, SUBDOMAIN_DISCOVERY, NETWORK_SERVICE_AUDIT]
+  allowed_categories: [dns, email, network]
+`
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
 	}

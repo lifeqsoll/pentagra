@@ -75,7 +75,7 @@ Supported presets are `passive`, `standard`, and `deep`. Presets change the sele
 
 ### Execution path and adapter coverage
 
-A single-target scan without planner-specific options uses the built-in profile runner. Adding `--modules`, `--exclude`, `--ports`, `--target-file`, multiple targets, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` selects the planner/orchestrator path.
+A single-target scan without planner-specific options uses the built-in profile runner, except `mail-security`, `passive-attack-surface`, and `network-service-audit`, which route automatically to the planner/orchestrator. Adding `--modules`, `--exclude`, `--ports`, `--target-file`, multiple targets, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` also selects the planner/orchestrator path.
 
 The planner currently has adapters for `dns-inventory`, `email-dns-audit`, `mail-starttls-audit`, `passive-subdomain-discovery`, `tls-audit`, `http-analysis`, `web-template-audit`, and `network-service-audit`. The catalog also lists local inventory, PostgreSQL, and panel modules that do not yet have planner adapters. A real planner run that selects one of those modules records `failed_start: no adapter is registered for the selected module`; it does not fall back to the built-in profile runner. `penta modules list` currently reports catalog metadata and does not display this adapter distinction.
 

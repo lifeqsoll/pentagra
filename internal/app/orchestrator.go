@@ -57,7 +57,7 @@ func newScanCommandWithDependencies(runner audit.Runner, dependencies scanDepend
 		Short: "Run an authorized profile or planned module audit",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if shouldUseOrchestrator(cmd, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun) {
+			if shouldUseOrchestrator(cmd, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, dryRun) {
 				return runOrchestratedScan(cmd, dependencies, profileID, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
 			}
 			return runLegacyScan(cmd, runner, profileID, strings.Join(targetInputs, "\n"), scopeFile, outputPath, localMode, ackAuthorized, jsonOutput, pgUser, pgDatabase, pgPasswordEnv)
@@ -153,7 +153,11 @@ func runLegacyScan(cmd *cobra.Command, runner audit.Runner, profileID, targetInp
 	return err
 }
 
-func shouldUseOrchestrator(cmd *cobra.Command, targets []string, targetFile string, included, excluded, ports []string, dryRun bool) bool {
+func shouldUseOrchestrator(cmd *cobra.Command, profileID string, targets []string, targetFile string, included, excluded, ports []string, dryRun bool) bool {
+	switch profileID {
+	case "mail-security", "passive-attack-surface", "network-service-audit":
+		return true
+	}
 	if len(targets) > 1 || targetFile != "" || len(included) > 0 || len(excluded) > 0 || len(ports) > 0 || dryRun {
 		return true
 	}

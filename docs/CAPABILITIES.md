@@ -35,9 +35,9 @@ This path does not use the orchestrator scheduler or its SQLite task checkpoints
 
 ## Which path a scan uses
 
-Planner/orchestrator mode is selected when the command includes multiple `--target` values, `--target-file`, `--modules`, `--exclude`, `--ports`, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` option. `--dry-run` only prints the plan. A real planner run that selects a module without a registered adapter records a failed task rather than running the built-in profile implementation.
+Planner/orchestrator mode is selected for `mail-security`, `passive-attack-surface`, and `network-service-audit`, and when the command includes multiple `--target` values, `--target-file`, `--modules`, `--exclude`, `--ports`, `--dry-run`, or an explicit `--preset`, `--threads`, `--rate`, or `--timeout` option. `--dry-run` only prints the plan. A real planner run that selects a module without a registered adapter records a failed task rather than running the built-in profile implementation.
 
-The profiles `mail-security`, `passive-attack-surface`, and `network-service-audit` use modules that are all registered in the orchestrator, so select planner mode explicitly (for example, with `--preset standard`). Web profiles also use registered adapters. The `postgresql`, `proxy-vpn`, and local inventory profiles include modules that are not registered there; run them through the built-in profile path until their adapters are implemented.
+The profiles `mail-security`, `passive-attack-surface`, and `network-service-audit` use modules that are all registered in the orchestrator and route there automatically. Web profiles also use registered adapters. The `postgresql`, `proxy-vpn`, and local inventory profiles include modules that are not registered there; run them through the built-in profile path until their adapters are implemented.
 
 ## Coverage limits
 
