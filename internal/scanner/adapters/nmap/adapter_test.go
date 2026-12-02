@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scanner"
 	"penta/internal/scope"
 	"penta/internal/target"
@@ -40,6 +41,13 @@ type resolverStub struct {
 }
 
 type statusResolverStub struct{ status toolmanager.ToolStatus }
+
+type countingRequestGate struct{ calls int }
+
+func (gate *countingRequestGate) Wait(ctx context.Context) error {
+	gate.calls++
+	return ctx.Err()
+}
 
 func (resolver statusResolverStub) StatusForIDs(_ context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
 	if len(ids) != 1 || ids[0] != "nmap" {
@@ -499,7 +507,9 @@ func TestAdapterRunsIPv4AndIPv6TargetsInSeparateNmapInvocations(t *testing.T) {
 		Rate: 1, Concurrency: 1, HostsRequested: 1, Preset: "standard", Timeout: 5 * time.Second,
 		AuthorizedScope: authorized,
 	}
-	result := (Adapter{Runner: runner, Resolver: resolverStub{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("2001:db8::10")}}}).Run(context.Background(), task)
+	gate := &countingRequestGate{}
+	ctx := requestgate.With(context.Background(), gate)
+	result := (Adapter{Runner: runner, Resolver: resolverStub{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("2001:db8::10")}}}).Run(ctx, task)
 	if result.Status != report.ExecutionCompleted {
 		t.Fatalf("dual-stack Nmap status=%s reason=%q", result.Status, result.Reason)
 	}
@@ -519,6 +529,9 @@ func TestAdapterRunsIPv4AndIPv6TargetsInSeparateNmapInvocations(t *testing.T) {
 	invocations := strings.Split(strings.TrimSpace(string(data)), "\n")
 	if len(invocations) != 2 {
 		t.Fatalf("Nmap invocation count = %d, want one per address family: %q", len(invocations), data)
+	}
+	if gate.calls != 1 {
+		t.Errorf("shared request gate consumed %d times between address-family invocations, want 1", gate.calls)
 	}
 	if strings.Contains(invocations[0], "-6") || !strings.Contains(invocations[0], "192.0.2.10") {
 		t.Errorf("IPv4 invocation arguments = %q", invocations[0])
@@ -587,5 +600,23 @@ func TestNmapAdapterPreservesMissingToolStatus(t *testing.T) {
 	result := (Adapter{Runner: processRunner}).Run(context.Background(), task)
 	if result.Status != report.ExecutionSkippedMissingTool || result.Reason == "" || len(result.Assets) != 0 {
 		t.Fatalf("missing Nmap result = %#v", result)
+	}
+}
+
+func TestNmapDomainResolutionHonorsPerTaskResolvedAddressBudget(t *testing.T) {
+	task := scanner.Task{
+		Target: target.Target{Kind: target.KindDomain, Host: "edge.example.org"},
+		Port:   443, Action: scope.ActionActive, Method: "NETWORK_SERVICE_AUDIT", Category: "network",
+		Rate: 1, Concurrency: 1, HostsRequested: 1, MaxResolvedAddresses: 1,
+		AuthorizedScope: scope.Scope{
+			Engagement: scope.Engagement{Name: "bounded domain resolution", Authorized: true},
+			Targets:    scope.Targets{Domains: []string{"edge.example.org"}, IPs: []string{"192.0.2.10", "192.0.2.11", "192.0.2.12"}},
+			Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 5, AllowedPorts: []int{443}, AllowedMethods: []string{"NETWORK_SERVICE_AUDIT"}, AllowedCategories: []string{"network"}},
+		},
+	}
+	adapter := Adapter{Resolver: resolverStub{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("192.0.2.11"), netip.MustParseAddr("192.0.2.12")}}}
+	got, omitted, status, reason := adapter.authorizedTargets(context.Background(), task)
+	if status != "" || reason != "" || omitted != 2 || len(got) != 1 || got[0] != "192.0.2.10" {
+		t.Fatalf("resolved targets = %v omitted=%d status=%s reason=%q, want one scoped address within budget", got, omitted, status, reason)
 	}
 }

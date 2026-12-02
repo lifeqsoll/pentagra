@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -332,4 +333,27 @@ func (reader *catalogReaderStub) CollectReadOnly(_ context.Context, _, _ string,
 		}
 	}
 	return sections, statuses, nil
+}
+
+func TestPostgresCatalogRollbackAndCloseContextsAreBounded(t *testing.T) {
+	rollbackStarted := time.Now()
+	rollbackErr := rollbackPostgresCatalogTransaction(context.Background(), 50*time.Millisecond, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+	if !errors.Is(rollbackErr, context.DeadlineExceeded) || time.Since(rollbackStarted) > 500*time.Millisecond {
+		t.Fatalf("catalog rollback context was not bounded: err=%v elapsed=%s", rollbackErr, time.Since(rollbackStarted))
+	}
+	var closeDeadline time.Time
+	closeErr := closePostgresCatalogConnection(func(ctx context.Context) error {
+		deadline, exists := ctx.Deadline()
+		if !exists {
+			return errors.New("close context has no deadline")
+		}
+		closeDeadline = deadline
+		return nil
+	})
+	if closeErr != nil || time.Until(closeDeadline) > time.Second || time.Until(closeDeadline) < 0 {
+		t.Fatalf("catalog close deadline = %s err=%v, want a live deadline within one second", closeDeadline, closeErr)
+	}
 }

@@ -955,6 +955,9 @@ func readLocalNoSymlinkPath(source fs.FS, clean string, limit int64) ([]byte, fs
 	if err != nil {
 		return nil, nil, err
 	}
+	if !info.Mode().IsRegular() || info.Size() > limit {
+		return nil, nil, fmt.Errorf("local allowlisted file is not regular or exceeds its size limit")
+	}
 	data, err := readBounded(source, clean, limit)
 	if err != nil {
 		return nil, nil, err

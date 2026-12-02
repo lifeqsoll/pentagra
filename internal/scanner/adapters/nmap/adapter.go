@@ -94,10 +94,20 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	failures := make([]groupFailure, 0)
 	completedGroups := 0
-	for _, group := range targetGroups {
+	for groupIndex, group := range targetGroups {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, groupFailure{family: group.name(), status: report.ExecutionCancelled, reason: "execution cancelled before the address-family scan started"})
 			break
+		}
+		if groupIndex > 0 {
+			if err := waitForNmapProbeRate(ctx, task.Rate); err != nil {
+				status := report.ExecutionCancelled
+				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+					status = report.ExecutionFailedTimeout
+				}
+				failures = append(failures, groupFailure{family: group.name(), status: status, reason: "execution stopped while waiting for the shared request rate gate"})
+				break
+			}
 		}
 		args, _, argsErr := BuildArgs(task, group.targets)
 		if argsErr != nil {
@@ -164,7 +174,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	collectRedisProbeResults(ctx, task, scopedHosts, &result)
 	collectFTPProbeResults(ctx, task, scopedHosts, &result)
 	if omitted > 0 {
-		appendNmapReason(&result, fmt.Sprintf("scanned %d explicitly scoped DNS addresses and omitted %d out-of-scope answers", len(targets), omitted))
+		appendNmapReason(&result, fmt.Sprintf("scanned %d explicitly scoped DNS addresses and omitted %d out-of-scope or over-budget answers", len(targets), omitted))
 	}
 	return result
 }
@@ -617,6 +627,14 @@ func (adapter Adapter) authorizedTargets(ctx context.Context, task scanner.Task)
 		baseCount := task.HostsRequested
 		if baseCount < 1 {
 			baseCount = 1
+		}
+		addressBudget := task.MaxResolvedAddresses
+		if addressBudget < 1 {
+			addressBudget = max(1, task.AuthorizedScope.Policy.MaxHosts-baseCount+1)
+		}
+		if len(allowed) > addressBudget {
+			omitted += len(allowed) - addressBudget
+			allowed = allowed[:addressBudget]
 		}
 		actualCount := baseCount - 1 + len(allowed)
 		if actualCount > task.AuthorizedScope.Policy.MaxHosts {

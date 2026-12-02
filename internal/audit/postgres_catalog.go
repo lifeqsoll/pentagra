@@ -25,6 +25,7 @@ import (
 const (
 	defaultCatalogTimeout = 5 * time.Second
 	maxCatalogResultBytes = 1 << 20
+	catalogCleanupTimeout = time.Second
 )
 
 type PostgresCredentials struct {
@@ -183,7 +184,7 @@ func (PGXPostgresCatalogReader) CollectReadOnly(ctx context.Context, serverName,
 	if err != nil {
 		return nil, nil, sanitizedCatalogConnectionError(ctx, err)
 	}
-	defer connection.Close(context.Background())
+	defer func() { _ = closePostgresCatalogConnection(connection.Close) }()
 	sections := make(map[string]json.RawMessage, len(queries))
 	statuses := make([]PostgresCatalogQueryStatus, 0, len(queries))
 	for _, query := range queries {
@@ -211,7 +212,7 @@ func (PGXPostgresCatalogReader) CollectReadOnly(ctx context.Context, serverName,
 		}
 		cancel()
 		if queryErr != nil || len(raw) == 0 || len(raw) > maxCatalogResultBytes || !json.Valid(raw) {
-			_ = transaction.Rollback(context.Background())
+			_ = rollbackPostgresCatalogTransaction(ctx, timeout, transaction.Rollback)
 			status.Reason = catalogQueryFailureReason(queryErr, raw)
 			statuses = append(statuses, status)
 			continue
@@ -229,6 +230,27 @@ func (PGXPostgresCatalogReader) CollectReadOnly(ctx context.Context, serverName,
 		statuses = append(statuses, status)
 	}
 	return sections, statuses, nil
+}
+
+func rollbackPostgresCatalogTransaction(parent context.Context, timeout time.Duration, rollback func(context.Context) error) error {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if timeout <= 0 {
+		timeout = defaultCatalogTimeout
+	}
+	if timeout > catalogCleanupTimeout {
+		timeout = catalogCleanupTimeout
+	}
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	return rollback(ctx)
+}
+
+func closePostgresCatalogConnection(closeConnection func(context.Context) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), catalogCleanupTimeout)
+	defer cancel()
+	return closeConnection(ctx)
 }
 
 func postgresPGXConfig(serverName, address string, port int, credentials PostgresCredentials, timeout time.Duration) (*pgx.ConnConfig, error) {

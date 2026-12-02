@@ -335,7 +335,8 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		return fmt.Errorf("saved scan plan is invalid: %w", err)
 	}
 	if storedPlan.ProfileID != saved.ProfileID || storedPlan.Preset != saved.Preset ||
-		!sameStrings(saved.Targets, targetLabels(storedPlan.Targets)) || !sameStrings(saved.Modules, uniqueStrings(storedPlan.IncludeModules)) {
+		(!sameStrings(saved.Targets, targetLabels(storedPlan.Targets)) && !sameStrings(saved.Targets, legacyTargetLabels(storedPlan.Targets))) ||
+		!sameStrings(saved.Modules, uniqueStrings(storedPlan.IncludeModules)) {
 		return errors.New("saved scan metadata does not match its validated plan")
 	}
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
@@ -409,6 +410,12 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	}
 	applyRequestedLimits(&basePlan, threads, rate)
 	basePlan = scopeTaskIDs(basePlan, scanID)
+	basePlan, err = preserveStoredTaskIDs(basePlan, storedPlan)
+	if err != nil {
+		return fmt.Errorf("reconcile saved scan task identifiers: %w", err)
+	}
+	fullPlan := basePlan
+	fullPlan.Tasks = cloneTasks(basePlan.Tasks)
 	expectedTaskIDs := make(map[string]scanner.Task, len(basePlan.Tasks))
 	for _, task := range basePlan.Tasks {
 		expectedTaskIDs[task.ID] = task
@@ -475,7 +482,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 			return fmt.Errorf("resume %s preflight: %w", scanID, err)
 		}
 	}
-	planJSON, err := json.Marshal(basePlan)
+	planJSON, err := json.Marshal(fullPlan)
 	if err != nil {
 		return fmt.Errorf("encode resumed scan plan: %w", err)
 	}
@@ -487,8 +494,6 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	if status == "completed" && len(basePlan.Tasks) == 0 {
 		status = "completed"
 	}
-	fullPlan := basePlan
-	fullPlan.Tasks = append([]scanner.Task(nil), basePlan.Tasks...)
 	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results)
 	if persistErr == nil {
 		persistErr = store.PersistScanReport(context.WithoutCancel(cmd.Context()), scanID, saved.EngagementID, finalReport)
@@ -667,12 +672,30 @@ func validatePlanAdapters(plan scanner.Plan, adapters map[string]scanner.Adapter
 	return nil
 }
 
+const maxProgressReportSnapshots = 32
+
+func shouldPersistProgressReport(completed, total int) bool {
+	if total < 1 || completed < 1 {
+		return false
+	}
+	if completed >= total || completed == 1 {
+		return true
+	}
+	interval := (total + (maxProgressReportSnapshots - 3)) / (maxProgressReportSnapshots - 2)
+	if interval < 1 {
+		interval = 1
+	}
+	return completed%interval == 0
+}
+
 func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engagementID string, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult) error {
 	var mu sync.Mutex
 	var firstErr error
+	completed := 0
 	progress := func(taskResult scanner.TaskResult) {
 		mu.Lock()
 		defer mu.Unlock()
+		completed++
 		results[taskResult.TaskID] = taskResult
 		safeContext := context.WithoutCancel(ctx)
 		encoded, err := json.Marshal(taskResult)
@@ -683,7 +706,7 @@ func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engag
 				ResultJSON: encoded, StartedAt: taskResult.StartedAt, CompletedAt: taskResult.CompletedAt,
 			})
 		}
-		if err == nil {
+		if err == nil && shouldPersistProgressReport(completed, len(plan.Tasks)) {
 			currentReport := buildScanReport(scanID, plan.ProfileID, plan, results)
 			err = store.PersistScanReport(safeContext, scanID, engagementID, currentReport)
 		}
@@ -943,6 +966,47 @@ func targetLabels(targets []target.Target) []string {
 	return labels
 }
 
+func legacyTargetLabels(targets []target.Target) []string {
+	labels := make([]string, 0, len(targets))
+	for _, endpoint := range targets {
+		label := endpoint.Host
+		if endpoint.Port != 0 {
+			label = netJoinHostPort(endpoint.Host, endpoint.Port)
+		} else if endpoint.Scheme != "" {
+			label = endpoint.Scheme + "://" + endpoint.Host
+		}
+		labels = append(labels, label)
+	}
+	return labels
+}
+
+func preserveStoredTaskIDs(plan, stored scanner.Plan) (scanner.Plan, error) {
+	storedByKey := make(map[string]string, len(stored.Tasks))
+	for _, task := range stored.Tasks {
+		key := taskKey(task)
+		if _, exists := storedByKey[key]; exists {
+			return scanner.Plan{}, fmt.Errorf("saved plan contains duplicate task identity")
+		}
+		storedByKey[key] = task.ID
+	}
+	replacements := make(map[string]string, len(plan.Tasks))
+	for index := range plan.Tasks {
+		newID := plan.Tasks[index].ID
+		if storedID, ok := storedByKey[taskKey(plan.Tasks[index])]; ok {
+			plan.Tasks[index].ID = storedID
+			replacements[newID] = storedID
+		}
+	}
+	for index := range plan.Tasks {
+		for dependencyIndex, dependencyID := range plan.Tasks[index].Dependencies {
+			if storedID, ok := replacements[dependencyID]; ok {
+				plan.Tasks[index].Dependencies[dependencyIndex] = storedID
+			}
+		}
+	}
+	return plan, nil
+}
+
 func netJoinHostPort(host string, port int) string {
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		host = "[" + host + "]"
@@ -951,7 +1015,7 @@ func netJoinHostPort(host string, port int) string {
 }
 
 func taskKey(task scanner.Task) string {
-	return strings.Join([]string{task.ModuleID, string(task.Target.Kind), task.Target.Host, strconv.Itoa(task.Target.Port), strconv.Itoa(task.Port)}, "|")
+	return strings.Join([]string{task.ModuleID, string(task.Target.Kind), task.Target.Host, task.Target.Scheme, strconv.Itoa(task.Target.Port), strconv.Itoa(task.Port)}, "|")
 }
 
 func uniqueStrings(values []string) []string {
@@ -977,6 +1041,16 @@ func sameStrings(left, right []string) bool {
 		}
 	}
 	return true
+}
+
+func cloneTasks(tasks []scanner.Task) []scanner.Task {
+	cloned := make([]scanner.Task, len(tasks))
+	copy(cloned, tasks)
+	for index := range cloned {
+		cloned[index].Dependencies = append([]string(nil), tasks[index].Dependencies...)
+		cloned[index].DKIMSelectors = append([]string(nil), tasks[index].DKIMSelectors...)
+	}
+	return cloned
 }
 
 func newScanID(dependencies scanDependencies) (string, error) {

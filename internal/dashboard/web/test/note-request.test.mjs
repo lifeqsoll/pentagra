@@ -43,3 +43,47 @@ test("late save responses cannot replace a different selected note", () => {
 	assert.equal(isCurrentNoteSelection(5, 5, "note-b", "note-b"), true);
 	assert.equal(isCurrentNoteSelection(5, 5, "", ""), true);
 });
+
+test("serialized note saves reuse the ID created by the preceding POST", async () => {
+  const { runSerializedNoteSave } = await import("../src/note-lifecycle.mjs");
+  let releaseFirst;
+  const previous = new Promise((resolve) => { releaseFirst = resolve; });
+  const noteState = { note: null };
+  const requests = [];
+  const next = runSerializedNoteSave({
+    previous,
+    isCurrent: () => true,
+    isAlreadySaved: () => false,
+    save: () => requests.push(noteState.note?.id ? "PUT" : "POST"),
+  });
+  noteState.note = { id: "created-note" };
+  releaseFirst();
+  await next;
+  assert.deepEqual(requests, ["PUT"]);
+});
+
+test("serialized note saves skip a revision already persisted by the preceding save", async () => {
+  const { runSerializedNoteSave } = await import("../src/note-lifecycle.mjs");
+  let calls = 0;
+  await runSerializedNoteSave({
+    previous: Promise.resolve(),
+    isCurrent: () => true,
+    isAlreadySaved: () => true,
+    save: () => { calls += 1; },
+  });
+  assert.equal(calls, 0);
+});
+
+test("late attachment responses do not update a newly selected note", async () => {
+  const { applyForCurrentNoteSelection } = await import("../src/note-lifecycle.mjs");
+  let rendered = "note-b";
+  const applied = applyForCurrentNoteSelection({
+    savedSelection: 4,
+    currentSelection: 5,
+    savedNoteID: "note-a",
+    currentNoteID: "note-b",
+    apply: () => { rendered = "stale-note-a"; },
+  });
+  assert.equal(applied, false);
+  assert.equal(rendered, "note-b");
+});

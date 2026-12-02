@@ -70,6 +70,8 @@ type safeTemplateDocument struct {
 	} `yaml:"http"`
 }
 
+const maxTemplateFileBytes = 128 << 10
+
 func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.ModuleResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -242,8 +244,8 @@ func ValidateTemplateRoot(workspace, root string) error {
 		return fmt.Errorf("Nuclei template root exceeds the approved template count")
 	}
 	for _, filename := range files {
-		data, err := os.ReadFile(filename)
-		if err != nil || len(data) > 128<<10 {
+		data, err := readTemplateFile(filename)
+		if err != nil {
 			return fmt.Errorf("Nuclei template file is unreadable or exceeds its size limit")
 		}
 		if err := validateTemplate(data); err != nil {
@@ -268,7 +270,7 @@ func TemplateVersion(workspace, root string) (string, error) {
 	hash := sha256.New()
 	for _, filename := range files {
 		relative, _ := filepath.Rel(root, filename)
-		data, readErr := os.ReadFile(filename)
+		data, readErr := readTemplateFile(filename)
 		if readErr != nil {
 			return "", fmt.Errorf("Nuclei template file could not be read")
 		}
@@ -381,6 +383,13 @@ func safeTemplateFiles(root string) ([]string, error) {
 		if entry.IsDir() {
 			return nil
 		}
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("Nuclei template tree may contain only regular files")
+		}
+		if info.Size() > maxTemplateFileBytes {
+			return fmt.Errorf("Nuclei template file exceeds the approved size limit")
+		}
 		if !strings.EqualFold(filepath.Ext(filename), ".yaml") && !strings.EqualFold(filepath.Ext(filename), ".yml") {
 			return fmt.Errorf("Nuclei template root may contain only YAML template files")
 		}
@@ -392,6 +401,26 @@ func safeTemplateFiles(root string) ([]string, error) {
 	}
 	sort.Strings(files)
 	return files, nil
+}
+
+func readTemplateFile(filename string) ([]byte, error) {
+	file, err := os.Open(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxTemplateFileBytes {
+		return nil, fmt.Errorf("template source is not a size-bounded regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxTemplateFileBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxTemplateFileBytes {
+		return nil, fmt.Errorf("template source exceeds its size limit")
+	}
+	return data, nil
 }
 
 func validateTemplate(data []byte) error {

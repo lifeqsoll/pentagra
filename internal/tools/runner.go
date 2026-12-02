@@ -49,6 +49,8 @@ func (runner *ExecRunner) Run(ctx context.Context, executable string, args, env 
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	command := exec.CommandContext(commandCtx, executable, args...)
+	configureToolProcessLifetime(command)
+	defer cleanupToolProcessLifetime(command)
 	command.Dir = dir
 	var baseEnvironment []string
 	if runner.InheritEnvironment {

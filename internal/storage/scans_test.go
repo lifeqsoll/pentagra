@@ -94,6 +94,45 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 	}
 }
 
+func TestReplacingIdenticalReportPreservesResolvedNoteGraphLinks(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	started := time.Now().UTC()
+	scan := ScanRecord{
+		ID: "scan-note-relink-1", EngagementID: "eng-note-relink-1", EngagementName: "authorized test",
+		ProfileID: "web-application", Preset: "standard", Status: "running",
+		ScopeYAML: "engagement:\n  name: authorized test\n  authorized: true\n", Targets: []string{"example.test"},
+		Modules: []string{"dns-inventory"}, PlanJSON: []byte(`{"profile_id":"web-application"}`), StartedAt: started,
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Operations", Content: "See [[example.test]]."})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	reportValue := report.Report{
+		ID: scan.ID, Title: "fixture", GeneratedAt: started,
+		Assets: []report.Asset{{ID: "domain-example", Type: "domain", Name: "example.test", Confidence: 1}},
+	}
+	for iteration := 0; iteration < 2; iteration++ {
+		if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, reportValue); err != nil {
+			t.Fatalf("PersistScanReport(%d): %v", iteration, err)
+		}
+	}
+	graph, err := store.GetDashboardGraph(ctx, GraphQuery{Limit: 100})
+	if err != nil {
+		t.Fatalf("GetDashboardGraph(): %v", err)
+	}
+	if len(graph.Edges) != 1 || graph.Edges[0].Source != "note-"+note.ID || graph.Edges[0].Target == "" {
+		t.Fatalf("resolved note edge was lost after identical report replacement: %#v", graph.Edges)
+	}
+}
+
 func TestUpdateScanStatusAcceptsPartialOutcome(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
 	if err != nil {

@@ -286,6 +286,10 @@ func (source trackingLocalFS) Open(name string) (fs.File, error) {
 	return source.base.Open(name)
 }
 
+func (source trackingLocalFS) Stat(name string) (fs.FileInfo, error) {
+	return fs.Stat(source.base, name)
+}
+
 func TestLinuxCollectorSkipsMissingSourcesAndRejectsNonLinux(t *testing.T) {
 	collector := LinuxCollector{FS: fstest.MapFS{}, GOOS: "linux", Commands: unavailableLocalCommands{}, Interfaces: func() ([]InterfaceInfo, error) { return nil, nil }}
 	snapshot, err := collector.Collect(context.Background())
@@ -821,4 +825,15 @@ func localStatus(statuses []LocalSourceStatus, source string) (LocalSourceStatus
 		}
 	}
 	return LocalSourceStatus{}, false
+}
+
+func TestReadLocalAllowlistedRejectsSpecialFilesBeforeOpening(t *testing.T) {
+	path := "etc/nginx/nginx.conf"
+	tracking := trackingLocalFS{base: fstest.MapFS{path: {Data: []byte("worker_processes auto;\n"), Mode: fs.ModeNamedPipe}}, reads: make(map[string]bool)}
+	if _, _, err := readLocalAllowlisted(tracking, path, maxLocalConfigBytes); err == nil {
+		t.Fatal("local configuration reader accepted a special file")
+	}
+	if tracking.reads[path] {
+		t.Fatal("local configuration reader opened a special file before rejecting it")
+	}
 }

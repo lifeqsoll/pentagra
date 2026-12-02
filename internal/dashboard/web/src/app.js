@@ -2,7 +2,7 @@ import Graph from "graphology";
 import Sigma from "sigma";
 import { resetGraphView } from "./graph-controls.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
-import { flushNoteBeforeSwitch, isCurrentNoteSelection } from "./note-lifecycle.mjs";
+import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 
 const $ = (selector) => document.querySelector(selector);
 const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
@@ -381,7 +381,12 @@ function renderAttachments(note) {
     });
     const remove = addText(actions, "button", "Remove", "button quiet"); remove.type = "button"; remove.addEventListener("click", async () => {
       if (!window.confirm(`Delete attachment ${attachment.filename}?`)) return;
-      try { await api(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) }); state.note = await api(`/api/notes/${encodeURIComponent(note.id)}`); renderAttachments(state.note); toast("Attachment deleted."); } catch (error) { toast(error.message, true); }
+      const savedSelection = state.noteSelection; const savedNoteID = note.id;
+      try {
+        await api(`/api/notes/${encodeURIComponent(savedNoteID)}/attachments/${encodeURIComponent(attachment.id)}`, { method: "DELETE", body: JSON.stringify({ confirm: true }) });
+        const updatedNote = await api(`/api/notes/${encodeURIComponent(savedNoteID)}`);
+        applyForCurrentNoteSelection({ savedSelection, currentSelection: state.noteSelection, savedNoteID, currentNoteID: state.note?.id || "", apply: () => { state.note = updatedNote; renderAttachments(updatedNote); toast("Attachment deleted."); } });
+      } catch (error) { toast(error.message, true); }
     });
     row.append(actions); target.append(row);
   }
@@ -391,10 +396,12 @@ async function uploadAttachment(file) {
   if (!file) return;
   if (!state.note?.id) { toast("Save the note before attaching a file.", true); return; }
   if (file.size < 1 || file.size > 5 * 1024 * 1024) { toast("Attachments must be between 1 byte and 5 MiB.", true); return; }
+  const savedSelection = state.noteSelection; const savedNoteID = state.note.id;
   try {
-    const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(state.note.id)}/attachments`, { method: "POST", credentials: "omit", cache: "no-store", headers: { "X-CSRF-Token": state.csrf, "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" }, body: file });
+    const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(savedNoteID)}/attachments`, { method: "POST", credentials: "omit", cache: "no-store", headers: { "X-CSRF-Token": state.csrf, "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" }, body: file });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Upload failed (${response.status})`); }
-    state.note = await api(`/api/notes/${encodeURIComponent(state.note.id)}`); renderAttachments(state.note); toast("Attachment stored in the local note database.");
+    const updatedNote = await api(`/api/notes/${encodeURIComponent(savedNoteID)}`);
+    applyForCurrentNoteSelection({ savedSelection, currentSelection: state.noteSelection, savedNoteID, currentNoteID: state.note?.id || "", apply: () => { state.note = updatedNote; renderAttachments(updatedNote); toast("Attachment stored in the local note database."); } });
   } catch (error) { toast(error.message, true); }
 }
 
@@ -441,7 +448,6 @@ async function flushNoteDraft() {
 
 async function saveNote() {
   clearTimeout(state.saveTimer); state.saveTimer = 0;
-	const selectedNote = state.note;
 	const selection = state.noteSelection;
 	const revision = state.noteRevision;
 	const title = $("#note-title").value.trim();
@@ -449,35 +455,41 @@ async function saveNote() {
 		if (selection === state.noteSelection) $("#save-state").textContent = "Add a title to save";
 		return false;
 	}
-	const payload = { id: selectedNote?.id || "", title, content: $("#note-content").value, tags: $("#note-tags").value.split(",").map((tag) => tag.trim()).filter(Boolean) };
-	const request = noteSaveRequest(selectedNote);
-	const savedNoteID = selectedNote?.id || "";
+	const payload = { id: "", title, content: $("#note-content").value, tags: $("#note-tags").value.split(",").map((tag) => tag.trim()).filter(Boolean) };
 	const previousSave = state.noteSavePromise;
-	const save = (async () => {
-		if (previousSave) await previousSave;
-		if (isCurrentNoteSelection(selection, state.noteSelection, savedNoteID, state.note?.id || "")) $("#save-state").textContent = "Saving…";
-		try {
-			const note = await api(request.path, { method: request.method, body: JSON.stringify(payload) });
-			const current = isCurrentNoteSelection(selection, state.noteSelection, savedNoteID, state.note?.id || "");
-			if (current) {
-				state.note = note;
-				if (revision === state.noteRevision) {
-					state.noteDirty = false;
-					$("#save-state").textContent = `Saved ${new Date(note.updated_at).toLocaleTimeString()}`;
-				} else {
-					$("#save-state").textContent = "Unsaved changes";
+	const save = runSerializedNoteSave({
+		previous: previousSave,
+		isCurrent: () => selection === state.noteSelection,
+		isAlreadySaved: () => !state.noteDirty && revision === state.noteRevision,
+		save: async () => {
+			const selectedNote = state.note;
+			const savedNoteID = selectedNote?.id || "";
+			const request = noteSaveRequest(selectedNote);
+			payload.id = savedNoteID;
+			if (selection === state.noteSelection) $("#save-state").textContent = "Saving…";
+			try {
+				const note = await api(request.path, { method: request.method, body: JSON.stringify(payload) });
+				const current = isCurrentNoteSelection(selection, state.noteSelection, savedNoteID, state.note?.id || "");
+				if (current) {
+					state.note = note;
+					if (revision === state.noteRevision) {
+						state.noteDirty = false;
+						$("#save-state").textContent = `Saved ${new Date(note.updated_at).toLocaleTimeString()}`;
+					} else {
+						$("#save-state").textContent = "Unsaved changes";
+					}
+					$("#delete-note").disabled = false;
+					renderNoteLinks(note);
+					await loadNotes();
 				}
-				$("#delete-note").disabled = false;
-				renderNoteLinks(note);
-				await loadNotes();
+				return true;
+			} catch (error) {
+				if (selection === state.noteSelection) $("#save-state").textContent = "Save failed";
+				toast(error.message, true);
+				return false;
 			}
-			return true;
-		} catch (error) {
-			if (isCurrentNoteSelection(selection, state.noteSelection, savedNoteID, state.note?.id || "")) $("#save-state").textContent = "Save failed";
-			toast(error.message, true);
-			return false;
-		}
-	})();
+		},
+	});
 	state.noteSavePromise = save;
 	try {
 		return await save;
@@ -576,10 +588,11 @@ async function initialize() {
     const note = state.note;
     if (!note) return;
     if (!window.confirm(`Delete note “${note.title}”? Incoming links will remain as unresolved references.`)) return;
-    clearTimeout(state.saveTimer); state.saveTimer = 0; state.noteSelection += 1; state.noteDirty = false;
+    clearTimeout(state.saveTimer); state.saveTimer = 0; const deleteSelection = ++state.noteSelection; state.noteDirty = false;
     try {
       const request = noteDeleteRequest(note);
       await api(request.path, { method: request.method, body: request.body });
+      if (deleteSelection !== state.noteSelection || state.note?.id !== note.id) { await loadNotes(); return; }
       state.note = null; $("#delete-note").disabled = true; $("#note-title").value = ""; $("#note-content").value = ""; $("#note-tags").value = ""; $("#note-history").replaceChildren(); $("#note-links").replaceChildren(); $("#note-backlinks").replaceChildren(); $("#note-attachments").replaceChildren(); $("#save-state").textContent = "Select or create a note"; markdownPreview("");
       await loadNotes();
       toast("Note deleted; incoming links remain available.");

@@ -3,8 +3,10 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1200,6 +1202,106 @@ func TestResumeRenewsTaskDeniedOnlyByExpiredSavedScope(t *testing.T) {
 	}
 }
 
+func TestResumeAcceptsLegacySavedTaskIDAndTargetLabel(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writeProfileScope(t, 8443, "http", "HEAD")
+	var calls atomic.Int32
+	deps := scanDependencies{
+		OpenStore: storage.Open,
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"http-analysis": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				if calls.Add(1) == 1 {
+					return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "leave legacy task pending"}
+				}
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+	}
+	scanCommand := newScanCommandWithDependencies(deps)
+	var scanOutput bytes.Buffer
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "web-application", "--target", "https://127.0.0.1:8443", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial report: %v; output=%s", err, scanOutput.String())
+	}
+	databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	db, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("open scan database: %v", err)
+	}
+	defer db.Close()
+	var planJSON string
+	if err := db.QueryRow(`SELECT plan_json FROM scans WHERE id=?`, initial.ID).Scan(&planJSON); err != nil {
+		t.Fatalf("read saved plan: %v", err)
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal([]byte(planJSON), &plan); err != nil || len(plan.Tasks) != 1 {
+		t.Fatalf("decode saved plan: tasks=%d err=%v", len(plan.Tasks), err)
+	}
+	task := plan.Tasks[0]
+	legacyKey := fmt.Sprintf("%s|%s|%s|%s|%d", task.ModuleID, task.Target.Kind, task.Target.Host, task.Target.Scheme, task.Port)
+	legacyDigest := sha256.Sum256([]byte(legacyKey))
+	legacyID := initial.ID + "-" + task.ModuleID + "-" + hex.EncodeToString(legacyDigest[:6])
+	plan.Tasks[0].ID = legacyID
+	legacyPlanJSON, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatalf("encode legacy plan: %v", err)
+	}
+	legacyTargets, _ := json.Marshal([]string{"127.0.0.1:8443"})
+	if _, err := db.Exec(`UPDATE scans SET plan_json=?, targets_json=? WHERE id=?`, legacyPlanJSON, string(legacyTargets), initial.ID); err != nil {
+		t.Fatalf("write legacy scan metadata: %v", err)
+	}
+	var resultJSON string
+	if err := db.QueryRow(`SELECT result FROM tasks WHERE scan_id=?`, initial.ID).Scan(&resultJSON); err != nil {
+		t.Fatalf("read saved task result: %v", err)
+	}
+	var payload struct {
+		Target string          `json:"target"`
+		Port   int             `json:"port"`
+		Result json.RawMessage `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(resultJSON), &payload); err != nil {
+		t.Fatalf("decode task result: %v", err)
+	}
+	var taskResult scanner.TaskResult
+	if err := json.Unmarshal(payload.Result, &taskResult); err != nil {
+		t.Fatalf("decode task checkpoint: %v", err)
+	}
+	taskResult.TaskID = legacyID
+	payload.Result, err = json.Marshal(taskResult)
+	if err != nil {
+		t.Fatalf("encode legacy task checkpoint: %v", err)
+	}
+	legacyResultJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode legacy task result: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE tasks SET id=?, result=? WHERE scan_id=?`, legacyID, string(legacyResultJSON), initial.ID); err != nil {
+		t.Fatalf("write legacy task checkpoint: %v", err)
+	}
+	if _, err := db.Exec(`UPDATE scan_reports SET report_json=? WHERE scan_id=?`, strings.ReplaceAll(string(scanOutput.Bytes()), "https://127.0.0.1:8443", "127.0.0.1:8443"), initial.ID); err != nil {
+		t.Fatalf("write legacy report target label: %v", err)
+	}
+
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume legacy scan: %v; output=%s", err, resumeOutput.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("adapter calls = %d, want the legacy pending checkpoint to resume", got)
+	}
+}
+
 func TestOrchestratedScanPersistsCancellation(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
@@ -1820,4 +1922,83 @@ func containsAppString(values []string, wanted string) bool {
 		}
 	}
 	return false
+}
+
+func TestCompletedResumePreservesEffectivePlanForComparison(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	deps := scanDependencies{
+		OpenStore: storage.Open,
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+	}
+	scanCommand := newScanCommandWithDependencies(deps)
+	var scanOutput bytes.Buffer
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial report: %v", err)
+	}
+	databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	db, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("open scan database: %v", err)
+	}
+	defer db.Close()
+	var savedPlanJSON string
+	if err := db.QueryRow(`SELECT plan_json FROM scans WHERE id=?`, initial.ID).Scan(&savedPlanJSON); err != nil {
+		t.Fatalf("load initial scan plan: %v", err)
+	}
+	var originalPlan scanner.Plan
+	if err := json.Unmarshal([]byte(savedPlanJSON), &originalPlan); err != nil {
+		t.Fatalf("decode initial scan plan: %v", err)
+	}
+	if len(originalPlan.Tasks) == 0 {
+		t.Fatal("initial scan plan has no task to preserve")
+	}
+
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume completed scan: %v; output=%s", err, resumeOutput.String())
+	}
+	if err := db.QueryRow(`SELECT plan_json FROM scans WHERE id=?`, initial.ID).Scan(&savedPlanJSON); err != nil {
+		t.Fatalf("load resumed scan plan: %v", err)
+	}
+	var resumedPlan scanner.Plan
+	if err := json.Unmarshal([]byte(savedPlanJSON), &resumedPlan); err != nil {
+		t.Fatalf("decode resumed scan plan: %v", err)
+	}
+	if len(resumedPlan.Tasks) != len(originalPlan.Tasks) {
+		t.Fatalf("saved task selection after completed resume has %d task(s), want %d for stable comparison", len(resumedPlan.Tasks), len(originalPlan.Tasks))
+	}
+}
+
+func TestProgressReportCheckpointsBoundFullSnapshotWrites(t *testing.T) {
+	for _, total := range []int{1, 10, 31, 32, 100, 1000, 25000} {
+		checkpoints := 0
+		for completed := 1; completed <= total; completed++ {
+			if shouldPersistProgressReport(completed, total) {
+				checkpoints++
+			}
+		}
+		if checkpoints > maxProgressReportSnapshots {
+			t.Errorf("%d tasks trigger %d full report snapshots; want at most %d", total, checkpoints, maxProgressReportSnapshots)
+		}
+		if total > 0 && !shouldPersistProgressReport(total, total) {
+			t.Errorf("final result %d/%d does not trigger a report snapshot", total, total)
+		}
+	}
 }

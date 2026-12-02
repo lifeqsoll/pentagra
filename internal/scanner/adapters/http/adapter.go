@@ -70,7 +70,8 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if err != nil {
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
 	}
-	ips, status, reason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "HEAD")
+	addressBudget := newHTTPAddressBudget(task)
+	ips, status, reason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "HEAD", addressBudget)
 	if status != "" {
 		return scanner.ModuleResult{Status: status, Reason: reason}
 	}
@@ -97,7 +98,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "OPTIONS"); err != nil {
 		appendReason(&result, "CORS preflight skipped because OPTIONS is outside the authorized scope")
 	} else {
-		optionsIPs, optionsStatus, optionsReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "OPTIONS")
+		optionsIPs, optionsStatus, optionsReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "OPTIONS", addressBudget)
 		if optionsStatus != "" {
 			if optionsStatus == report.ExecutionCancelled || optionsStatus == report.ExecutionFailedTimeout {
 				result.Status = optionsStatus
@@ -134,7 +135,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "GET"); err != nil {
 		appendReason(&result, "diagnostic GET checks skipped because GET is outside the authorized scope")
 	} else {
-		getIPs, getStatus, getReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "GET")
+		getIPs, getStatus, getReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "GET", addressBudget)
 		if getStatus == report.ExecutionCancelled || getStatus == report.ExecutionFailedTimeout {
 			result.Status = getStatus
 			appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getReason))
@@ -171,9 +172,10 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		}
 	}
 	// httpx is deliberately run without -follow-redirects. Follow only the
-	// root response's Location, and authorize every hop before making a request.
+	// root response's Location when its status is a redirect, and authorize every
+	// hop before making a request.
 	root := findRootRecord(records)
-	if root == nil || root.Location == "" {
+	if root == nil || root.Location == "" || !isRedirectStatus(root.StatusCode) {
 		return result
 	}
 	currentURL := baseURL
@@ -194,7 +196,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		parsed, _ := url.Parse(nextURL)
 		host := parsed.Hostname()
 		port := effectivePort(parsed)
-		hopIPs, hopStatus, hopReason := adapter.authorizedIPs(ctx, task, host, port, "HEAD")
+		hopIPs, hopStatus, hopReason := adapter.authorizedIPs(ctx, task, host, port, "HEAD", addressBudget)
 		if hopStatus != "" {
 			if hopStatus == report.ExecutionCancelled || hopStatus == report.ExecutionFailedTimeout {
 				result.Status = hopStatus
@@ -237,6 +239,15 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		markPartial(&result, fmt.Sprintf("redirect chain reached the %d-hop limit", maxRedirects))
 	}
 	return result
+}
+
+func isRedirectStatus(status int) bool {
+	switch status {
+	case 301, 302, 303, 307, 308:
+		return true
+	default:
+		return false
+	}
 }
 
 func HTTPXArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr) ([]string, error) {
@@ -446,7 +457,7 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		if method == "" {
 			method = "HEAD"
 		}
-		evidenceID := stableID("evidence", fmt.Sprintf("httpx|%s|%d|%s|%s", host, record.StatusCode, path, method))
+		evidenceID := stableID("evidence", fmt.Sprintf("httpx|%s|%s|%d|%d|%s|%s", host, scheme, port, record.StatusCode, path, method))
 		content := fmt.Sprintf("method=%s; status=%d; url=%s", method, record.StatusCode, safeURL)
 		webServer, tech, location := record.WebServer, record.Tech, record.Location
 		if method == "GET" {
@@ -581,23 +592,26 @@ func allowsCORSMethod(value, wanted string) bool {
 	return false
 }
 
-func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, host string, port int, method string) ([]netip.Addr, report.ExecutionStatus, string) {
+func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, host string, port int, method string, budget *httpAddressBudget) ([]netip.Addr, report.ExecutionStatus, string) {
 	if err := authorizeHTTPMethod(task, host, port, method); err != nil {
 		return nil, report.ExecutionDeniedScope, "HTTP target is outside the authorized scope"
 	}
+	var addresses []netip.Addr
 	if address, err := netip.ParseAddr(host); err == nil {
-		return []netip.Addr{address.Unmap()}, "", ""
-	}
-	resolver := adapter.Resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
-	addresses, err := resolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		if ctx.Err() != nil {
-			return nil, httpContextStatus(ctx, err), "execution stopped while resolving HTTP target"
+		addresses = []netip.Addr{address.Unmap()}
+	} else {
+		resolver := adapter.Resolver
+		if resolver == nil {
+			resolver = net.DefaultResolver
 		}
-		return nil, report.ExecutionFailedStart, "could not resolve HTTP target"
+		var err error
+		addresses, err = resolver.LookupNetIP(ctx, "ip", host)
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil, httpContextStatus(ctx, err), "execution stopped while resolving HTTP target"
+			}
+			return nil, report.ExecutionFailedStart, "could not resolve HTTP target"
+		}
 	}
 	unique := make(map[netip.Addr]struct{})
 	for _, address := range addresses {
@@ -617,7 +631,62 @@ func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, hos
 	if len(result) == 0 {
 		return nil, report.ExecutionDeniedScope, "DNS answers do not include an explicitly scoped IP address"
 	}
+	if budget == nil {
+		budget = newHTTPAddressBudget(task)
+	}
+	if err := budget.reserve(task, host, port, method, result); err != nil {
+		return nil, report.ExecutionDeniedScope, err.Error()
+	}
 	return result, "", ""
+}
+
+type httpAddressBudget struct {
+	baseHosts            int
+	maxHosts             int
+	maxResolvedAddresses int
+	addresses            map[netip.Addr]struct{}
+}
+
+func newHTTPAddressBudget(task scanner.Task) *httpAddressBudget {
+	baseHosts := max(1, task.HostsRequested)
+	maxResolvedAddresses := task.MaxResolvedAddresses
+	if maxResolvedAddresses < 1 {
+		maxResolvedAddresses = max(1, task.AuthorizedScope.Policy.MaxHosts-baseHosts+1)
+	}
+	return &httpAddressBudget{
+		baseHosts: baseHosts, maxHosts: task.AuthorizedScope.Policy.MaxHosts,
+		maxResolvedAddresses: maxResolvedAddresses, addresses: make(map[netip.Addr]struct{}),
+	}
+}
+
+func (budget *httpAddressBudget) reserve(task scanner.Task, host string, port int, method string, addresses []netip.Addr) error {
+	proposed := make(map[netip.Addr]struct{}, len(budget.addresses)+len(addresses))
+	for address := range budget.addresses {
+		proposed[address] = struct{}{}
+	}
+	for _, address := range addresses {
+		proposed[address.Unmap()] = struct{}{}
+	}
+	if len(proposed) > budget.maxResolvedAddresses {
+		return fmt.Errorf("resolved address set exceeds the per-task host budget")
+	}
+	requestedHosts := budget.baseHosts - 1 + len(proposed)
+	if requestedHosts < 1 {
+		requestedHosts = 1
+	}
+	if budget.maxHosts > 0 && requestedHosts > budget.maxHosts {
+		return fmt.Errorf("resolved address set exceeds the authorized host budget")
+	}
+	for _, address := range addresses {
+		if err := task.AuthorizedScope.Authorize(scope.Request{
+			Host: address.Unmap().String(), Port: port, Action: scope.ActionActive, Category: "http", Method: method,
+			Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: requestedHosts, At: time.Now(),
+		}); err != nil {
+			return fmt.Errorf("resolved HTTP address set exceeds the authorized scope")
+		}
+	}
+	budget.addresses = proposed
+	return nil
 }
 
 func httpContextStatus(ctx context.Context, err error) report.ExecutionStatus {

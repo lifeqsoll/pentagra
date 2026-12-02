@@ -175,7 +175,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				if module.ID == "passive-subdomain-discovery" {
 					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
 				}
-				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint" || isServiceAPIAdapter(module.ID)) && endpoint.Kind == target.KindDomain {
+				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint" || module.ID == "http-analysis" || module.ID == "network-service-audit" || isServiceAPIAdapter(module.ID)) && endpoint.Kind == target.KindDomain {
 					task.MaxResolvedAddresses = addressBudgets[endpointKey(endpoint)]
 				}
 				task.ID = taskID(module.ID, endpoint, port)

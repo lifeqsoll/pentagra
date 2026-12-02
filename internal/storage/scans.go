@@ -555,18 +555,23 @@ func resolveDashboardReferences(ctx context.Context, tx *sql.Tx, label, targetNo
 	if label == "" || targetNodeID == "" {
 		return nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT note_id FROM note_links WHERE target_type='reference' AND lower(target_id)=lower(?) ORDER BY note_id`, label)
+	rows, err := tx.QueryContext(ctx, `SELECT note_id, target_type FROM note_links WHERE (target_type='reference' OR target_type=?) AND lower(target_id)=lower(?) ORDER BY note_id, target_type`, targetType, label)
 	if err != nil {
 		return fmt.Errorf("query matching note references: %w", err)
 	}
-	noteIDs := make([]string, 0)
+	type noteReference struct {
+		id       string
+		typeName string
+	}
+	noteReferences := make([]noteReference, 0)
 	for rows.Next() {
 		var noteID string
-		if err := rows.Scan(&noteID); err != nil {
+		var linkType string
+		if err := rows.Scan(&noteID, &linkType); err != nil {
 			rows.Close()
 			return fmt.Errorf("read matching note reference: %w", err)
 		}
-		noteIDs = append(noteIDs, noteID)
+		noteReferences = append(noteReferences, noteReference{id: noteID, typeName: linkType})
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -577,16 +582,18 @@ func resolveDashboardReferences(ctx context.Context, tx *sql.Tx, label, targetNo
 	}
 	stubID := deterministicID("reference", strings.ToLower(label))
 	metadata := jsonString(map[string]any{"source": "markdown-wikilink", "confidence_basis": "explicit user-authored link"})
-	for _, noteID := range noteIDs {
-		sourceID := "note-" + noteID
-		if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE source_id=? AND target_id=?`, sourceID, stubID); err != nil {
-			return fmt.Errorf("replace unresolved note edge: %w", err)
+	for _, reference := range noteReferences {
+		sourceID := "note-" + reference.id
+		if reference.typeName == "reference" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM graph_edges WHERE source_id=? AND target_id=?`, sourceID, stubID); err != nil {
+				return fmt.Errorf("replace unresolved note edge: %w", err)
+			}
 		}
-		edgeID := deterministicID("note-edge", noteID+"\x00"+targetNodeID)
+		edgeID := deterministicID("note-edge", reference.id+"\x00"+targetNodeID)
 		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type, confidence, first_seen, last_seen, metadata) VALUES (?, ?, ?, 'RELATED_TO', 1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, target_id=excluded.target_id, last_seen=excluded.last_seen, metadata=excluded.metadata`, edgeID, sourceID, targetNodeID, formatTime(seenAt), formatTime(seenAt), metadata); err != nil {
 			return fmt.Errorf("create resolved note relation: %w", err)
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE note_links SET target_type=?, target_id=? WHERE note_id=? AND target_type='reference' AND lower(target_id)=lower(?)`, targetType, label, noteID, label); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE note_links SET target_type=?, target_id=? WHERE note_id=? AND target_type=? AND lower(target_id)=lower(?)`, targetType, label, reference.id, reference.typeName, label); err != nil {
 			return fmt.Errorf("update resolved note reference: %w", err)
 		}
 	}

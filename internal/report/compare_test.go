@@ -176,3 +176,23 @@ func equalStrings(left, right []string) bool {
 	}
 	return true
 }
+
+func TestCompareReportsIgnoresScanScopedEvidenceIDsForIdenticalObservations(t *testing.T) {
+	base := Report{
+		ID: "scan-base", GeneratedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Assets:   []Asset{{ID: "host-local", Type: "host", Name: "local", EvidenceIDs: []string{"evidence-scan-a"}}},
+		Evidence: []Evidence{{ID: "evidence-scan-a", Kind: "local_inventory", SourceTool: "PENTAGRA local audit", Summary: "Local inventory completed", Content: `{"os":"linux","interfaces":[]}`}},
+	}
+	current := Report{
+		ID: "scan-current", GeneratedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+		Assets:   []Asset{{ID: "host-local", Type: "host", Name: "local", EvidenceIDs: []string{"evidence-scan-b"}}},
+		Evidence: []Evidence{{ID: "evidence-scan-b", Kind: "local_inventory", SourceTool: "PENTAGRA local audit", Summary: "Local inventory completed", Content: `{"os":"linux","interfaces":[]}`}},
+	}
+	comparison, err := CompareReports("scan-base", "scan-current", base, current)
+	if err != nil {
+		t.Fatalf("CompareReports(): %v", err)
+	}
+	if len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed) != 0 {
+		t.Fatalf("scan-scoped evidence identifiers changed an identical observation: %#v", comparison)
+	}
+}

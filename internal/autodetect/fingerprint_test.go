@@ -382,3 +382,21 @@ func containsString(values []string, wanted string) bool {
 	}
 	return false
 }
+
+func TestEngineFiltersOutOfScopeAnswersBeforeHostBudgetAllocation(t *testing.T) {
+	resolver := &fakeResolver{ips: []net.IP{net.ParseIP("198.51.100.10"), net.ParseIP("198.51.100.11")}}
+	dialer := &recordingDialer{inner: failingDialer{}}
+	authorized := authorizedScope([]string{"example.test", "198.51.100.11"}, nil, []int{80}, []string{"dns", "http"}, []string{"DNS_QUERY", "HEAD"})
+	authorized.Policy.MaxHosts = 1
+	engine := Engine{Resolver: resolver, Prober: EndpointProber{Dialer: dialer}, Pacer: noOpPacer{}}
+	endpoint, err := target.Parse("http://example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Detect(context.Background(), endpoint, authorized); err != nil {
+		t.Fatalf("Detect(): %v", err)
+	}
+	if len(dialer.addresses) != 1 || !strings.HasPrefix(dialer.addresses[0], "198.51.100.11:") {
+		t.Fatalf("service probes = %v; scope budget was consumed before filtering unauthorized answers", dialer.addresses)
+	}
+}

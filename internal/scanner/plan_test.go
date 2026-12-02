@@ -845,3 +845,46 @@ func TestBuildPlanAuthorizesLocalInventoryAndAuthenticatedAuditActions(t *testin
 		}
 	})
 }
+
+func TestBuildPlanDistributesHTTPAndNmapResolvedAddressBudgets(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains := []string{"a.example.test", "b.example.test"}
+	cases := []struct {
+		moduleID  string
+		profileID string
+		port      int
+		method    string
+		category  string
+	}{
+		{moduleID: "http-analysis", profileID: "web-application", port: 443, method: "HEAD", category: "http"},
+		{moduleID: "network-service-audit", profileID: "network-service-audit", port: 443, method: "NETWORK_SERVICE_AUDIT", category: "network"},
+	}
+	for _, test := range cases {
+		t.Run(test.moduleID, func(t *testing.T) {
+			authorized := scope.Scope{
+				Engagement: scope.Engagement{Name: "per-task resolved address budget", Authorized: true},
+				Targets:    scope.Targets{Domains: domains},
+				Policy: scope.Policy{
+					ActiveScanning: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 3,
+					AllowedPorts: []int{test.port}, AllowedMethods: []string{test.method}, AllowedCategories: []string{test.category},
+				},
+			}
+			plan, err := BuildPlanWithPorts(test.profileID, []string{test.moduleID}, nil, "standard", parsedTargets(t, domains...), authorized, registry, []int{test.port})
+			if err != nil {
+				t.Fatalf("BuildPlanWithPorts(): %v", err)
+			}
+			budgets := make(map[string]int)
+			for _, task := range plan.Tasks {
+				if task.ModuleID == test.moduleID {
+					budgets[task.Target.Host] = task.MaxResolvedAddresses
+				}
+			}
+			if len(budgets) != 2 || budgets[domains[0]] != 2 || budgets[domains[1]] != 1 {
+				t.Fatalf("resolved address budgets = %#v, want %s:2 and %s:1", budgets, domains[0], domains[1])
+			}
+		})
+	}
+}

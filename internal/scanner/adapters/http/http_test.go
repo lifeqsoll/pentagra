@@ -588,3 +588,76 @@ func httpTask() scanner.Task {
 		},
 	}
 }
+
+func TestNormalizeKeepsEvidenceDistinctAcrossPorts(t *testing.T) {
+	records := []Record{
+		{URL: "https://example.org/", Host: "example.org", Scheme: "https", Path: "/", Port: 443, Method: "HEAD", StatusCode: 200},
+		{URL: "https://example.org:8443/", Host: "example.org", Scheme: "https", Path: "/", Port: 8443, Method: "HEAD", StatusCode: 200},
+	}
+	result := Normalize(httpTask(), records)
+	if len(result.Evidence) != 2 {
+		t.Fatalf("evidence count = %d, want separate evidence for both ports: %#v", len(result.Evidence), result.Evidence)
+	}
+	if result.Evidence[0].ID == result.Evidence[1].ID {
+		t.Fatalf("different service ports collided on evidence ID %q", result.Evidence[0].ID)
+	}
+	for _, expectedURL := range []string{"https://example.org/", "https://example.org:8443/"} {
+		found := false
+		for _, evidence := range result.Evidence {
+			if strings.Contains(evidence.Content, expectedURL) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("normalized evidence lost endpoint %s: %#v", expectedURL, result.Evidence)
+		}
+	}
+}
+
+func TestHTTPAdapterDoesNotFollowLocationOnSuccessfulResponse(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf '%%s\\n' '{\"url\":\"https://example.org/\",\"host\":\"example.org\",\"scheme\":\"https\",\"port\":\"443\",\"path\":\"/\",\"method\":\"HEAD\",\"status_code\":200,\"location\":\"/next\"}'\n", tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(context.Background(), task)
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(invocations), "-x HEAD"); got != 1 {
+		t.Fatalf("successful response Location triggered %d HEAD requests, want only the initial request: %q", got, invocations)
+	}
+	if result.Status != report.ExecutionCompleted {
+		t.Fatalf("successful response was not retained as a complete result: %#v", result)
+	}
+}
+
+func TestHTTPAdapterEnforcesResolvedHostBudgetAcrossRedirects(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf '%%s\\n' '{\"url\":\"https://192.0.2.10/\",\"host\":\"192.0.2.10\",\"scheme\":\"https\",\"port\":\"443\",\"path\":\"/\",\"method\":\"HEAD\",\"status_code\":302,\"location\":\"https://198.51.100.20/next\"}'\n", tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.Target = target.Target{Kind: target.KindAddress, Host: "192.0.2.10", Scheme: "https", Port: 443}
+	task.AuthorizedScope.Targets = scope.Targets{IPs: []string{"192.0.2.10", "198.51.100.20"}}
+	task.AuthorizedScope.Policy.MaxHosts = 1
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner}).Run(context.Background(), task)
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "redirect chain stopped") {
+		t.Fatalf("redirect outside the resolved-host budget was not recorded: %#v", result)
+	}
+	if got := strings.Count(string(invocations), "-x HEAD"); got != 1 {
+		t.Fatalf("HTTP issued %d HEAD probes for a max_hosts=1 scope, want only the initial request: %q", got, invocations)
+	}
+}

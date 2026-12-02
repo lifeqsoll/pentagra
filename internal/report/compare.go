@@ -81,6 +81,7 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 	if err != nil {
 		return ScanComparison{}, fmt.Errorf("validate current report: %w", err)
 	}
+	canonicalizeEquivalentObservations(&safeBase, &safeCurrent)
 	baseEntities, err := comparisonEntities(safeBase, baseContext)
 	if err != nil {
 		return ScanComparison{}, err
@@ -118,6 +119,129 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		}
 	}
 	return comparison, nil
+}
+
+// canonicalizeEquivalentObservations removes scan-specific IDs from otherwise
+// identical evidence and relations before entity snapshots and their references
+// are compared. It only canonicalizes unique matches in both reports, so
+// duplicate observations remain distinct and changed observations retain their
+// original identity and are reported as changes.
+func canonicalizeEquivalentObservations(base, current *Report) {
+	baseEvidence := evidenceFingerprints(*base)
+	currentEvidence := evidenceFingerprints(*current)
+	baseByFingerprint := make(map[string][]int, len(baseEvidence))
+	currentByFingerprint := make(map[string][]int, len(currentEvidence))
+	for index, fingerprint := range baseEvidence {
+		baseByFingerprint[fingerprint] = append(baseByFingerprint[fingerprint], index)
+	}
+	for index, fingerprint := range currentEvidence {
+		currentByFingerprint[fingerprint] = append(currentByFingerprint[fingerprint], index)
+	}
+	evidenceIDs := make(map[string]string)
+	for fingerprint, baseIndexes := range baseByFingerprint {
+		currentIndexes := currentByFingerprint[fingerprint]
+		if len(baseIndexes) != 1 || len(currentIndexes) != 1 {
+			continue
+		}
+		baseIndex, currentIndex := baseIndexes[0], currentIndexes[0]
+		baseID, currentID := base.Evidence[baseIndex].ID, current.Evidence[currentIndex].ID
+		if baseID == currentID {
+			continue
+		}
+		canonicalID := "equivalent:" + fingerprint
+		base.Evidence[baseIndex].ID = canonicalID
+		current.Evidence[currentIndex].ID = canonicalID
+		evidenceIDs[baseID] = canonicalID
+		evidenceIDs[currentID] = canonicalID
+	}
+	if len(evidenceIDs) == 0 {
+		return
+	}
+	for index := range base.Assets {
+		base.Assets[index].EvidenceIDs = replaceEvidenceIDs(base.Assets[index].EvidenceIDs, evidenceIDs)
+		for serviceIndex := range base.Assets[index].Services {
+			base.Assets[index].Services[serviceIndex].EvidenceIDs = replaceEvidenceIDs(base.Assets[index].Services[serviceIndex].EvidenceIDs, evidenceIDs)
+		}
+	}
+	for index := range current.Assets {
+		current.Assets[index].EvidenceIDs = replaceEvidenceIDs(current.Assets[index].EvidenceIDs, evidenceIDs)
+		for serviceIndex := range current.Assets[index].Services {
+			current.Assets[index].Services[serviceIndex].EvidenceIDs = replaceEvidenceIDs(current.Assets[index].Services[serviceIndex].EvidenceIDs, evidenceIDs)
+		}
+	}
+	for index := range base.Findings {
+		base.Findings[index].EvidenceIDs = replaceEvidenceIDs(base.Findings[index].EvidenceIDs, evidenceIDs)
+		base.Findings[index].EvidenceID = evidenceIDs[base.Findings[index].EvidenceID]
+	}
+	for index := range current.Findings {
+		current.Findings[index].EvidenceIDs = replaceEvidenceIDs(current.Findings[index].EvidenceIDs, evidenceIDs)
+		current.Findings[index].EvidenceID = evidenceIDs[current.Findings[index].EvidenceID]
+	}
+	for index := range base.Relations {
+		base.Relations[index].EvidenceIDs = replaceEvidenceIDs(base.Relations[index].EvidenceIDs, evidenceIDs)
+	}
+	for index := range current.Relations {
+		current.Relations[index].EvidenceIDs = replaceEvidenceIDs(current.Relations[index].EvidenceIDs, evidenceIDs)
+	}
+	canonicalizeEquivalentRelations(base, current)
+}
+
+func evidenceFingerprints(input Report) []string {
+	result := make([]string, len(input.Evidence))
+	for index, evidence := range input.Evidence {
+		evidence.ID = ""
+		evidence.CollectedAt = time.Time{}
+		evidence.SHA256 = ""
+		if evidence.Content != "" {
+			evidence.Content = normalizeObservationContent(evidence.Content)
+		}
+		evidence.Metadata = normalizeObservationMap(evidence.Metadata)
+		encoded, _ := json.Marshal(evidence)
+		digest := sha256.Sum256(encoded)
+		result[index] = hex.EncodeToString(digest[:])
+	}
+	return result
+}
+
+func replaceEvidenceIDs(values []string, replacements map[string]string) []string {
+	result := make([]string, len(values))
+	for index, value := range values {
+		if replacement, ok := replacements[value]; ok {
+			value = replacement
+		}
+		result[index] = value
+	}
+	return uniqueSortedStrings(result)
+}
+
+func canonicalizeEquivalentRelations(base, current *Report) {
+	baseBySignature := make(map[string][]int, len(base.Relations))
+	currentBySignature := make(map[string][]int, len(current.Relations))
+	signature := func(relation Relation) string {
+		relation.ID = ""
+		relation.EvidenceIDs = uniqueSortedStrings(relation.EvidenceIDs)
+		encoded, _ := json.Marshal(relation)
+		return string(encoded)
+	}
+	for index, relation := range base.Relations {
+		baseBySignature[signature(relation)] = append(baseBySignature[signature(relation)], index)
+	}
+	for index, relation := range current.Relations {
+		currentBySignature[signature(relation)] = append(currentBySignature[signature(relation)], index)
+	}
+	for key, baseIndexes := range baseBySignature {
+		currentIndexes := currentBySignature[key]
+		if len(baseIndexes) != 1 || len(currentIndexes) != 1 {
+			continue
+		}
+		baseIndex, currentIndex := baseIndexes[0], currentIndexes[0]
+		if base.Relations[baseIndex].ID == current.Relations[currentIndex].ID {
+			continue
+		}
+		canonicalID := derivedComparisonID("relation", key)
+		base.Relations[baseIndex].ID = canonicalID
+		current.Relations[currentIndex].ID = canonicalID
+	}
 }
 
 func sanitizedReport(input Report) (Report, error) {

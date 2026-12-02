@@ -37,6 +37,20 @@ func TestRedactCredentialFieldsWithEscapedQuotes(t *testing.T) {
 	}
 }
 
+func TestRedactBasicAuthorizationHeader(t *testing.T) {
+	credential := "dXNlcjpwYXNzd29yZA=="
+	for _, input := range []string{
+		"Authorization: Basic " + credential,
+		"-H Authorization: Basic " + credential,
+		"--header=Authorization: Basic " + credential,
+	} {
+		got := Redact(input)
+		if strings.Contains(got, credential) {
+			t.Errorf("Redact(%q) leaked encoded Basic credential: %q", input, got)
+		}
+	}
+}
+
 func TestRedactPrivateKeyBlock(t *testing.T) {
 	input := "before\n-----BEGIN RSA PRIVATE KEY-----\nprivate-material\n-----END RSA PRIVATE KEY-----\nafter"
 	got := Redact(input)

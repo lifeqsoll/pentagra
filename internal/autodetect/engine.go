@@ -190,6 +190,16 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 					addresses = []netip.Addr{address.Unmap()}
 				}
 			}
+			authorizedAddresses := make([]netip.Addr, 0, len(addresses))
+			for _, address := range addresses {
+				if addressIsProbeAuthorized(authorized, endpoint, address) {
+					authorizedAddresses = append(authorizedAddresses, address)
+				}
+			}
+			if len(authorizedAddresses) < len(addresses) {
+				item.Limitations = append(item.Limitations, fmt.Sprintf("scope excluded %d resolved address(es) before service probe budgeting", len(addresses)-len(authorizedAddresses)))
+			}
+			addresses = authorizedAddresses
 			if len(addresses) > maxAddresses {
 				item.Limitations = append(item.Limitations, fmt.Sprintf("service probes limited to %d of %d resolved addresses", maxAddresses, len(addresses)))
 				addresses = addresses[:maxAddresses]
@@ -265,6 +275,43 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 type dnsCollection struct {
 	observation    *DNSObservation
 	evidenceByType map[string]string
+}
+
+func addressIsProbeAuthorized(authorized scope.Scope, endpoint target.Target, address netip.Addr) bool {
+	address = address.Unmap()
+	if !address.IsValid() || address.IsUnspecified() || address.IsMulticast() {
+		return false
+	}
+	for _, scheme := range probeSchemes(endpoint) {
+		port := endpoint.Port
+		if port == 0 {
+			if scheme == "https" {
+				port = 443
+			} else {
+				port = 80
+			}
+		}
+		checks := []struct{ category, method string }{{category: "http", method: "HEAD"}}
+		if scheme == "https" {
+			checks = append(checks, struct{ category, method string }{category: "tls", method: "TLS_HANDSHAKE"})
+		}
+		allowed := true
+		for _, check := range checks {
+			for _, host := range []string{endpoint.Host, address.String()} {
+				if authorized.Authorize(scope.Request{Host: host, Port: port, Action: scope.ActionActive, Category: check.category, Method: check.method, Rate: 1, Concurrency: 1, HostsRequested: 1}) != nil {
+					allowed = false
+					break
+				}
+			}
+			if !allowed {
+				break
+			}
+		}
+		if allowed {
+			return true
+		}
+	}
+	return false
 }
 
 func (e Engine) resolveEndpoint(ctx context.Context, endpoint target.Target, resolver Resolver, authorized scope.Scope, pacer Pacer, now time.Time, evidence *[]Evidence) ([]netip.Addr, dnsCollection) {
