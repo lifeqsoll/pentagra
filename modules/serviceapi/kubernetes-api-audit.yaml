@@ -1,0 +1,27 @@
+id: kubernetes-api-audit
+version: 0.1.0
+description: Check Kubernetes API version metadata and request a namespace list limited to one item; discard namespace names and resource metadata.
+status: implemented
+dependencies: []
+applicable_profiles: [kubernetes-api]
+target_kinds: [network]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 15s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    product: {type: string}
+    version: {type: string}
+    item_count: {type: integer}
+    http_status: {type: integer}
+    outcome: {type: string}

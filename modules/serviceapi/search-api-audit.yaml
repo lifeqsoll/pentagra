@@ -1,0 +1,26 @@
+id: search-api-audit
+version: 0.1.0
+description: Check the fixed Elasticsearch or OpenSearch root metadata endpoint without authentication and retain only validated product/version fields.
+status: implemented
+dependencies: []
+applicable_profiles: [search-api]
+target_kinds: [network]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 15s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    product: {type: string, enum: [elasticsearch, opensearch]}
+    version: {type: string}
+    http_status: {type: integer}
+    outcome: {type: string}

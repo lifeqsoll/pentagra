@@ -1,0 +1,7 @@
+id: kubernetes-api
+name: Kubernetes API
+description: Check an explicitly scoped Kubernetes API for version metadata and unauthenticated access to at most one namespace summary.
+category: infrastructure
+status: implemented
+modules: [kubernetes-api-audit]
+tags: [kubernetes, container, active]

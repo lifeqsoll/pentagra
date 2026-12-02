@@ -1,0 +1,7 @@
+id: search-api
+name: Elasticsearch and OpenSearch API
+description: Probe the fixed unauthenticated root metadata endpoint for an explicitly scoped Elasticsearch or OpenSearch service.
+category: infrastructure
+status: implemented
+modules: [search-api-audit]
+tags: [search, elasticsearch, opensearch, active]

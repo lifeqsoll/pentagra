@@ -32,7 +32,7 @@ cd dist && sha256sum -c SHA256SUMS
 ## What PENTAGRA does
 
 - Plans and runs selected audit modules with explicit target scope, presets, rate, concurrency, timeouts, cancellation, and per-module results.
-- Runs Tool Manager-backed adapters for Nmap, dnsx, subfinder, httpx, and Nuclei, alongside built-in DNS, TLS, mail, PostgreSQL, MySQL/MariaDB and MongoDB protocol checks, and local Linux collectors.
+- Runs Tool Manager-backed adapters for Nmap, dnsx, subfinder, httpx, and Nuclei, alongside built-in DNS, TLS, mail, PostgreSQL, MySQL/MariaDB, MongoDB, Elasticsearch/OpenSearch, Docker API, and Kubernetes API checks, plus local Linux collectors.
 - Parses structured output, normalizes assets, services, findings, evidence, and graph relations, then stores scan checkpoints in SQLite for idempotent resume.
 - Presents saved inventory, findings, evidence, scan history, and an interactive Sigma.js knowledge graph in the local dashboard.
 - Provides searchable Markdown research notes with tags, `[[wikilinks]]`, backlinks, revision history, bounded attachments, and an Obsidian-compatible ZIP export.

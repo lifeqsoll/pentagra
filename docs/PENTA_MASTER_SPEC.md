@@ -41,7 +41,7 @@ penta doctor
 - Scoped discovery with DNS, TLS, HTTP metadata, and infrastructure fingerprints.
 - Structured Nmap XML, DNS tool output, httpx JSONL, and Nuclei JSONL adapters.
 - Bounded scheduling, presets, cancellation, per-module outcomes, SQLite task checkpoints, and scope-validated resume.
-- PostgreSQL external protocol checks, authenticated catalog-only read-only audit, and allowlisted local PostgreSQL checks; scoped MySQL/MariaDB and MongoDB protocol capability checks.
+- PostgreSQL external protocol checks, authenticated catalog-only read-only audit, and allowlisted local PostgreSQL checks; scoped MySQL/MariaDB and MongoDB protocol capability checks; fixed read-only Elasticsearch/OpenSearch, Docker API, and Kubernetes API checks.
 - Linux local inventory with per-source statuses and secret redaction.
 - Web security headers, CORS metadata, diagnostic-path status, and redirect scope checks.
 - Mail DNS policy checks and unauthenticated SMTP/IMAP/POP3 transport metadata checks.
@@ -103,4 +103,4 @@ Sensitive values must not be persisted. Configuration audits may record that a s
 
 The SQLite database, reports, managed tools, build caches, temporary files, and Linux artifacts are stored inside the workspace by default.
 
-Every built-in module marked `implemented` currently has a planner/orchestrator adapter. `penta modules list` displays catalog state, adapter availability, and required external-tool status separately; a missing adapter fails preflight before a scan record is created. See [Current Execution Coverage](CAPABILITIES.md) for exact adapter behavior and limits. Windows/Active Directory, cloud, wireless, authenticated MySQL/MariaDB review, authenticated/local MongoDB review, Elasticsearch/OpenSearch, and other database coverage are not implemented. Plugin and differential workflows are unavailable; `compare` and `update` are not functional commands.
+Every built-in module marked `implemented` currently has a planner/orchestrator adapter. `penta modules list` displays catalog state, adapter availability, and required external-tool status separately; a missing adapter fails preflight before a scan record is created. See [Current Execution Coverage](CAPABILITIES.md) for exact adapter behavior and limits. Elasticsearch/OpenSearch coverage is limited to root metadata; Docker and Kubernetes API coverage is limited to the documented unauthenticated summary reads. Windows/Active Directory, cloud, wireless, authenticated MySQL/MariaDB review, authenticated/local MongoDB review, and other database coverage are not implemented. Plugin and differential workflows are unavailable; `compare` and `update` are not functional commands.

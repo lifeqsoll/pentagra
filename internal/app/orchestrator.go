@@ -32,6 +32,7 @@ import (
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
+	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	tlsadapter "penta/internal/scanner/adapters/tls"
 	"penta/internal/scope"
 	"penta/internal/security"
@@ -540,6 +541,9 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"postgres-inventory": postgresadapter.InventoryAdapter{Credentials: dependencies.PostgresCredentials},
 		"mysql-capability":   mysqladapter.Adapter{},
 		"mongodb-capability": mongodbadapter.Adapter{},
+		"search-api-audit":   serviceapiadapter.Adapter{},
+		"docker-api-audit":   serviceapiadapter.Adapter{},
+		"kubernetes-api-audit": serviceapiadapter.Adapter{},
 	}, nil
 }
 

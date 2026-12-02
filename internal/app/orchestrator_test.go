@@ -22,6 +22,7 @@ import (
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
+	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	"penta/internal/storage"
 	"penta/internal/target"
 	builtinmodules "penta/modules"
@@ -238,6 +239,11 @@ func TestBuildScanAdaptersRegisterPostgreSQLModulesWithRuntimeCredentials(t *tes
 	}
 	if _, ok := adapters["mongodb-capability"].(mongodbadapter.Adapter); !ok {
 		t.Fatalf("mongodb-capability adapter has type %T", adapters["mongodb-capability"])
+	}
+	for _, id := range []string{"search-api-audit", "docker-api-audit", "kubernetes-api-audit"} {
+		if _, ok := adapters[id].(serviceapiadapter.Adapter); !ok {
+			t.Errorf("%s adapter has type %T, want serviceapi.Adapter", id, adapters[id])
+		}
 	}
 	if _, err := json.Marshal(scanner.Task{ModuleID: "postgres-inventory"}); err != nil {
 		t.Fatal(err)

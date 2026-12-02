@@ -158,7 +158,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				if module.ID == "passive-subdomain-discovery" {
 					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
 				}
-				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint") && endpoint.Kind == target.KindDomain {
+				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint" || isServiceAPIAdapter(module.ID)) && endpoint.Kind == target.KindDomain {
 					task.MaxResolvedAddresses = addressBudgets[endpointKey(endpoint)]
 				}
 				task.ID = taskID(module.ID, endpoint, port)
@@ -174,6 +174,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				} else if module.ID == "email-dns-audit" && endpoint.Kind != target.KindDomain {
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = "email DNS policy checks require a domain target"
+				} else if isServiceAPIAdapter(module.ID) && endpoint.Kind == target.KindNetwork {
+					task.InitialStatus = report.ExecutionDeniedScope
+					task.InitialReason = "service API checks require one explicitly selected domain or IP address"
 				} else if err := authorizeTask(authorized, task); err != nil {
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = err.Error()
@@ -449,9 +452,24 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "mysql", "MYSQL_CAPABILITY"
 	case "mongodb-capability":
 		return "mongodb", "MONGODB_CAPABILITY"
+	case "search-api-audit":
+		return "search", "SEARCH_API_GET"
+	case "docker-api-audit":
+		return "docker_api", "DOCKER_API_GET"
+	case "kubernetes-api-audit":
+		return "kubernetes_api", "KUBERNETES_API_GET"
 	default:
 		category := strings.SplitN(module.ID, "-", 2)[0]
 		return category, strings.ToUpper(strings.ReplaceAll(module.ID, "-", "_"))
+	}
+}
+
+func isServiceAPIAdapter(moduleID string) bool {
+	switch moduleID {
+	case "search-api-audit", "docker-api-audit", "kubernetes-api-audit":
+		return true
+	default:
+		return false
 	}
 }
 

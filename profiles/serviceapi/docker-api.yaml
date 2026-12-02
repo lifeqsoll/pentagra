@@ -1,0 +1,7 @@
+id: docker-api
+name: Docker API
+description: Check an explicitly scoped Docker Engine API for version metadata and access to at most one running-container summary.
+category: infrastructure
+status: implemented
+modules: [docker-api-audit]
+tags: [docker, container, active]

@@ -77,7 +77,7 @@ Supported presets are `passive`, `standard`, and `deep`; the default is `standar
 
 Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
 
-All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL, MySQL/MariaDB, and MongoDB checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
+All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, PostgreSQL, MySQL/MariaDB, MongoDB, Elasticsearch/OpenSearch, Docker API, and Kubernetes API checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
 Every scan profile creates resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
 
@@ -119,6 +119,21 @@ penta scan --profile mongodb --target AUTHORIZED_DB:27017 --ports 27017 \
 ```
 
 The scope must allow category `mongodb`, method `MONGODB_CAPABILITY`, and the selected TCP port. Domain targets also require the destination IP to be explicitly in scope. The adapter attempts TLS first; certificate identity is checked separately by `tls-audit`.
+
+The service API profiles issue only fixed unauthenticated GET requests and need explicit scope grants for their category, method, and selected port. A domain target also requires its resolved IP addresses to be in scope. Known service ports infer the scheme; custom ports require `http://` or `https://` in the target.
+
+```sh
+penta scan --profile search-api --target http://AUTHORIZED_SEARCH:9200 \
+  --ports 9200 --preset standard --scope SCOPE.yaml --ack-authorized --json
+
+penta scan --profile docker-api --target http://AUTHORIZED_DOCKER:2375 \
+  --ports 2375 --preset standard --scope SCOPE.yaml --ack-authorized --json
+
+penta scan --profile kubernetes-api --target https://AUTHORIZED_K8S:6443 \
+  --ports 6443 --preset standard --scope SCOPE.yaml --ack-authorized --json
+```
+
+The scope methods are `SEARCH_API_GET`, `DOCKER_API_GET`, and `KUBERNETES_API_GET`; categories are `search`, `docker_api`, and `kubernetes_api`. Search checks only `GET /`. Docker checks `GET /version` and at most one running-container summary; Kubernetes checks `GET /version` and at most one namespace summary. Raw response bodies and identifying list fields are discarded. HTTPS certificate identity is not checked by these profiles; use `tls-audit` separately.
 
 ## Resume and reports
 

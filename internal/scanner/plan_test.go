@@ -292,11 +292,54 @@ func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 		{"mail-starttls-audit", "email", "MAIL_STARTTLS_METADATA"},
 		{"mysql-capability", "mysql", "MYSQL_CAPABILITY"},
 		{"mongodb-capability", "mongodb", "MONGODB_CAPABILITY"},
+		{"search-api-audit", "search", "SEARCH_API_GET"},
+		{"docker-api-audit", "docker_api", "DOCKER_API_GET"},
+		{"kubernetes-api-audit", "kubernetes_api", "KUBERNETES_API_GET"},
 	} {
 		category, method := categoryAndMethod(modules.Module{ID: test.id})
 		if category != test.category || method != test.method {
 			t.Errorf("categoryAndMethod(%q) = %q, %q; want %q, %q", test.id, category, method, test.category, test.method)
 		}
+	}
+}
+
+func TestServiceAPIProfilesPlanOnlyTheirExplicitAuthorizedPort(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tests := []struct {
+		profile, endpoint, category, method string
+		port                                int
+	}{
+		{"search-api", "127.0.0.1:9200", "search", "SEARCH_API_GET", 9200},
+		{"docker-api", "127.0.0.1:2375", "docker_api", "DOCKER_API_GET", 2375},
+		{"kubernetes-api", "127.0.0.1:6443", "kubernetes_api", "KUBERNETES_API_GET", 6443},
+	}
+	for _, test := range tests {
+		t.Run(test.profile, func(t *testing.T) {
+			authorized := scope.Scope{
+				Engagement: scope.Engagement{Name: "service API planner test", Authorized: true},
+				Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+				Policy: scope.Policy{ActiveScanning: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 8,
+					AllowedPorts: []int{test.port}, AllowedMethods: []string{"DNS_QUERY", test.method},
+					AllowedCategories: []string{"dns", test.category}},
+			}
+			plan, err := BuildPlan(test.profile, nil, nil, "standard", parsedTargets(t, test.endpoint), authorized, registry)
+			if err != nil {
+				t.Fatalf("BuildPlan(%s): %v", test.profile, err)
+			}
+			if len(plan.Tasks) != 1 || plan.Tasks[0].Port != test.port || plan.Tasks[0].Category != test.category || plan.Tasks[0].Method != test.method || plan.Tasks[0].InitialStatus != "" {
+				t.Fatalf("%s plan task = %#v, want one authorized fixed API request", test.profile, plan.Tasks)
+			}
+			cidrPlan, err := BuildPlan(test.profile, nil, nil, "standard", parsedTargets(t, "192.0.2.0/30"), authorized, registry)
+			if err != nil {
+				t.Fatalf("BuildPlan(%s CIDR): %v", test.profile, err)
+			}
+			if len(cidrPlan.Tasks) != 1 || cidrPlan.Tasks[0].InitialStatus != report.ExecutionDeniedScope {
+				t.Fatalf("%s CIDR task = %#v, want explicit scope denial", test.profile, cidrPlan.Tasks)
+			}
+		})
 	}
 }
 

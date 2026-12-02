@@ -40,6 +40,13 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - The adapter sends one OP_MSG `hello`, then only when the returned wire-version range supports it sends one read-only `listDatabases` request to `admin`, with `nameOnly:true` and `authorizedDatabases:true`. It sends no credentials or write/admin commands and reads no collections or documents.
 - It validates bounded OP_MSG frames and BSON documents, then discards database names, topology arrays, arbitrary fields, and raw server errors. Evidence contains only scalar wire-version metadata, a coarse role, TLS version/cipher, database count, and categorical command status. A finding requires a successful unauthenticated listing with at least one database name and is limited to database-name visibility; it does not prove access to collections or documents.
 
+## Search, Docker, and Kubernetes APIs
+
+- The `search-api`, `docker-api`, and `kubernetes-api` profiles use fixed unauthenticated GET requests on one scoped domain or IP and an explicitly allowed TCP port. They do not send credentials, follow redirects, load kubeconfig or Docker credentials, or accept user-supplied paths.
+- Search checks only `/`. Docker reads `/version` and then requests a versioned running-container list limited to one item. Kubernetes reads `/version` and then requests a namespace list limited to one item. The parser rejects a list response containing more than one item.
+- Only validated product/version metadata and the list count are retained. Container identifiers/names/images/labels/ports, namespace names and metadata, response bodies, and raw server errors are discarded. A result proves only that the named read operation returned a valid response; it does not establish write, execution, workload, index, or document access.
+- Each DNS answer is checked against scope and pinned for the connection; at most four authorized addresses are contacted. Redirects are not followed and response bodies are capped at 32 KiB. HTTPS negotiates TLS 1.2–1.3, but certificate identity is not verified by this adapter; run the separately scoped `tls-audit` profile for certificate checks.
+
 ## Local inventory and secret handling
 
 - Linux inventory reads allowlisted OS, network, process, systemd, firewall, container, and service-configuration metadata. Optional sources have independent statuses so one unavailable command does not abort the inventory.
@@ -62,4 +69,4 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 
 ## Known limits
 
-PENTAGRA is an audit orchestrator, not a guarantee that a system is secure. Service/version detection and response metadata can be incomplete or misleading. External tools must be installed and verified before their adapters can run. The dashboard displays saved SQLite data and does not start scans. Windows/Active Directory, cloud, wireless, and additional database audit coverage is not currently implemented. Plugin and differential workflows are unavailable. Scope and owner authorization remain the operator's responsibility.
+PENTAGRA is an audit orchestrator, not a guarantee that a system is secure. Service/version detection and response metadata can be incomplete or misleading. External tools must be installed and verified before their adapters can run. The dashboard displays saved SQLite data and does not start scans. Windows/Active Directory, cloud, wireless, and additional database audit coverage is not currently implemented. The search, Docker, and Kubernetes API profiles cover only the fixed operations documented above. Plugin and differential workflows are unavailable. Scope and owner authorization remain the operator's responsibility.
