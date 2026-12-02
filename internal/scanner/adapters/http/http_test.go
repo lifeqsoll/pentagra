@@ -383,6 +383,33 @@ func TestNormalizeAppliesSecurityHeaderChecksToRootOnly(t *testing.T) {
 	}
 }
 
+func TestNormalizeFrameAncestorsRequiresAValuedCSPDirective(t *testing.T) {
+	cases := []struct {
+		name              string
+		policy            string
+		wantMissingPolicy bool
+	}{
+		{name: "text inside another source is not a directive", policy: "img-src https://cdn.example/frame-ancestors", wantMissingPolicy: true},
+		{name: "empty directive is malformed", policy: "default-src 'self'; frame-ancestors;", wantMissingPolicy: true},
+		{name: "valid frame ancestors directive", policy: "default-src 'self'; frame-ancestors 'none'"},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			result := Normalize(httpTask(), []Record{{
+				Host: "example.org", Scheme: "https", Path: "/", Port: 443, Method: "HEAD", StatusCode: 200,
+				Header: map[string]string{"Content-Security-Policy": test.policy},
+			}})
+			missing := false
+			for _, finding := range result.Findings {
+				missing = missing || finding.Title == "Missing clickjacking framing policy"
+			}
+			if missing != test.wantMissingPolicy {
+				t.Fatalf("missing framing policy=%t, want %t: %#v", missing, test.wantMissingPolicy, result.Findings)
+			}
+		})
+	}
+}
+
 func TestNormalizeOptionsResponseRecordsOnlyCORSFinding(t *testing.T) {
 	result := Normalize(httpTask(), []Record{{
 		Host: "example.org", Scheme: "https", Path: "/", Port: 443, Method: "OPTIONS", StatusCode: 204,
@@ -391,6 +418,136 @@ func TestNormalizeOptionsResponseRecordsOnlyCORSFinding(t *testing.T) {
 	if len(result.Findings) != 1 || !strings.Contains(strings.ToLower(result.Findings[0].Title), "cors") {
 		t.Fatalf("OPTIONS response should yield only a CORS finding: %#v", result.Findings)
 	}
+}
+
+func TestNormalizeCORSRequiresCredentialedOriginReflectionAndAllowedMethod(t *testing.T) {
+	cases := []struct {
+		name        string
+		headers     map[string]string
+		wantFinding bool
+	}{
+		{name: "reflected origin with credentials and GET", headers: map[string]string{"Access-Control-Allow-Origin": "https://penta.invalid", "Access-Control-Allow-Credentials": "true", "Access-Control-Allow-Methods": "GET, OPTIONS"}, wantFinding: true},
+		{name: "credentials disabled", headers: map[string]string{"Access-Control-Allow-Origin": "https://penta.invalid", "Access-Control-Allow-Credentials": "false", "Access-Control-Allow-Methods": "GET"}},
+		{name: "requested method not allowed", headers: map[string]string{"Access-Control-Allow-Origin": "https://penta.invalid", "Access-Control-Allow-Credentials": "true", "Access-Control-Allow-Methods": "POST"}},
+		{name: "unrelated fixed origin", headers: map[string]string{"Access-Control-Allow-Origin": "https://trusted.example", "Access-Control-Allow-Credentials": "true", "Access-Control-Allow-Methods": "GET"}},
+		{name: "credentials value is case sensitive", headers: map[string]string{"Access-Control-Allow-Origin": "https://penta.invalid", "Access-Control-Allow-Credentials": "True", "Access-Control-Allow-Methods": "GET"}},
+		{name: "origin value must match serialized probe origin", headers: map[string]string{"Access-Control-Allow-Origin": "https://PENTA.invalid", "Access-Control-Allow-Credentials": "true", "Access-Control-Allow-Methods": "GET"}},
+		{name: "method token is case sensitive", headers: map[string]string{"Access-Control-Allow-Origin": "https://penta.invalid", "Access-Control-Allow-Credentials": "true", "Access-Control-Allow-Methods": "get"}},
+		{name: "wildcard with credentials is contradictory metadata", headers: map[string]string{"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Credentials": "true"}, wantFinding: true},
+		{name: "wildcard without credentials is not flagged", headers: map[string]string{"Access-Control-Allow-Origin": "*", "Access-Control-Allow-Credentials": "false"}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			result := Normalize(httpTask(), []Record{{Host: "example.org", Scheme: "https", Path: "/", Port: 443, Method: "OPTIONS", StatusCode: 204, Header: test.headers}})
+			found := false
+			for _, finding := range result.Findings {
+				found = found || strings.Contains(strings.ToLower(finding.Title), "cors")
+			}
+			if found != test.wantFinding {
+				t.Fatalf("CORS finding=%t, want %t: %#v", found, test.wantFinding, result.Findings)
+			}
+		})
+	}
+}
+
+func TestParseMalformedHTTPHeaderValuesAreDiscarded(t *testing.T) {
+	input := `{"host":"example.org","scheme":"https","port":"443","path":"/","method":"OPTIONS","status_code":204,"raw_header":"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin https://penta.invalid\r\nAccess-Control-Allow-Credentials: true\r\nAccess-Control-Allow-Methods: GET\r\nContent-Length: private\r\n"}`
+	records, err := ParseJSONL([]byte(input))
+	if err != nil || len(records) != 1 {
+		t.Fatalf("malformed header fixture should remain a parseable response: records=%#v err=%v", records, err)
+	}
+	if _, exists := records[0].Header["Access-Control-Allow-Origin"]; exists {
+		t.Fatalf("malformed CORS header was retained: %#v", records[0].Header)
+	}
+	if _, exists := records[0].Header["Content-Length"]; exists {
+		t.Fatalf("malformed content length was retained: %#v", records[0].Header)
+	}
+	if records[0].Header["Access-Control-Allow-Methods"] != "GET" {
+		t.Fatalf("valid CORS method metadata was discarded: %#v", records[0].Header)
+	}
+}
+
+func TestHTTPAdapterStopsRedirectLoopBeforeRepeatingRequest(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf '%%s\\n' '{\"url\":\"https://example.org/\",\"host\":\"example.org\",\"scheme\":\"https\",\"port\":\"443\",\"path\":\"/\",\"method\":\"HEAD\",\"status_code\":302,\"location\":\"https://example.org/\"}'\n", tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(context.Background(), task)
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "redirect loop") || strings.Count(string(invocations), "-x HEAD") != 1 {
+		t.Fatalf("redirect loop was not reported and stopped: status=%s reason=%q calls=%q", result.Status, result.Reason, invocations)
+	}
+}
+
+func TestHTTPAdapterReauthorizesChangedDNSAnswerBeforeRedirectRequest(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\nprintf '%%s\\n' '{\"url\":\"https://example.org/\",\"host\":\"example.org\",\"scheme\":\"https\",\"port\":\"443\",\"path\":\"/\",\"method\":\"HEAD\",\"status_code\":302,\"location\":\"/next\"}'\n", tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	resolver := &changingHTTPResolver{answers: [][]netip.Addr{{netip.MustParseAddr("192.0.2.10")}, {netip.MustParseAddr("198.51.100.20")}}}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: resolver}).Run(context.Background(), task)
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != report.ExecutionPartial || resolver.calls != 2 || strings.Count(string(invocations), "-x HEAD") != 1 || !strings.Contains(result.Reason, "redirect chain stopped") {
+		t.Fatalf("changed DNS answer was not reauthorized before redirect: lookups=%d calls=%q result=%#v", resolver.calls, invocations, result)
+	}
+}
+
+func TestHTTPAdapterStopsAtRedirectHopLimit(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+case "$*" in
+  *"https://example.org/ -j"*) url='https://example.org/'; path='/'; location='/hop1' ;;
+  *"https://example.org/hop1 -j"*) url='https://example.org/hop1'; path='/hop1'; location='/hop2' ;;
+  *"https://example.org/hop2 -j"*) url='https://example.org/hop2'; path='/hop2'; location='/hop3' ;;
+  *"https://example.org/hop3 -j"*) url='https://example.org/hop3'; path='/hop3'; location='/hop4' ;;
+  *"https://example.org/hop4 -j"*) url='https://example.org/hop4'; path='/hop4'; location='/hop5' ;;
+  *) url='https://example.org/hop5'; path='/hop5'; location='/hop6' ;;
+esac
+printf '{"url":"%%s","host":"example.org","scheme":"https","port":"443","path":"%%s","method":"HEAD","status_code":302,"location":"%%s"}\n' "$url" "$path" "$location"
+`, tracePath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(context.Background(), task)
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "5-hop limit") || strings.Count(string(invocations), "-x HEAD") != maxRedirects+1 {
+		t.Fatalf("redirect hop limit was not enforced: status=%s reason=%q calls=%q", result.Status, result.Reason, invocations)
+	}
+}
+
+type changingHTTPResolver struct {
+	answers [][]netip.Addr
+	calls   int
+}
+
+func (resolver *changingHTTPResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	index := min(resolver.calls, len(resolver.answers)-1)
+	resolver.calls++
+	return resolver.answers[index], nil
 }
 
 func httpTask() scanner.Task {

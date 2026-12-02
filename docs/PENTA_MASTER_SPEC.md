@@ -43,7 +43,7 @@ penta doctor
 - Bounded scheduling, presets, cancellation, per-module outcomes, SQLite task checkpoints, and scope-validated resume.
 - PostgreSQL external protocol checks, authenticated catalog-only read-only audit, and allowlisted local PostgreSQL checks; scoped MySQL/MariaDB and MongoDB protocol capability checks; fixed read-only Elasticsearch/OpenSearch, Docker API, and Kubernetes API checks.
 - Linux local inventory with per-source statuses and secret redaction.
-- Web security headers, CORS metadata, diagnostic-path status, and redirect scope checks.
+- Web security headers, scope-authorized CORS preflight, diagnostic-path status, and bounded redirect chains with per-hop DNS/IP checks.
 - Mail DNS policy checks and unauthenticated SMTP/IMAP/POP3 transport metadata checks.
 - DNSSEC response status for a fixed perimeter record set, DKIM checks for operator-supplied selectors, and opt-in bounded AXFR checks for separately authorized nameservers/zones.
 - Reports containing assets, services, evidence, findings, provenance, confidence, and graph-ready relations.

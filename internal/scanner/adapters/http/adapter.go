@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"mime"
 	"net"
@@ -25,6 +26,7 @@ import (
 const (
 	maxRedirects           = 5
 	maxDiagnosticReadBytes = 4096
+	corsProbeOrigin        = "https://penta.invalid"
 )
 
 var fixedPaths = []string{"/", "/metrics", "/actuator", "/actuator/health", "/health", "/swagger", "/openapi.json", "/graphiql", "/.git/HEAD", "/.env"}
@@ -97,14 +99,14 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	} else {
 		optionsIPs, optionsStatus, optionsReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "OPTIONS")
 		if optionsStatus != "" {
-			if optionsStatus == report.ExecutionCancelled {
+			if optionsStatus == report.ExecutionCancelled || optionsStatus == report.ExecutionFailedTimeout {
 				result.Status = optionsStatus
 				appendReason(&result, optionsReason)
 				return result
 			}
 			markPartial(&result, "CORS preflight unavailable: "+security.Redact(optionsReason))
 		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = report.ExecutionCancelled, "execution cancelled while rate limiting CORS preflight"
+			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting CORS preflight"
 			return result
 		} else {
 			optionsArgs, argsErr := HTTPXOptionsArgs(task, baseURL, optionsIPs)
@@ -133,7 +135,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		appendReason(&result, "diagnostic GET checks skipped because GET is outside the authorized scope")
 	} else {
 		getIPs, getStatus, getReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "GET")
-		if getStatus == report.ExecutionCancelled {
+		if getStatus == report.ExecutionCancelled || getStatus == report.ExecutionFailedTimeout {
 			result.Status = getStatus
 			appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getReason))
 			return result
@@ -143,7 +145,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		} else if getStatus != "" {
 			markPartial(&result, "diagnostic GET target resolution failed: "+security.Redact(getReason))
 		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = report.ExecutionCancelled, "execution cancelled while rate limiting diagnostic GET checks"
+			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting diagnostic GET checks"
 			return result
 		} else {
 			getArgs, argsErr := HTTPXDiagnosticGETArgs(task, baseURL, getIPs)
@@ -176,22 +178,34 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	currentURL := baseURL
 	location := root.Location
+	visited := map[string]struct{}{cleanURL(baseURL): {}}
+	redirectsFollowed := 0
 	for hop := 0; hop < maxRedirects && location != ""; hop++ {
 		nextURL, redirectErr := ScopedRedirect(task, currentURL, location)
 		if redirectErr != nil {
-			appendReason(&result, "redirect chain stopped at an out-of-scope or unsafe destination")
+			markPartial(&result, "redirect chain stopped at an out-of-scope or unsafe destination")
 			break
 		}
+		if _, exists := visited[nextURL]; exists {
+			markPartial(&result, "redirect loop detected; repeated destination was not requested")
+			break
+		}
+		visited[nextURL] = struct{}{}
 		parsed, _ := url.Parse(nextURL)
 		host := parsed.Hostname()
 		port := effectivePort(parsed)
 		hopIPs, hopStatus, hopReason := adapter.authorizedIPs(ctx, task, host, port, "HEAD")
 		if hopStatus != "" {
-			appendReason(&result, "redirect chain stopped: "+security.Redact(hopReason))
+			if hopStatus == report.ExecutionCancelled || hopStatus == report.ExecutionFailedTimeout {
+				result.Status = hopStatus
+				appendReason(&result, "redirect processing stopped: "+security.Redact(hopReason))
+				return result
+			}
+			markPartial(&result, "redirect chain stopped: "+security.Redact(hopReason))
 			break
 		}
 		if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = report.ExecutionCancelled, "execution cancelled while rate limiting redirect checks"
+			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting redirect checks"
 			return result
 		}
 		hopArgs, argsErr := httpxArgs(task, nextURL, hopIPs, "HEAD", false, false)
@@ -212,10 +226,15 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 			return result
 		}
 		if len(hopRecords) == 0 {
+			location = ""
 			break
 		}
 		currentURL = nextURL
 		location = hopRecords[0].Location
+		redirectsFollowed++
+	}
+	if location != "" && redirectsFollowed >= maxRedirects {
+		markPartial(&result, fmt.Sprintf("redirect chain reached the %d-hop limit", maxRedirects))
 	}
 	return result
 }
@@ -292,7 +311,7 @@ func httpxArgs(task scanner.Task, rawURL string, resolvedIPs []netip.Addr, metho
 		args = append(args, "-title", "-server", "-td")
 	}
 	if corsHeaders {
-		args = append(args, "-H", "Origin: https://penta.invalid", "-H", "Access-Control-Request-Method: GET")
+		args = append(args, "-H", "Origin: "+corsProbeOrigin, "-H", "Access-Control-Request-Method: GET")
 	}
 	if includeFixedPaths {
 		paths := fixedPaths
@@ -460,7 +479,7 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		if path == "/" && method == "HEAD" {
 			result.Findings = append(result.Findings, headerFindings(endpointID, evidenceID, record, scheme)...)
 		} else if path == "/" && method == "OPTIONS" {
-			result.Findings = append(result.Findings, corsFinding(endpointID, evidenceID, record.Header)...)
+			result.Findings = append(result.Findings, corsFinding(endpointID, evidenceID, record.Header, true)...)
 		}
 		if fixedDiagnosticPath(path) && (method == "HEAD" || method == "GET") && record.StatusCode >= 200 && record.StatusCode < 400 {
 			severity, confidence := "low", 0.7
@@ -506,7 +525,7 @@ func headerFindings(endpointID, evidenceID string, record Record, scheme string)
 	if strings.TrimSpace(values["content-security-policy"]) == "" {
 		add("missing-csp", "Missing Content Security Policy", "The response did not include Content-Security-Policy, so browser content restrictions are not expressed by this response.", "info")
 	}
-	if strings.TrimSpace(values["x-frame-options"]) == "" && !strings.Contains(strings.ToLower(values["content-security-policy"]), "frame-ancestors") {
+	if strings.TrimSpace(values["x-frame-options"]) == "" && !hasCSPFrameAncestors(values["content-security-policy"]) {
 		add("missing-frame-policy", "Missing clickjacking framing policy", "The response did not include X-Frame-Options or a CSP frame-ancestors directive.", "low")
 	}
 	if strings.TrimSpace(values["x-content-type-options"]) == "" {
@@ -515,7 +534,7 @@ func headerFindings(endpointID, evidenceID string, record Record, scheme string)
 	if strings.TrimSpace(values["referrer-policy"]) == "" {
 		add("missing-referrer-policy", "Missing Referrer-Policy", "The response did not declare a Referrer-Policy for outbound navigation.", "info")
 	}
-	findings = append(findings, corsFinding(endpointID, evidenceID, record.Header)...)
+	findings = append(findings, corsFinding(endpointID, evidenceID, record.Header, false)...)
 	for _, header := range []string{"server", "x-powered-by"} {
 		value := strings.TrimSpace(values[header])
 		if value != "" && containsVersion(value) {
@@ -525,13 +544,41 @@ func headerFindings(endpointID, evidenceID string, record Record, scheme string)
 	return findings
 }
 
-func corsFinding(endpointID, evidenceID string, headers map[string]string) []report.Finding {
+func hasCSPFrameAncestors(policy string) bool {
+	for _, directive := range strings.Split(policy, ";") {
+		fields := strings.Fields(strings.TrimSpace(directive))
+		if len(fields) >= 2 && strings.EqualFold(fields[0], "frame-ancestors") {
+			return true
+		}
+	}
+	return false
+}
+
+func corsFinding(endpointID, evidenceID string, headers map[string]string, isPreflight bool) []report.Finding {
 	values := lowerHeaders(headers)
-	if values["access-control-allow-origin"] != "*" || !strings.EqualFold(values["access-control-allow-credentials"], "true") {
+	allowOrigin := strings.TrimSpace(values["access-control-allow-origin"])
+	credentials := strings.TrimSpace(values["access-control-allow-credentials"]) == "true"
+	if !credentials {
 		return nil
 	}
-	rationale := "The response combines Access-Control-Allow-Origin: * with credentials. Browsers reject credentialed CORS responses with a wildcard origin, so confirm this is intentional and test the application’s actual origin policy."
-	return []report.Finding{{ID: stableID("finding", "cors-wildcard-credentials|"+endpointID), Title: "CORS wildcard conflicts with credentials", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "informational", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.9, Remediation: "Use an explicit allowlist of trusted origins when credentialed cross-origin access is required."}}
+	if allowOrigin == "*" {
+		rationale := "The response combines Access-Control-Allow-Origin: * with credentials. Browsers reject credentialed CORS responses with a wildcard origin, so this is a contradictory policy rather than proof of cross-origin access."
+		return []report.Finding{{ID: stableID("finding", "cors-wildcard-credentials|"+endpointID), Title: "CORS wildcard conflicts with credentials", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "informational", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.9, Remediation: "Use an explicit allowlist of trusted origins when credentialed cross-origin access is required."}}
+	}
+	if !isPreflight || allowOrigin != corsProbeOrigin || !allowsCORSMethod(values["access-control-allow-methods"], "GET") {
+		return nil
+	}
+	rationale := "The OPTIONS response reflected the audit's supplied Origin, enabled credentials, and allowed GET. This confirms a credentialed CORS policy for an origin that was not configured as a PENTAGRA asset; verify that the application's origin allowlist is intentional."
+	return []report.Finding{{ID: stableID("finding", "cors-reflected-credentialed-origin|"+endpointID), Title: "CORS reflects an origin with credentials enabled", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "medium", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.85, Impact: "A browser at an origin accepted by the server may be able to read responses using the visitor's credentials.", Remediation: "Validate Origin against a fixed trusted-origin allowlist and return Access-Control-Allow-Credentials only where required."}}
+}
+
+func allowsCORSMethod(value, wanted string) bool {
+	for _, method := range strings.Split(value, ",") {
+		if strings.TrimSpace(method) == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, host string, port int, method string) ([]netip.Addr, report.ExecutionStatus, string) {
@@ -548,7 +595,7 @@ func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, hos
 	addresses, err := resolver.LookupNetIP(ctx, "ip", host)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, report.ExecutionCancelled, "execution cancelled while resolving HTTP target"
+			return nil, httpContextStatus(ctx, err), "execution stopped while resolving HTTP target"
 		}
 		return nil, report.ExecutionFailedStart, "could not resolve HTTP target"
 	}
@@ -571,6 +618,16 @@ func (adapter Adapter) authorizedIPs(ctx context.Context, task scanner.Task, hos
 		return nil, report.ExecutionDeniedScope, "DNS answers do not include an explicitly scoped IP address"
 	}
 	return result, "", ""
+}
+
+func httpContextStatus(ctx context.Context, err error) report.ExecutionStatus {
+	if ctx != nil && (errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded)) {
+		return report.ExecutionFailedTimeout
+	}
+	if ctx != nil && (errors.Is(ctx.Err(), context.Canceled) || errors.Is(err, context.Canceled)) {
+		return report.ExecutionCancelled
+	}
+	return report.ExecutionFailedStart
 }
 
 func authorizeHTTPMethod(task scanner.Task, host string, port int, method string) error {
@@ -599,7 +656,8 @@ func safeHeaders(raw json.RawMessage) map[string]string {
 	allowed := map[string]struct{}{
 		"strict-transport-security": {}, "content-security-policy": {}, "x-frame-options": {},
 		"x-content-type-options": {}, "referrer-policy": {}, "access-control-allow-origin": {},
-		"access-control-allow-credentials": {}, "server": {}, "x-powered-by": {},
+		"access-control-allow-credentials": {}, "access-control-allow-methods": {},
+		"access-control-allow-headers": {}, "vary": {}, "server": {}, "x-powered-by": {},
 		"content-type": {}, "content-length": {},
 	}
 	var values map[string]json.RawMessage

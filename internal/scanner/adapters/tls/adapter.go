@@ -119,7 +119,8 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "could not connect to the authorized TLS endpoint"}
 	}
 	baselineState := baseline.State
-	cert := firstPeerCertificate(baselineState.PeerCertificates)
+	peerCertificates := tlsPeerCertificates(baseline)
+	cert := firstPeerCertificate(peerCertificates)
 	baselineContent := fmt.Sprintf("host=%s; port=%d; address=%s; result=%s", task.Target.Host, port, address, "negotiated")
 	if baseline.Err != nil {
 		baselineContent = fmt.Sprintf("host=%s; port=%d; address=%s; result=handshake_failed; detail=%s", task.Target.Host, port, address, classifyHandshakeError(baseline.Err))
@@ -128,7 +129,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	if cert != nil {
 		fingerprint := sha256.Sum256(cert.Raw)
-		baselineContent += fmt.Sprintf("; certificate_sha256=%x; subject=%s; issuer=%s; not_before=%s; not_after=%s; dns_sans=%s; chain_length=%d", fingerprint, security.Redact(cert.Subject.String()), security.Redact(cert.Issuer.String()), cert.NotBefore.UTC().Format(time.RFC3339), cert.NotAfter.UTC().Format(time.RFC3339), strings.Join(safeDNSNames(cert.DNSNames), ","), len(baselineState.PeerCertificates))
+		baselineContent += fmt.Sprintf("; certificate_sha256=%x; subject=%s; issuer=%s; not_before=%s; not_after=%s; dns_sans=%s; peer_certificate_count=%d; verified_chain_count=%d", fingerprint, security.Redact(cert.Subject.String()), security.Redact(cert.Issuer.String()), cert.NotBefore.UTC().Format(time.RFC3339), cert.NotAfter.UTC().Format(time.RFC3339), strings.Join(safeDNSNames(cert.DNSNames), ","), len(peerCertificates), len(baselineState.VerifiedChains))
 	}
 	baselineContent = security.Redact(baselineContent)
 	result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "tls_metadata", SourceTool: "penta-tls", Summary: fmt.Sprintf("TLS metadata for %s:%d", task.Target.Host, port), Content: baselineContent, CollectedAt: time.Now().UTC(), SHA256: sha256String(baselineContent)})
@@ -464,6 +465,17 @@ func firstPeerCertificate(certificates []*x509.Certificate) *x509.Certificate {
 	return certificates[0]
 }
 
+func tlsPeerCertificates(probe tlsHandshake) []*x509.Certificate {
+	if len(probe.State.PeerCertificates) > 0 {
+		return probe.State.PeerCertificates
+	}
+	var verificationError *tls.CertificateVerificationError
+	if errors.As(probe.Err, &verificationError) {
+		return verificationError.UnverifiedCertificates
+	}
+	return nil
+}
+
 func safeDNSNames(names []string) []string {
 	if len(names) > 32 {
 		names = names[:32]
@@ -495,18 +507,18 @@ func tlsVersion(version uint16) string {
 }
 
 func classifyHandshakeError(err error) string {
-	var invalid *x509.CertificateInvalidError
+	var invalid x509.CertificateInvalidError
 	if errors.As(err, &invalid) {
 		if invalid.Reason == x509.Expired {
 			return "certificate_expired"
 		}
 		return "certificate_invalid"
 	}
-	var hostname *x509.HostnameError
+	var hostname x509.HostnameError
 	if errors.As(err, &hostname) {
 		return "certificate_hostname_mismatch"
 	}
-	var authority *x509.UnknownAuthorityError
+	var authority x509.UnknownAuthorityError
 	if errors.As(err, &authority) {
 		return "certificate_untrusted"
 	}
@@ -514,9 +526,9 @@ func classifyHandshakeError(err error) string {
 }
 
 func isCertificateError(err error) bool {
-	var invalid *x509.CertificateInvalidError
-	var hostname *x509.HostnameError
-	var authority *x509.UnknownAuthorityError
+	var invalid x509.CertificateInvalidError
+	var hostname x509.HostnameError
+	var authority x509.UnknownAuthorityError
 	return errors.As(err, &invalid) || errors.As(err, &hostname) || errors.As(err, &authority)
 }
 

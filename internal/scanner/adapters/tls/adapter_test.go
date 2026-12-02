@@ -164,6 +164,86 @@ func TestAdapterTaskDeadlineStopsBeforeFirstTLSConnection(t *testing.T) {
 	}
 }
 
+func TestAdapterReportsSANMismatchAndPeerCertificateMetadata(t *testing.T) {
+	certificate := newRSATLSCertificateWith(t, []string{"present.example.test"}, time.Now().Add(24*time.Hour))
+	server := newTLSMatrixServer(t, tls.VersionTLS12, tls.VersionTLS12, nil, []tls.Certificate{certificate})
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	task := tlsTask(port)
+	task.Target = target.Target{Kind: target.KindDomain, Host: "requested.example.test", Scheme: "https", Port: port}
+	task.AuthorizedScope.Targets = scope.Targets{Domains: []string{"requested.example.test"}, IPs: []string{"127.0.0.1"}}
+	result := (Adapter{Resolver: fixedTLSResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, RootCAs: roots, Pacer: immediateTLSPacer{}}).Run(context.Background(), task)
+	if !containsFinding(result.Findings, "TLS certificate validation failed") {
+		t.Fatalf("SAN mismatch did not produce a certificate validation finding: result=%#v", result)
+	}
+	content := tlsEvidenceContent(t, result)
+	for _, want := range []string{"certificate_hostname_mismatch", "dns_sans=present.example.test", "peer_certificate_count=1", "verified_chain_count=0"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("TLS evidence does not contain %q: %s", want, content)
+		}
+	}
+}
+
+func TestAdapterReportsNearExpiryAndVerifiedChainMetadata(t *testing.T) {
+	host := "expiry.example.test"
+	certificate := newRSATLSCertificateWith(t, []string{host}, time.Now().Add(48*time.Hour))
+	server := newTLSMatrixServer(t, tls.VersionTLS12, tls.VersionTLS12, nil, []tls.Certificate{certificate})
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	task := tlsTask(port)
+	task.Target = target.Target{Kind: target.KindDomain, Host: host, Scheme: "https", Port: port}
+	task.AuthorizedScope.Targets = scope.Targets{Domains: []string{host}, IPs: []string{"127.0.0.1"}}
+	result := (Adapter{Resolver: fixedTLSResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, RootCAs: roots, Pacer: immediateTLSPacer{}}).Run(context.Background(), task)
+	if !containsFinding(result.Findings, "TLS certificate expires soon") {
+		t.Fatalf("near-expiry certificate finding missing: %#v", result.Findings)
+	}
+	content := tlsEvidenceContent(t, result)
+	for _, want := range []string{"not_after=", "dns_sans=" + host, "peer_certificate_count=1", "verified_chain_count=1"} {
+		if !strings.Contains(content, want) {
+			t.Errorf("TLS certificate metadata does not contain %q: %s", want, content)
+		}
+	}
+}
+
+func TestAdapterReportsExpiredCertificateAndUnverifiedPeerMetadata(t *testing.T) {
+	host := "expired.example.test"
+	certificate := newRSATLSCertificateWith(t, []string{host}, time.Now().Add(-time.Hour))
+	server := newTLSMatrixServer(t, tls.VersionTLS12, tls.VersionTLS12, nil, []tls.Certificate{certificate})
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	task := tlsTask(port)
+	task.Target = target.Target{Kind: target.KindDomain, Host: host, Scheme: "https", Port: port}
+	task.AuthorizedScope.Targets = scope.Targets{Domains: []string{host}, IPs: []string{"127.0.0.1"}}
+	result := (Adapter{Resolver: fixedTLSResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}, RootCAs: roots, Pacer: immediateTLSPacer{}}).Run(context.Background(), task)
+	if !containsFinding(result.Findings, "TLS certificate validation failed") || !containsFinding(result.Findings, "TLS certificate expires soon") {
+		t.Fatalf("expired certificate findings missing: %#v", result.Findings)
+	}
+	content := tlsEvidenceContent(t, result)
+	if !strings.Contains(content, "detail=certificate_expired") || !strings.Contains(content, "dns_sans="+host) || !strings.Contains(content, "peer_certificate_count=1") {
+		t.Fatalf("expired peer certificate metadata was not retained: %s", content)
+	}
+}
+
+func TestAdapterPinsTLSMatrixToInitialAuthorizedDNSAddress(t *testing.T) {
+	host := "pinned.example.test"
+	certificate := newRSATLSCertificateWith(t, []string{host}, time.Now().Add(24*time.Hour))
+	server := newTLSMatrixServer(t, tls.VersionTLS12, tls.VersionTLS12, nil, []tls.Certificate{certificate})
+	roots := x509.NewCertPool()
+	roots.AddCert(server.Certificate())
+	port := server.Listener.Addr().(*net.TCPAddr).Port
+	task := tlsTask(port)
+	task.Target = target.Target{Kind: target.KindDomain, Host: host, Scheme: "https", Port: port}
+	task.AuthorizedScope.Targets = scope.Targets{Domains: []string{host}, IPs: []string{"127.0.0.1"}}
+	resolver := &changingTLSResolver{}
+	result := (Adapter{Resolver: resolver, RootCAs: roots, Pacer: immediateTLSPacer{}}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || resolver.calls != 1 {
+		t.Fatalf("TLS matrix did not stay pinned to its initial authorized DNS answer: status=%s reason=%q lookups=%d", result.Status, result.Reason, resolver.calls)
+	}
+}
+
 func tlsMatrixContent(t *testing.T, result scanner.ModuleResult) string {
 	t.Helper()
 	for _, evidence := range result.Evidence {
@@ -172,6 +252,17 @@ func tlsMatrixContent(t *testing.T, result scanner.ModuleResult) string {
 		}
 	}
 	t.Fatalf("TLS probe-matrix evidence missing: %#v", result.Evidence)
+	return ""
+}
+
+func tlsEvidenceContent(t *testing.T, result scanner.ModuleResult) string {
+	t.Helper()
+	for _, evidence := range result.Evidence {
+		if evidence.Kind == "tls_metadata" {
+			return evidence.Content
+		}
+	}
+	t.Fatalf("TLS metadata evidence missing: %#v", result.Evidence)
 	return ""
 }
 
@@ -185,6 +276,10 @@ func newTLSMatrixServer(t *testing.T, minVersion, maxVersion uint16, cipherSuite
 }
 
 func newRSATLSCertificate(t *testing.T) tls.Certificate {
+	return newRSATLSCertificateWith(t, []string{"localhost"}, time.Now().Add(time.Hour))
+}
+
+func newRSATLSCertificateWith(t *testing.T, dnsNames []string, notAfter time.Time) tls.Certificate {
 	t.Helper()
 	privateKey, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
@@ -192,15 +287,29 @@ func newRSATLSCertificate(t *testing.T) tls.Certificate {
 	}
 	now := time.Now()
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "localhost"}, DNSNames: []string{"localhost"},
-		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "legacy-cn.example.test"}, DNSNames: append([]string(nil), dnsNames...),
+		NotBefore: now.Add(-time.Hour), NotAfter: notAfter, KeyUsage: x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &privateKey.PublicKey, privateKey)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privateKey, Leaf: template}
+	leaf, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privateKey, Leaf: leaf}
+}
+
+type changingTLSResolver struct{ calls int }
+
+func (resolver *changingTLSResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	resolver.calls++
+	if resolver.calls == 1 {
+		return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+	}
+	return []netip.Addr{netip.MustParseAddr("198.51.100.10")}, nil
 }
 
 func containsFinding(findings []report.Finding, title string) bool {
