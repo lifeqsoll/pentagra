@@ -69,7 +69,25 @@ penta scan --profile network-service-audit --target AUTHORIZED_IP \
   --scope SCOPE.yaml --ack-authorized --json
 ```
 
-The mail profile audits MX, SPF, and DMARC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail.
+The mail profile audits MX, SPF, DMARC, and DNSSEC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail. Add `--dkim-selector SELECTOR` once per known selector to query DKIM; PENTAGRA does not guess or enumerate selectors and omits the public-key value from reports.
+
+```sh
+penta scan --profile mail-security --target AUTHORIZED_DOMAIN \
+  --dkim-selector selector1 --dkim-selector selector2026 \
+  --scope SCOPE.yaml --ack-authorized --json
+```
+
+DNSSEC results use the configured recursive resolver's AD assertion and returned signatures. PENTAGRA does not independently validate the full DNSKEY/DS chain, and missing observed signatures are not reported as vulnerabilities.
+
+AXFR is an opt-in module and is not included in the default DNS profile plan. It sends one bounded TCP transfer request per explicitly selected nameserver task, only after the nameserver, zone, port, and resolved IP pass scope authorization. The response is capped at 512 records and 1 MiB; individual zone owners and values are omitted.
+
+```sh
+penta scan --profile dns-server --target AUTHORIZED_NAMESERVER \
+  --modules dns-zone-transfer --axfr-zone AUTHORIZED_ZONE --ports 53 \
+  --scope SCOPE.yaml --ack-authorized --json
+```
+
+The scope must include both the nameserver and zone, allow TCP/53, category `dns`, method `DNS_AXFR`, active scanning, and the nameserver's IP address. The DNSSEC check remains passive and is enabled by the `dns-server` and `mail-security` defaults.
 
 Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `standard` uses light Nmap service detection and fixed SMB/SSH NSE metadata checks. `deep` raises Nmap service-detection intensity, adds SMB/RDP NSE metadata checks, and includes additional pinned medium-severity Nuclei HEAD templates. Both active presets remain subject to the same scope, selected ports, rate, concurrency, and timeout limits. Nmap does not accept arbitrary scripts or enable OS detection or host-discovery expansion.
 
@@ -86,7 +104,7 @@ Every scan profile creates resumable SQLite task records. For exact profile/modu
 | `--profile ID` | Select an embedded audit profile. |
 | `--target TARGET` | Add a domain, URL, IP, or CIDR. May be repeated where supported. |
 | `--target-file PATH` | Read one target per line where supported. |
-| `--modules ID` | Include a module; may be repeated. |
+| `--modules ID` | Include a module; may be repeated. Opt-in modules such as `dns-zone-transfer` run only when explicitly selected. |
 | `--exclude ID` | Exclude a module; may be repeated. |
 | `--ports LIST` | Select TCP ports or ranges, such as `80,443,8000-8010`. |
 | `--preset NAME` | Select `passive`, `standard`, or `deep`. |
@@ -99,6 +117,8 @@ Every scan profile creates resumable SQLite task records. For exact profile/modu
 | `--local` | Run a supported local read-only profile against the local host. |
 | `--json` | Write a structured JSON report to stdout. |
 | `--output PATH` | Save a private report inside the workspace; existing files are not overwritten. |
+| `--dkim-selector LABEL` | Query one explicit DKIM selector; may be repeated up to 16 times with `email-dns-audit`. |
+| `--axfr-zone DOMAIN` | Set the one zone for an explicitly selected `dns-zone-transfer` task. |
 
 The PostgreSQL profile accepts `--pg-user`, `--pg-database`, and `--pg-password-env`. The password is read from the named environment variable and is not placed in argv or report output. Authenticated checks require explicit scope permission and use catalog-only read-only transactions.
 

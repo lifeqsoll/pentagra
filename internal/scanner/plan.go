@@ -93,7 +93,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 		}
 	} else {
 		for _, module := range registry.List() {
-			if module.Status != modules.StatusImplemented || !applicableTo(module, profileID) {
+			if module.Status != modules.StatusImplemented || module.OptIn || !applicableTo(module, profileID) {
 				continue
 			}
 			if preset == "passive" && module.Activity != modules.ActivityPassive {
@@ -116,6 +116,11 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 	for _, module := range resolved {
 		if module.Status != modules.StatusImplemented {
 			return Plan{}, fmt.Errorf("module dependency %q is not implemented", module.ID)
+		}
+		if module.OptIn {
+			if _, selected := requested[module.ID]; !selected {
+				return Plan{}, fmt.Errorf("opt-in module dependency %q must be explicitly selected", module.ID)
+			}
 		}
 		moduleList = append(moduleList, module)
 	}
@@ -143,6 +148,12 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 			ports := portsFor(action, endpoint, authorized.Policy.AllowedPorts)
 			if (action == scope.ActionActive || action == scope.ActionAuthenticated) && len(selectedPorts) > 0 {
 				ports = selectedPorts
+			}
+			if module.ID == "dns-zone-transfer" {
+				if len(selectedPorts) > 0 && !hasPort(selectedPorts, 53) {
+					return Plan{}, fmt.Errorf("dns-zone-transfer requires TCP port 53 in --ports")
+				}
+				ports = []int{53}
 			}
 			if module.ID == "mail-starttls-audit" {
 				ports = filterMailPorts(ports)
@@ -434,6 +445,10 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "dns", "SUBDOMAIN_DISCOVERY"
 	case "dns-inventory":
 		return "dns", "DNS_QUERY"
+	case "dnssec-audit":
+		return "dns", "DNSSEC_CHECK"
+	case "dns-zone-transfer":
+		return "dns", "DNS_AXFR"
 	case "email-dns-audit":
 		return "email", "EMAIL_DNS"
 	case "mail-starttls-audit":
@@ -501,6 +516,15 @@ func filterMailPorts(ports []int) []int {
 		}
 	}
 	return filtered
+}
+
+func hasPort(ports []int, wanted int) bool {
+	for _, port := range ports {
+		if port == wanted {
+			return true
+		}
+	}
+	return false
 }
 
 func authorizeTask(authorized scope.Scope, task Task) error {

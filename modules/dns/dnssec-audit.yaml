@@ -1,0 +1,22 @@
+id: dnssec-audit
+version: 0.1.0
+description: Query the configured recursive resolver for DNSSEC status across a fixed set of perimeter record types without retaining record values.
+status: implemented
+dependencies: []
+applicable_profiles: [dns-server, mail-security]
+target_kinds: [network]
+required_tools: []
+permissions: [network:passive]
+risk_level: low
+activity: passive
+timeout: 20s
+rate_limit: 5
+input_schema:
+  type: object
+  required: [target]
+  properties:
+    target: {type: string}
+output_schema:
+  type: object
+  properties:
+    statuses: {type: array}

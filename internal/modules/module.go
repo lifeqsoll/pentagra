@@ -53,6 +53,7 @@ type Module struct {
 	Version            string         `yaml:"version"`
 	Description        string         `yaml:"description"`
 	Status             Status         `yaml:"status"`
+	OptIn              bool           `yaml:"opt_in"`
 	Dependencies       []string       `yaml:"dependencies"`
 	ApplicableProfiles []string       `yaml:"applicable_profiles"`
 	TargetKinds        []TargetKind   `yaml:"target_kinds"`

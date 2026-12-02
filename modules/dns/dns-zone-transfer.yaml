@@ -1,0 +1,26 @@
+id: dns-zone-transfer
+version: 0.1.0
+description: Perform one explicitly selected, bounded TCP AXFR request to an in-scope nameserver and retain aggregate counts only.
+status: implemented
+opt_in: true
+dependencies: []
+applicable_profiles: [dns-server]
+target_kinds: [network]
+required_tools: []
+permissions: [network:connect]
+risk_level: medium
+activity: active
+timeout: 15s
+rate_limit: 1
+input_schema:
+  type: object
+  required: [target, zone]
+  properties:
+    target: {type: string}
+    zone: {type: string}
+output_schema:
+  type: object
+  properties:
+    transfer_complete: {type: boolean}
+    record_count: {type: integer}
+    record_type_counts: {type: object}

@@ -16,6 +16,7 @@ import (
 	"penta/internal/modules"
 	"penta/internal/report"
 	"penta/internal/scanner"
+	dnsauditadapter "penta/internal/scanner/adapters/dnsaudit"
 	localadapter "penta/internal/scanner/adapters/local"
 	mongodbadapter "penta/internal/scanner/adapters/mongodb"
 	mysqladapter "penta/internal/scanner/adapters/mysql"
@@ -182,6 +183,20 @@ func TestBuildScanAdaptersRegisterPanelFingerprintAndExistingCoreInventory(t *te
 	core, ok := adapters["core-inventory"].(localadapter.Adapter)
 	if !ok || core.Collector == nil || core.ToolStatus == nil {
 		t.Fatalf("core-inventory adapter = %T/%#v, want existing module-scoped local adapter", adapters["core-inventory"], core)
+	}
+}
+
+func TestBuildScanAdaptersRegisterDNSSECAndOptInAXFRAdapters(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adapters["dnssec-audit"].(dnsauditadapter.DNSSECAdapter); !ok {
+		t.Fatalf("dnssec-audit adapter = %T", adapters["dnssec-audit"])
+	}
+	if _, ok := adapters["dns-zone-transfer"].(dnsauditadapter.AXFRAdapter); !ok {
+		t.Fatalf("dns-zone-transfer adapter = %T", adapters["dns-zone-transfer"])
 	}
 }
 

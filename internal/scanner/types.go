@@ -36,6 +36,8 @@ type Task struct {
 	HostsRequested       int                    `json:"hosts_requested"`
 	MaxDiscoveredHosts   int                    `json:"max_discovered_hosts,omitempty"`
 	MaxResolvedAddresses int                    `json:"max_resolved_addresses,omitempty"`
+	DKIMSelectors        []string               `json:"dkim_selectors,omitempty"`
+	AXFRZone             string                 `json:"axfr_zone,omitempty"`
 	Preset               string                 `json:"preset"`
 	Timeout              time.Duration          `json:"timeout"`
 	Dependencies         []string               `json:"dependencies,omitempty"`

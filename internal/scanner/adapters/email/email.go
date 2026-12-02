@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,6 +61,7 @@ const (
 var (
 	emailAddressPattern = regexp.MustCompile(`(?i)[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}`)
 	mailProtocols       = map[int]string{25: "smtp", 465: "smtp", 587: "smtp", 110: "pop3", 995: "pop3", 143: "imap", 993: "imap"}
+	dkimSelectorPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,63}$`)
 )
 
 func (adapter DNSAdapter) Run(ctx context.Context, task scanner.Task) scanner.ModuleResult {
@@ -74,6 +76,10 @@ func (adapter DNSAdapter) Run(ctx context.Context, task scanner.Task) scanner.Mo
 	}
 	if err := authorize(task, task.Target.Host, 0, scope.ActionPassive); err != nil {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "email DNS target is outside the authorized scope"}
+	}
+	selectors, err := ValidateDKIMSelectors(task.DKIMSelectors)
+	if err != nil {
+		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: err.Error()}
 	}
 	resolver := adapter.Resolver
 	if resolver == nil {
@@ -103,7 +109,135 @@ func (adapter DNSAdapter) Run(ctx context.Context, task scanner.Task) scanner.Mo
 			mx = append(mx, strings.TrimSuffix(strings.ToLower(record.Host), "."))
 		}
 	}
-	return NormalizeDNS(task, mx, rootTXT, dmarcTXT)
+	result := NormalizeDNS(task, mx, rootTXT, dmarcTXT)
+	if len(selectors) == 0 {
+		return result
+	}
+	var failedSelectors []string
+	for _, selector := range selectors {
+		if err := waitForDNSRate(ctx, task.Rate); err != nil {
+			return classifyNetworkError(ctx, "DKIM selector collection", err)
+		}
+		owner := selector + "._domainkey." + task.Target.Host
+		records, lookupErr := resolver.LookupTXT(ctx, owner)
+		if lookupErr != nil && !isDNSNotFound(lookupErr) {
+			if ctx.Err() != nil {
+				return classifyNetworkError(ctx, "DKIM selector lookup", lookupErr)
+			}
+			result.Status = report.ExecutionPartial
+			failedSelectors = append(failedSelectors, selector)
+			result.Reason = "DKIM lookup failures for explicit selectors: " + strings.Join(failedSelectors, ", ")
+			continue
+		}
+		observation := inspectDKIMRecords(records)
+		content := fmt.Sprintf("selector=explicit:%s; status=%s; key_type=%s; key_bytes=%d", selector, observation.Status, observation.KeyType, observation.KeyBytes)
+		evidenceID := stableID("evidence", "dkim|"+task.Target.Host+"|"+selector+"|"+content)
+		result.Evidence = append(result.Evidence, report.Evidence{
+			ID: evidenceID, Kind: "dkim_selector_check", SourceTool: "penta-email-dns",
+			Summary: "DKIM metadata for an operator-supplied selector; key material is omitted",
+			Content: content, CollectedAt: time.Now().UTC(),
+		})
+		for index := range result.Assets {
+			if result.Assets[index].ID == stableID("domain", strings.TrimSuffix(strings.ToLower(task.Target.Host), ".")) {
+				result.Assets[index].EvidenceIDs = append(result.Assets[index].EvidenceIDs, evidenceID)
+				if result.Assets[index].Metadata == nil {
+					result.Assets[index].Metadata = make(map[string]any)
+				}
+				selectorsSeen, _ := result.Assets[index].Metadata["dkim_selectors"].([]string)
+				result.Assets[index].Metadata["dkim_selectors"] = append(selectorsSeen, selector)
+			}
+		}
+	}
+	return result
+}
+
+type dkimObservation struct {
+	Status   string
+	KeyType  string
+	KeyBytes int
+}
+
+func ValidateDKIMSelectors(selectors []string) ([]string, error) {
+	if len(selectors) > 16 {
+		return nil, fmt.Errorf("at most 16 explicit DKIM selectors may be checked")
+	}
+	clean := make([]string, 0, len(selectors))
+	seen := make(map[string]struct{}, len(selectors))
+	for _, selector := range selectors {
+		selector = strings.TrimSpace(selector)
+		if !dkimSelectorPattern.MatchString(selector) {
+			return nil, fmt.Errorf("DKIM selectors must be explicit single DNS labels of 1 to 63 letters, digits, underscores, or hyphens")
+		}
+		key := strings.ToLower(selector)
+		if _, duplicate := seen[key]; duplicate {
+			continue
+		}
+		seen[key] = struct{}{}
+		clean = append(clean, selector)
+	}
+	return clean, nil
+}
+
+func inspectDKIMRecords(records []string) dkimObservation {
+	if len(records) == 0 {
+		return dkimObservation{Status: "not_found"}
+	}
+	if len(records) > 4 {
+		return dkimObservation{Status: "malformed_or_multiple"}
+	}
+	var found *dkimObservation
+	var matchingRecords int
+	for _, record := range records {
+		if len(record) > 16<<10 {
+			return dkimObservation{Status: "malformed"}
+		}
+		tags := make(map[string]string)
+		for _, field := range strings.Split(record, ";") {
+			key, value, ok := strings.Cut(strings.TrimSpace(field), "=")
+			if !ok {
+				if strings.TrimSpace(field) != "" {
+					return dkimObservation{Status: "malformed"}
+				}
+				continue
+			}
+			key = strings.ToLower(strings.TrimSpace(key))
+			if _, duplicate := tags[key]; duplicate {
+				return dkimObservation{Status: "malformed"}
+			}
+			tags[key] = strings.TrimSpace(value)
+		}
+		if !strings.EqualFold(tags["v"], "DKIM1") {
+			continue
+		}
+		matchingRecords++
+		if matchingRecords > 1 {
+			return dkimObservation{Status: "malformed_or_multiple"}
+		}
+		keyType := strings.ToLower(tags["k"])
+		if keyType == "" {
+			keyType = "rsa"
+		}
+		if keyType != "rsa" && keyType != "ed25519" {
+			keyType = "other"
+		}
+		keyData := tags["p"]
+		if keyData == "" {
+			found = &dkimObservation{Status: "revoked", KeyType: keyType}
+			continue
+		}
+		decoded, err := base64.StdEncoding.DecodeString(keyData)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(keyData)
+		}
+		if err != nil || len(decoded) == 0 {
+			return dkimObservation{Status: "malformed", KeyType: keyType}
+		}
+		found = &dkimObservation{Status: "published", KeyType: keyType, KeyBytes: len(decoded)}
+	}
+	if found != nil {
+		return *found
+	}
+	return dkimObservation{Status: "not_a_dkim_record"}
 }
 
 func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.ModuleResult {

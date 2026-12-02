@@ -1,6 +1,6 @@
 id: email-dns-audit
 version: 0.1.0
-description: Audit scoped MX, SPF, and DMARC DNS metadata and normalize mail-domain relationships.
+description: Audit scoped MX, SPF, and DMARC metadata and optionally query only DKIM selectors explicitly supplied by the operator.
 status: implemented
 dependencies: []
 applicable_profiles: [mail-security]
@@ -8,13 +8,14 @@ required_tools: []
 permissions: [network:passive]
 risk_level: low
 activity: passive
-timeout: 10s
+timeout: 30s
 rate_limit: 5
 input_schema:
   type: object
   required: [target]
   properties:
     target: {type: string}
+    dkim_selectors: {type: array, maxItems: 16, items: {type: string}}
 output_schema:
   type: object
   properties:

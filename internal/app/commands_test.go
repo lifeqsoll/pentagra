@@ -454,13 +454,76 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	}
 }
 
+func TestScanCLIPlansExplicitDKIMAndOptInAXFROptions(t *testing.T) {
+	t.Run("DKIM selector", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("PENTA_ROOT", root)
+		scopePath := writePlannerRoutingScope(t)
+		command := newScanCommandWithDependencies(scanDependencies{})
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{"--profile", "mail-security", "--target", "mail.example.test", "--modules", "email-dns-audit", "--dkim-selector", "selector2026", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+		if err := command.Execute(); err != nil {
+			t.Fatalf("DKIM dry-run: %v; output=%s", err, output.String())
+		}
+		var plan scanner.Plan
+		if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "email-dns-audit" || len(plan.Tasks[0].DKIMSelectors) != 1 || plan.Tasks[0].DKIMSelectors[0] != "selector2026" {
+			t.Fatalf("explicit DKIM selector was not saved on the task: %#v", plan.Tasks)
+		}
+	})
+
+	t.Run("AXFR requires a selected module and separately scoped zone", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv("PENTA_ROOT", root)
+		scopePath := filepath.Join(t.TempDir(), "axfr-scope.yaml")
+		scopeText := `engagement:
+  name: AXFR planner test
+  authorized: true
+targets:
+  domains: [example.test, ns.example.test]
+  ips: [192.0.2.53]
+policy:
+  passive: true
+  active_scanning: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 2
+  allowed_ports: [53]
+  allowed_methods: [DNS_AXFR]
+  allowed_categories: [dns]
+`
+		if err := os.WriteFile(scopePath, []byte(scopeText), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		command := newScanCommandWithDependencies(scanDependencies{})
+		var output bytes.Buffer
+		command.SetOut(&output)
+		command.SetErr(&output)
+		command.SetArgs([]string{"--profile", "dns-server", "--target", "ns.example.test", "--modules", "dns-zone-transfer", "--ports", "53", "--axfr-zone", "example.test", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+		if err := command.Execute(); err != nil {
+			t.Fatalf("AXFR dry-run: %v; output=%s", err, output.String())
+		}
+		var plan scanner.Plan
+		if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+			t.Fatal(err)
+		}
+		if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "dns-zone-transfer" || plan.Tasks[0].AXFRZone != "example.test" || plan.Tasks[0].Port != 53 || plan.Tasks[0].InitialStatus != "" {
+			t.Fatalf("explicit AXFR plan is not scoped and bounded: %#v", plan.Tasks)
+		}
+	})
+}
+
 func TestOrchestratedProfilesUseAdaptersByDefault(t *testing.T) {
 	tests := []struct {
 		profile string
 		target  string
 		modules []string
 	}{
-		{profile: "mail-security", target: "mail.example.test", modules: []string{"dns-inventory", "email-dns-audit", "mail-starttls-audit"}},
+		{profile: "mail-security", target: "mail.example.test", modules: []string{"dns-inventory", "dnssec-audit", "email-dns-audit", "mail-starttls-audit"}},
 		{profile: "passive-attack-surface", target: "mail.example.test", modules: []string{"dns-inventory", "passive-subdomain-discovery"}},
 		{profile: "network-service-audit", target: "127.0.0.1", modules: []string{"network-service-audit"}},
 		{profile: "mysql", target: "127.0.0.1:3306", modules: []string{"dns-inventory", "mysql-capability"}},

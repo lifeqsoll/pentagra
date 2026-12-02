@@ -45,6 +45,7 @@ penta doctor
 - Linux local inventory with per-source statuses and secret redaction.
 - Web security headers, CORS metadata, diagnostic-path status, and redirect scope checks.
 - Mail DNS policy checks and unauthenticated SMTP/IMAP/POP3 transport metadata checks.
+- DNSSEC response status for a fixed perimeter record set, DKIM checks for operator-supplied selectors, and opt-in bounded AXFR checks for separately authorized nameservers/zones.
 - Reports containing assets, services, evidence, findings, provenance, confidence, and graph-ready relations.
 - An embedded local dashboard with overview, inventory, findings, evidence, scan history, timeline, and an interactive Sigma.js/Graphology graph.
 - Searchable Markdown notes with tags, `[[wikilinks]]`, backlinks, revision history, bounded attachments, and ZIP export.

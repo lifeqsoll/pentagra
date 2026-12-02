@@ -24,6 +24,7 @@ type fakeDNSResolver struct {
 	txt     map[string][]string
 	queries []string
 	err     error
+	errors  map[string]error
 }
 
 func (resolver *fakeDNSResolver) LookupMX(_ context.Context, name string) ([]*net.MX, error) {
@@ -33,6 +34,9 @@ func (resolver *fakeDNSResolver) LookupMX(_ context.Context, name string) ([]*ne
 
 func (resolver *fakeDNSResolver) LookupTXT(_ context.Context, name string) ([]string, error) {
 	resolver.queries = append(resolver.queries, "TXT:"+name)
+	if err := resolver.errors[name]; err != nil {
+		return nil, err
+	}
 	return resolver.txt[name], resolver.err
 }
 
@@ -59,6 +63,84 @@ func TestDNSAdapterCollectsScopedMailRecordsAndNormalizesRelations(t *testing.T)
 	}
 	if len(result.Findings) != 0 {
 		t.Fatalf("enforcing SPF/DMARC policy should not produce findings: %#v", result.Findings)
+	}
+}
+
+func TestDNSAdapterQueriesOnlyExplicitDKIMSelectorsAndRedactsKeyMaterial(t *testing.T) {
+	publicKey := "AQIDBA=="
+	resolver := &fakeDNSResolver{
+		mx: []*net.MX{{Host: "mx1.example.test.", Pref: 10}},
+		txt: map[string][]string{
+			"example.test":                       {"v=spf1 -all"},
+			"_dmarc.example.test":                {"v=DMARC1; p=reject"},
+			"selector-a._domainkey.example.test": {"v=DKIM1; k=rsa; p=" + publicKey},
+		},
+	}
+	task := mailDNSTask()
+	task.DKIMSelectors = []string{"selector-a"}
+	result := (DNSAdapter{Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted {
+		t.Fatalf("DKIM lookup result = %#v", result)
+	}
+	want := "MX:example.test,TXT:example.test,TXT:_dmarc.example.test,TXT:selector-a._domainkey.example.test"
+	if strings.Join(resolver.queries, ",") != want {
+		t.Fatalf("DKIM lookup escaped explicit selector list: %v", resolver.queries)
+	}
+	for _, evidence := range result.Evidence {
+		if strings.Contains(evidence.Content, publicKey) {
+			t.Fatalf("DKIM key material leaked into evidence: %#v", evidence)
+		}
+	}
+	if len(result.Evidence) < 4 {
+		t.Fatalf("DKIM selector provenance/evidence is missing: %#v", result.Evidence)
+	}
+	var selectorEvidence bool
+	for _, evidence := range result.Evidence {
+		if strings.Contains(evidence.Content, "selector=explicit:selector-a") && strings.Contains(evidence.Content, "status=published") && strings.Contains(evidence.Content, "key_bytes=4") {
+			selectorEvidence = true
+		}
+	}
+	if !selectorEvidence {
+		t.Fatalf("DKIM output did not retain selector provenance and sanitized key metadata: %#v", result.Evidence)
+	}
+}
+
+func TestDNSAdapterRejectsInvalidDKIMSelectorBeforeAnyLookup(t *testing.T) {
+	resolver := &fakeDNSResolver{}
+	task := mailDNSTask()
+	task.DKIMSelectors = []string{"../guess"}
+	result := (DNSAdapter{Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionFailedStart || len(resolver.queries) != 0 {
+		t.Fatalf("invalid DKIM selector was not rejected before DNS lookup: result=%#v queries=%v", result, resolver.queries)
+	}
+}
+
+func TestDNSAdapterReportsDKIMLookupFailureAsPartialWithoutRawError(t *testing.T) {
+	resolver := &fakeDNSResolver{
+		txt:    map[string][]string{"example.test": {"v=spf1 -all"}, "_dmarc.example.test": {"v=DMARC1; p=reject"}},
+		errors: map[string]error{"s1._domainkey.example.test": fmt.Errorf("resolver token=do-not-report")},
+	}
+	task := mailDNSTask()
+	task.DKIMSelectors = []string{"s1"}
+	result := (DNSAdapter{Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionPartial || strings.Contains(result.Reason, "do-not-report") {
+		t.Fatalf("DKIM DNS error status/redaction = %#v", result)
+	}
+}
+
+func TestValidateDKIMSelectorsDeduplicatesAndDKIMRecordParserHandlesMissingOrMalformedKeys(t *testing.T) {
+	selectors, err := ValidateDKIMSelectors([]string{"s1", "S1", "s2"})
+	if err != nil || len(selectors) != 2 || selectors[0] != "s1" || selectors[1] != "s2" {
+		t.Fatalf("ValidateDKIMSelectors() = %v, %v", selectors, err)
+	}
+	if got := inspectDKIMRecords(nil); got.Status != "not_found" {
+		t.Fatalf("missing DKIM record status=%#v", got)
+	}
+	if got := inspectDKIMRecords([]string{"v=DKIM1; k=rsa; p=%%"}); got.Status != "malformed" {
+		t.Fatalf("malformed DKIM public-key field status=%#v", got)
+	}
+	if _, err := ValidateDKIMSelectors([]string{strings.Repeat("s", 64)}); err == nil {
+		t.Fatal("oversized DKIM selector was accepted")
 	}
 }
 

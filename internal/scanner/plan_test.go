@@ -206,6 +206,38 @@ func TestBuildPlanWithPortsRestrictsTasksAndStillAppliesScope(t *testing.T) {
 	}
 }
 
+func TestDNSZoneTransferIsOptInAndUsesOnlyTCP53(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "DNS AXFR planner", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"example.test", "ns.example.test"}, IPs: []string{"192.0.2.53"}},
+		Policy: scope.Policy{Passive: true, ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 2,
+			AllowedPorts: []int{53}, AllowedMethods: []string{"DNS_QUERY", "DNSSEC_CHECK", "DNS_AXFR"}, AllowedCategories: []string{"dns"}},
+	}
+	defaultPlan, err := BuildPlan("dns-server", nil, nil, "standard", parsedTargets(t, "ns.example.test"), authorized, registry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range defaultPlan.Tasks {
+		if task.ModuleID == "dns-zone-transfer" {
+			t.Fatal("AXFR was included in the default DNS profile")
+		}
+	}
+	selectedPlan, err := BuildPlanWithPorts("dns-server", []string{"dns-zone-transfer"}, nil, "standard", parsedTargets(t, "ns.example.test"), authorized, registry, []int{53})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(selectedPlan.Tasks) != 1 || selectedPlan.Tasks[0].Port != 53 || selectedPlan.Tasks[0].Method != "DNS_AXFR" {
+		t.Fatalf("explicit AXFR plan=%#v, want one TCP/53 DNS_AXFR task", selectedPlan.Tasks)
+	}
+	if _, err := BuildPlanWithPorts("dns-server", []string{"dns-zone-transfer"}, nil, "standard", parsedTargets(t, "ns.example.test"), authorized, registry, []int{443}); err == nil {
+		t.Fatal("AXFR accepted a port selection without TCP/53")
+	}
+}
+
 func TestMySQLProfilePlansOnlyExplicitAuthorizedPort(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {

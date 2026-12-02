@@ -1,7 +1,7 @@
 id: dns-server
 name: DNS Server
-description: Scoped DNS record metadata only; does not audit server configuration or expand records into probes.
+description: Scoped DNS inventory and DNSSEC status; AXFR remains an explicit opt-in module.
 category: network
 status: implemented
-modules: [dns-inventory]
+modules: [dns-inventory, dnssec-audit]
 tags: [dns, external]

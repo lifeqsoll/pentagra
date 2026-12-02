@@ -1,7 +1,7 @@
 id: mail-security
 name: Mail Security
-description: Scoped email DNS authentication policy and SMTP, IMAP, and POP3 TLS metadata checks.
+description: Scoped email DNS authentication policy, DNSSEC status, explicit DKIM selectors, and SMTP, IMAP, and POP3 TLS metadata checks.
 category: email
 status: implemented
-modules: [dns-inventory, email-dns-audit, mail-starttls-audit]
+modules: [dns-inventory, dnssec-audit, email-dns-audit, mail-starttls-audit]
 tags: [email, dns, tls, active]

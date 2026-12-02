@@ -23,6 +23,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scanner/adapters/dns"
+	dnsauditadapter "penta/internal/scanner/adapters/dnsaudit"
 	"penta/internal/scanner/adapters/email"
 	httpadapter "penta/internal/scanner/adapters/http"
 	localadapter "penta/internal/scanner/adapters/local"
@@ -56,6 +57,8 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	var targetInputs []string
 	var targetFile, profileID, scopeFile, outputPath string
 	var modulesToRun, excludedModules, portInputs []string
+	var dkimSelectors []string
+	var axfrZone string
 	var preset string
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
@@ -76,7 +79,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 				}
 				dependencies = configured
 			}
-			return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath)
+			return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath, dkimSelectors, axfrZone)
 		},
 	}
 	command.Flags().StringVarP(&profileID, "profile", "p", "", "Profile from the built-in catalog")
@@ -95,13 +98,15 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
 	command.Flags().StringVar(&outputPath, "output", "", "Atomically save a JSON report inside the workspace")
+	command.Flags().StringArrayVar(&dkimSelectors, "dkim-selector", nil, "Explicit DKIM selector to query; may be repeated, selector discovery is not performed")
+	command.Flags().StringVar(&axfrZone, "axfr-zone", "", "One explicitly authorized DNS zone for the opt-in dns-zone-transfer module")
 	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Explicit PostgreSQL role for startup metadata and the read-only audit; defaults to PGUSER")
 	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Explicit PostgreSQL database for startup metadata and the read-only audit; defaults to PGDATABASE")
 	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Environment variable containing the PostgreSQL password; its value is never persisted")
 	return command
 }
 
-func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string) error {
+func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string, dkimSelectors []string, axfrZone string) error {
 	if profileID == "" {
 		return errors.New("orchestrated scan requires --profile")
 	}
@@ -173,6 +178,9 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	plan, err := scanner.BuildPlanWithPorts(profileID, include, exclude, preset, parsedTargets, currentScope, registry, portSelection)
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
+	}
+	if err := applyDNSOptions(&plan, dkimSelectors, axfrZone); err != nil {
+		return err
 	}
 	applyRequestedTimeout(&plan, timeout)
 	applyRequestedLimits(&plan, threads, rate)
@@ -356,6 +364,24 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	}
 	for i := range basePlan.Tasks {
 		if previous, ok := storedByKey[taskKey(basePlan.Tasks[i])]; ok {
+			if previous.ModuleID == "email-dns-audit" {
+				selectors, selectorErr := email.ValidateDKIMSelectors(previous.DKIMSelectors)
+				if selectorErr != nil {
+					return fmt.Errorf("saved scan DKIM selector options are invalid: %w", selectorErr)
+				}
+				basePlan.Tasks[i].DKIMSelectors = selectors
+			} else if len(previous.DKIMSelectors) > 0 {
+				return errors.New("saved scan contains DKIM selector options on an unrelated module")
+			}
+			if previous.ModuleID == "dns-zone-transfer" {
+				zone, zoneErr := dnsauditadapter.ValidateAXFRZone(previous.AXFRZone)
+				if zoneErr != nil {
+					return fmt.Errorf("saved scan AXFR options are invalid: %w", zoneErr)
+				}
+				basePlan.Tasks[i].AXFRZone = zone
+			} else if previous.AXFRZone != "" {
+				return errors.New("saved scan contains AXFR options on an unrelated module")
+			}
 			basePlan.Tasks[i].Rate = minPositive(basePlan.Tasks[i].Rate, previous.Rate)
 			basePlan.Tasks[i].Concurrency = minPositive(basePlan.Tasks[i].Concurrency, previous.Concurrency)
 			if previous.Timeout > 0 && (basePlan.Tasks[i].Timeout <= 0 || previous.Timeout < basePlan.Tasks[i].Timeout) {
@@ -371,6 +397,12 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 			}
 			basePlan.Tasks[i].Rate = minPositive(basePlan.Tasks[i].Rate, current.Rate)
 			basePlan.Tasks[i].Concurrency = minPositive(basePlan.Tasks[i].Concurrency, current.Concurrency)
+		}
+		if task := &basePlan.Tasks[i]; task.ModuleID == "dns-zone-transfer" && task.AXFRZone != "" {
+			if err := currentScope.Authorize(scope.Request{Host: task.AXFRZone, Port: 53, Action: scope.ActionActive, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
+				task.InitialStatus = report.ExecutionDeniedScope
+				task.InitialReason = "AXFR zone is outside the current authorization scope"
+			}
 		}
 	}
 	applyRequestedLimits(&basePlan, threads, rate)
@@ -517,6 +549,8 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 	localCollector := audit.LinuxCollector{Commands: localadapter.ManagedCommandRunner{Runner: runner}}
 	return map[string]scanner.Adapter{
 		"dns-inventory":               dns.DNSXAdapter{Runner: runner},
+		"dnssec-audit":                dnsauditadapter.DNSSECAdapter{},
+		"dns-zone-transfer":           dnsauditadapter.AXFRAdapter{},
 		"linux-inventory":             localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"container-inventory":         localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
 		"kubernetes-inventory":        localadapter.Adapter{Collector: localCollector, ToolStatus: manager},
@@ -538,13 +572,58 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 			}},
 			StartupUser: dependencies.PostgresStartupUser, StartupDatabase: dependencies.PostgresStartupDatabase,
 		},
-		"postgres-inventory": postgresadapter.InventoryAdapter{Credentials: dependencies.PostgresCredentials},
-		"mysql-capability":   mysqladapter.Adapter{},
-		"mongodb-capability": mongodbadapter.Adapter{},
-		"search-api-audit":   serviceapiadapter.Adapter{},
-		"docker-api-audit":   serviceapiadapter.Adapter{},
+		"postgres-inventory":   postgresadapter.InventoryAdapter{Credentials: dependencies.PostgresCredentials},
+		"mysql-capability":     mysqladapter.Adapter{},
+		"mongodb-capability":   mongodbadapter.Adapter{},
+		"search-api-audit":     serviceapiadapter.Adapter{},
+		"docker-api-audit":     serviceapiadapter.Adapter{},
 		"kubernetes-api-audit": serviceapiadapter.Adapter{},
 	}, nil
+}
+
+func applyDNSOptions(plan *scanner.Plan, selectors []string, rawAXFRZone string) error {
+	if plan == nil {
+		return errors.New("DNS options require a scan plan")
+	}
+	selectors, err := email.ValidateDKIMSelectors(selectors)
+	if err != nil {
+		return fmt.Errorf("DKIM selector options: %w", err)
+	}
+	zone := ""
+	if strings.TrimSpace(rawAXFRZone) != "" {
+		zone, err = dnsauditadapter.ValidateAXFRZone(rawAXFRZone)
+		if err != nil {
+			return fmt.Errorf("AXFR zone option: %w", err)
+		}
+	}
+	var hasEmail, hasAXFR bool
+	for _, task := range plan.Tasks {
+		hasEmail = hasEmail || task.ModuleID == "email-dns-audit"
+		hasAXFR = hasAXFR || task.ModuleID == "dns-zone-transfer"
+	}
+	if len(selectors) > 0 && !hasEmail {
+		return errors.New("--dkim-selector requires the email-dns-audit module")
+	}
+	if hasAXFR && zone == "" {
+		return errors.New("dns-zone-transfer requires exactly one --axfr-zone value")
+	}
+	if !hasAXFR && zone != "" {
+		return errors.New("--axfr-zone requires the explicitly selected dns-zone-transfer module")
+	}
+	for index := range plan.Tasks {
+		task := &plan.Tasks[index]
+		switch task.ModuleID {
+		case "email-dns-audit":
+			task.DKIMSelectors = append([]string(nil), selectors...)
+		case "dns-zone-transfer":
+			task.AXFRZone = zone
+			if err := task.AuthorizedScope.Authorize(scope.Request{Host: zone, Port: 53, Action: scope.ActionActive, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
+				task.InitialStatus = report.ExecutionDeniedScope
+				task.InitialReason = "AXFR zone is outside the authorized scope"
+			}
+		}
+	}
+	return nil
 }
 
 func configurePostgresRuntime(dependencies scanDependencies, user, database, passwordEnv string, loadPassword bool, lookup func(string) string) (scanDependencies, error) {
