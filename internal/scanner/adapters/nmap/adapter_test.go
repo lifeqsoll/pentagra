@@ -336,6 +336,11 @@ func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {
 	if !exposed || !running || !resolves {
 		t.Fatalf("expected EXPOSES, RUNS, RESOLVES_TO relations: %#v", result.Relations)
 	}
+	for _, evidence := range result.Evidence {
+		if strings.Contains(evidence.Content, "tcp/80") && strings.Count(evidence.Content, "version=") != 1 {
+			t.Fatalf("Nmap service version was duplicated in evidence: %q", evidence.Content)
+		}
+	}
 	serialized := report.Report{
 		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Targets: []string{"example.org"}},
 		Assets: result.Assets, Evidence: result.Evidence, Relations: result.Relations,

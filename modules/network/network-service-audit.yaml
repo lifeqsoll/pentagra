@@ -1,6 +1,6 @@
 id: network-service-audit
 version: 0.1.0
-description: Run scoped TCP connect and service/version checks plus a fixed SMB/SSH/RDP NSE metadata allowlist through Nmap XML output; no arbitrary scripts, OS detection, or host-discovery expansion.
+description: Run scoped Nmap TCP connect and service/version checks, fixed SMB/SSH/RDP NSE metadata checks, one unauthenticated FTP AUTH TLS capability check, and a bounded Redis PING follow-up on confirmed open selected ports; no arbitrary scripts, OS detection, or host-discovery expansion.
 status: implemented
 dependencies: []
 applicable_profiles: [network-service-audit]

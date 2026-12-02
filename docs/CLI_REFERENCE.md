@@ -91,7 +91,7 @@ penta scan --profile dns-server --target AUTHORIZED_NAMESERVER \
 
 The scope must include both the nameserver and zone, allow TCP/53, category `dns`, method `DNS_AXFR`, active scanning, and the nameserver's IP address. The DNSSEC check remains passive and is enabled by the `dns-server` and `mail-security` defaults.
 
-Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `standard` uses light Nmap service detection and fixed SMB/SSH NSE metadata checks. `deep` raises Nmap service-detection intensity, adds SMB/RDP NSE metadata checks, and includes additional pinned medium-severity Nuclei HEAD templates. Both active presets remain subject to the same scope, selected ports, rate, concurrency, and timeout limits. Nmap does not accept arbitrary scripts or enable OS detection or host-discovery expansion.
+Supported presets are `passive`, `standard`, and `deep`; the default is `standard`. `passive` excludes active modules. `standard` uses light Nmap service detection and fixed SMB/SSH NSE metadata checks. `deep` raises Nmap service-detection intensity, adds SMB/RDP NSE metadata checks, and includes additional pinned medium-severity Nuclei HEAD templates. For either active preset, confirmed open FTP endpoints receive one unauthenticated `AUTH TLS` capability check, while confirmed Redis endpoints receive one bounded `PING`. Both active presets remain subject to the same scope, selected ports, rate, concurrency, and timeout limits. Nmap does not accept arbitrary scripts or enable OS detection or host-discovery expansion.
 
 ### Execution path and adapter coverage
 

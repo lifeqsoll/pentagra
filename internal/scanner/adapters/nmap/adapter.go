@@ -34,6 +34,10 @@ type Adapter struct {
 const nmapScriptTimeout = "10s"
 const maxRedisResponseBytes = 256
 const maxRedisProbeTimeout = 5 * time.Second
+const maxFTPProbeTimeout = 5 * time.Second
+const maxFTPReplyLineBytes = 512
+const maxFTPReplyBytes = 2048
+const maxFTPMultilineLines = 8
 
 type redisProbeStatus string
 
@@ -44,6 +48,17 @@ const (
 	redisProbeIndeterminate redisProbeStatus = "indeterminate"
 	redisProbeSkippedTLS    redisProbeStatus = "skipped_tls"
 	redisProbeTimedOut      redisProbeStatus = "timed_out"
+)
+
+type ftpTLSStatus string
+
+const (
+	ftpTLSAvailable     ftpTLSStatus = "available"
+	ftpTLSUnavailable   ftpTLSStatus = "unavailable"
+	ftpTLSAuthRequired  ftpTLSStatus = "authentication_required"
+	ftpTLSIndeterminate ftpTLSStatus = "indeterminate"
+	ftpTLSSkippedTLS    ftpTLSStatus = "skipped_tls"
+	ftpTLSTimedOut      ftpTLSStatus = "timed_out"
 )
 
 const nmapStandardScripts = "smb-protocols,smb2-security-mode,ssh2-enum-algos"
@@ -108,6 +123,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		return result
 	}
 	collectRedisProbeResults(ctx, task, scopedHosts, &result)
+	collectFTPProbeResults(ctx, task, scopedHosts, &result)
 	if omitted > 0 {
 		appendNmapReason(&result, fmt.Sprintf("scanned %d explicitly scoped DNS addresses and omitted %d out-of-scope answers", len(targets), omitted))
 	}
@@ -260,6 +276,188 @@ func probeRedisPING(ctx context.Context, address string, port int, timeout time.
 		return redisProbeCommandDenied, nil
 	}
 	return redisProbeIndeterminate, nil
+}
+
+func collectFTPProbeResults(ctx context.Context, task scanner.Task, hosts []Host, result *scanner.ModuleResult) {
+	lastProbe := time.Time{}
+	for _, host := range hosts {
+		for _, port := range host.Ports {
+			if port.Port != task.Port || port.Protocol != "tcp" || port.State != "open" || !isFTPService(port) {
+				continue
+			}
+			if isTLSTunnel(port.Tunnel) {
+				addFTPProbeObservation(result, host.Address, port.Port, ftpTLSSkippedTLS)
+				markNmapPartial(result, fmt.Sprintf("FTP AUTH TLS check skipped for TLS-wrapped service %s:%d; the adapter does not send FTP commands inside TLS", host.Address, port.Port))
+				continue
+			}
+			if err := authorizeNmapHost(task, host.Address, max(1, task.HostsRequested)); err != nil {
+				markNmapPartial(result, "FTP protocol check skipped because the resolved address is no longer authorized")
+				continue
+			}
+			if !lastProbe.IsZero() {
+				if err := waitForNmapProbeRate(ctx, task.Rate); err != nil {
+					result.Status = report.ExecutionCancelled
+					appendNmapReason(result, "execution cancelled while pacing FTP protocol checks")
+					return
+				}
+			}
+			lastProbe = time.Now()
+			probeStatus, err := probeFTPAuthTLS(ctx, host.Address, port.Port, task.Timeout)
+			if err != nil {
+				if ctx.Err() != nil {
+					result.Status = report.ExecutionCancelled
+					appendNmapReason(result, "FTP protocol check cancelled")
+					return
+				}
+				var networkError net.Error
+				if errors.As(err, &networkError) && networkError.Timeout() {
+					probeStatus = ftpTLSTimedOut
+				} else {
+					probeStatus = ftpTLSIndeterminate
+				}
+				markNmapPartial(result, fmt.Sprintf("FTP AUTH TLS check failed for authorized endpoint %s:%d", host.Address, port.Port))
+			}
+			addFTPProbeObservation(result, host.Address, port.Port, probeStatus)
+		}
+	}
+}
+
+func isFTPService(port Port) bool {
+	service := strings.ToLower(strings.TrimSpace(port.Service))
+	if service == "ftp" || service == "ftps" {
+		return true
+	}
+	product := strings.ToLower(strings.TrimSpace(port.Product))
+	for _, signature := range []string{"ftpd", "ftp server", "proftpd", "vsftpd", "pure-ftpd", "wu-ftpd"} {
+		if strings.Contains(product, signature) {
+			return true
+		}
+	}
+	return false
+}
+
+func probeFTPAuthTLS(ctx context.Context, address string, port int, timeout time.Duration) (ftpTLSStatus, error) {
+	parsed, err := netip.ParseAddr(address)
+	if err != nil || port < 1 || port > 65535 {
+		return ftpTLSIndeterminate, fmt.Errorf("invalid FTP endpoint")
+	}
+	if ctx == nil {
+		return ftpTLSIndeterminate, fmt.Errorf("probe context is unavailable")
+	}
+	if timeout <= 0 || timeout > maxFTPProbeTimeout {
+		timeout = maxFTPProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	connection, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", net.JoinHostPort(parsed.Unmap().String(), strconv.Itoa(port)))
+	if err != nil {
+		return ftpTLSIndeterminate, err
+	}
+	defer connection.Close()
+	if deadline, ok := probeCtx.Deadline(); ok {
+		_ = connection.SetDeadline(deadline)
+	}
+	reader := bufio.NewReaderSize(connection, maxFTPReplyLineBytes)
+	greeting, err := readFTPReply(reader)
+	if err != nil {
+		return ftpTLSIndeterminate, err
+	}
+	if greeting == 120 {
+		greeting, err = readFTPReply(reader)
+		if err != nil {
+			return ftpTLSIndeterminate, err
+		}
+	}
+	if greeting != 220 {
+		return ftpTLSIndeterminate, fmt.Errorf("FTP greeting was not ready")
+	}
+	if _, err := io.WriteString(connection, "AUTH TLS\r\n"); err != nil {
+		return ftpTLSIndeterminate, err
+	}
+	response, err := readFTPReply(reader)
+	if err != nil {
+		return ftpTLSIndeterminate, err
+	}
+	switch response {
+	case 234:
+		return ftpTLSAvailable, nil
+	case 500, 502, 504:
+		return ftpTLSUnavailable, nil
+	case 530:
+		return ftpTLSAuthRequired, nil
+	default:
+		return ftpTLSIndeterminate, nil
+	}
+}
+
+func readFTPReply(reader *bufio.Reader) (int, error) {
+	code := ""
+	totalBytes := 0
+	for lineNumber := 0; lineNumber < maxFTPMultilineLines; lineNumber++ {
+		line, err := reader.ReadSlice('\n')
+		totalBytes += len(line)
+		if err != nil {
+			return 0, err
+		}
+		if len(line) > maxFTPReplyLineBytes || totalBytes > maxFTPReplyBytes || !strings.HasSuffix(string(line), "\r\n") || len(line) < 2 {
+			return 0, fmt.Errorf("FTP reply exceeded protocol limits")
+		}
+		if lineNumber == 0 {
+			if len(line) < 5 {
+				return 0, fmt.Errorf("FTP reply had an invalid response code")
+			}
+			code = string(line[:3])
+			parsed, err := strconv.Atoi(code)
+			if err != nil {
+				return 0, fmt.Errorf("FTP reply had an invalid response code")
+			}
+			if line[3] == ' ' || line[3] == '\r' {
+				return parsed, nil
+			}
+			if line[3] != '-' {
+				return 0, fmt.Errorf("FTP reply had an invalid multiline marker")
+			}
+			continue
+		}
+		if len(line) >= 5 && (strings.HasPrefix(string(line), code+" ") || strings.HasPrefix(string(line), code+"\r")) {
+			parsed, _ := strconv.Atoi(code)
+			return parsed, nil
+		}
+	}
+	return 0, fmt.Errorf("FTP multiline reply exceeded protocol limits")
+}
+
+func addFTPProbeObservation(result *scanner.ModuleResult, address string, port int, status ftpTLSStatus) {
+	hostID := stableID("asset", "host|"+address)
+	serviceID := stableID("service", fmt.Sprintf("%s|tcp|%d", address, port))
+	evidenceID := stableID("evidence", fmt.Sprintf("ftp-auth-tls|%s|%d|%s", address, port, status))
+	sourceTool := "penta-ftp-probe"
+	if status == ftpTLSSkippedTLS {
+		sourceTool = "nmap"
+	}
+	result.Evidence = append(result.Evidence, report.Evidence{
+		ID: evidenceID, Kind: "ftp_tls_probe", SourceTool: sourceTool,
+		Summary: fmt.Sprintf("FTP explicit TLS negotiation result for %s:%d", address, port),
+		Content: fmt.Sprintf("address=%s; port=%d; ftp_auth_tls=%s", address, port, status), CollectedAt: time.Now().UTC(),
+	})
+	if status != ftpTLSUnavailable {
+		return
+	}
+	findingID := stableID("ftp-finding", fmt.Sprintf("%s|%d|explicit-tls-unavailable", address, port))
+	result.Findings = append(result.Findings, report.Finding{
+		ID: findingID, Title: "FTP endpoint does not offer explicit TLS",
+		Description: fmt.Sprintf("The authorized FTP endpoint %s:%d refused the unauthenticated AUTH TLS command. FTP control and data sent through this endpoint may be exposed if clients use it without another protected channel; no credentials or file operations were attempted.", address, port),
+		Rationale:   "AUTH TLS is the FTP mechanism for upgrading the control connection to TLS. The endpoint rejected it, so clients cannot use explicit FTPS on this connection.",
+		Category:    "network_service_configuration", Severity: "medium", Asset: hostID, Service: serviceID,
+		EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-ftp-probe", Confidence: 0.98,
+		Impact:      "FTP credentials and content can be exposed when sent over an unencrypted control or data channel.",
+		Remediation: "Disable FTP or require clients to use a protected file-transfer service. If FTP is retained, configure explicit FTPS and require TLS before authentication and data transfer.",
+	})
+	result.Relations = append(result.Relations, report.Relation{
+		ID:     stableID("relation", fmt.Sprintf("%s|%s|%s", serviceID, report.RelationExposes, findingID)),
+		FromID: serviceID, ToID: findingID, Type: report.RelationExposes,
+		Source: "penta-ftp-probe", Confidence: 0.98, EvidenceIDs: []string{evidenceID},
+	})
 }
 
 func waitForNmapProbeRate(ctx context.Context, rate int) error {

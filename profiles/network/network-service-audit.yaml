@@ -1,6 +1,6 @@
 id: network-service-audit
 name: Network Service Audit
-description: Scoped TCP connect, service/version, and fixed SMB/SSH/RDP NSE metadata checks on explicitly authorized IP addresses and CIDRs using Nmap.
+description: Scoped Nmap TCP connect and service/version audit with fixed SMB/SSH/RDP metadata checks and bounded FTP AUTH TLS and Redis PING follow-ups on explicitly authorized selected ports.
 category: network
 status: implemented
 modules: [network-service-audit]
