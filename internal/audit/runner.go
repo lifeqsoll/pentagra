@@ -43,6 +43,7 @@ type LocalSnapshot struct {
 	Kernel              string                    `json:"kernel,omitempty"`
 	Architecture        string                    `json:"architecture,omitempty"`
 	Interfaces          []LocalInterface          `json:"interfaces,omitempty"`
+	Routes              []LocalRoute              `json:"routes,omitempty"`
 	Listeners           []LocalListener           `json:"listeners,omitempty"`
 	Processes           []LocalProcess            `json:"processes,omitempty"`
 	Services            []LocalService            `json:"services,omitempty"`
@@ -65,6 +66,15 @@ type LocalSourceStatus struct {
 type LocalInterface struct {
 	Name      string   `json:"name"`
 	Addresses []string `json:"addresses,omitempty"`
+}
+
+type LocalRoute struct {
+	Family       string `json:"family"`
+	Destination  string `json:"destination"`
+	SourcePrefix string `json:"source_prefix,omitempty"`
+	Gateway      string `json:"gateway,omitempty"`
+	Interface    string `json:"interface"`
+	Metric       uint32 `json:"metric"`
 }
 
 type LocalListener struct {

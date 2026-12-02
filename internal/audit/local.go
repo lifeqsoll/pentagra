@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -79,6 +80,9 @@ func (c LinuxCollector) CollectModule(ctx context.Context, moduleID string) (Loc
 		if err := collectLocalOSMetadata(ctx, c.FS, &snapshot); err != nil {
 			return LocalSnapshot{}, err
 		}
+		if err := collectLocalRoutes(ctx, c.FS, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
 		if err := collectLinuxModuleSources(ctx, c.FS, c.Commands, c.Home, &snapshot, localExtendedOptions{
 			processes: true, systemd: true, firewalls: true, kubernetes: true,
 			configs: localConfigPathsList(c.FS), postgres: true,
@@ -95,6 +99,9 @@ func (c LinuxCollector) CollectModule(ctx context.Context, moduleID string) (Loc
 		}
 	case "network-inventory":
 		if err := c.collectLocalInterfaces(ctx, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+		if err := collectLocalRoutes(ctx, c.FS, &snapshot); err != nil {
 			return LocalSnapshot{}, err
 		}
 		if err := c.collectLocalListeners(ctx, &snapshot); err != nil {
@@ -174,6 +181,11 @@ func (c LinuxCollector) CollectProfile(ctx context.Context, profile string) (Loc
 			return LocalSnapshot{}, err
 		}
 	}
+	if fullInventory || networkInventory {
+		if err := collectLocalRoutes(ctx, c.FS, &snapshot); err != nil {
+			return LocalSnapshot{}, err
+		}
+	}
 	if fullInventory || networkInventory || listenerInventory {
 		if err := c.collectLocalListeners(ctx, &snapshot); err != nil {
 			return LocalSnapshot{}, err
@@ -192,7 +204,7 @@ func (c LinuxCollector) CollectProfile(ctx context.Context, profile string) (Loc
 func newLocalSnapshot() LocalSnapshot {
 	return LocalSnapshot{
 		OS:         nil,
-		Interfaces: []LocalInterface{}, Listeners: []LocalListener{}, Processes: []LocalProcess{},
+		Interfaces: []LocalInterface{}, Routes: []LocalRoute{}, Listeners: []LocalListener{}, Processes: []LocalProcess{},
 		Services: []LocalService{}, Firewalls: []FirewallState{}, Containers: []LocalContainer{},
 		Configs: []LocalConfig{}, Postgres: []LocalPostgresCheck{}, Sources: []LocalSourceStatus{}, Limitations: []string{},
 	}
@@ -271,6 +283,220 @@ func (c LinuxCollector) collectLocalListeners(ctx context.Context, snapshot *Loc
 	}
 	snapshot.Listeners = uniqueLocalListeners(snapshot.Listeners)
 	return nil
+}
+
+func collectLocalRoutes(ctx context.Context, source fs.FS, snapshot *LocalSnapshot) error {
+	tables := []struct {
+		path   string
+		source string
+		parse  func([]byte) ([]LocalRoute, bool)
+	}{
+		{path: "proc/net/route", source: "routes/ipv4", parse: parseProcIPv4Routes},
+		{path: "proc/net/ipv6_route", source: "routes/ipv6", parse: parseProcIPv6Routes},
+	}
+	partialSources := 0
+	for index, table := range tables {
+		if err := ctx.Err(); err != nil {
+			for _, pending := range tables[index:] {
+				localSourceStatus(snapshot, pending.source, "failed", "route collection was cancelled.")
+			}
+			return err
+		}
+		data, err := readBounded(source, table.path, maxProcTableBytes)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				localSourceStatus(snapshot, table.source, "skipped", "route table was unavailable.")
+			} else {
+				localSourceStatus(snapshot, table.source, "partial", "route table could not be read within the configured limits.")
+			}
+			partialSources++
+			continue
+		}
+		routes, partial := table.parse(data)
+		remaining := maxLocalRecords - len(snapshot.Routes)
+		if len(routes) > remaining {
+			routes = routes[:max(0, remaining)]
+			partial = true
+		}
+		snapshot.Routes = append(snapshot.Routes, routes...)
+		if partial {
+			localSourceStatus(snapshot, table.source, "partial", "Some route entries were malformed or the record limit was reached.")
+			partialSources++
+		} else {
+			localSourceStatus(snapshot, table.source, "completed", "")
+		}
+	}
+	snapshot.Routes = uniqueLocalRoutes(snapshot.Routes)
+	if partialSources > 0 {
+		snapshot.Limitations = append(snapshot.Limitations, "One or more local route tables were incomplete or unavailable.")
+	}
+	return nil
+}
+
+func parseProcIPv4Routes(data []byte) ([]LocalRoute, bool) {
+	routes := make([]LocalRoute, 0)
+	partial := false
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 || strings.EqualFold(fields[0], "Iface") {
+			continue
+		}
+		if len(routes) >= maxLocalRecords {
+			partial = true
+			break
+		}
+		if len(fields) < 8 || fields[0] == "" {
+			partial = true
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[3], 16, 16)
+		if err != nil {
+			partial = true
+			continue
+		}
+		if flags&0x1 == 0 {
+			continue
+		}
+		destination, ok := parseProcIPv4Address(fields[1])
+		if !ok {
+			partial = true
+			continue
+		}
+		gateway, ok := parseProcIPv4Address(fields[2])
+		if !ok {
+			partial = true
+			continue
+		}
+		mask, ok := parseProcIPv4Address(fields[7])
+		if !ok {
+			partial = true
+			continue
+		}
+		maskBytes := mask.As4()
+		prefixLength, bits := net.IPMask(maskBytes[:]).Size()
+		if bits != 32 {
+			partial = true
+			continue
+		}
+		metric, err := strconv.ParseUint(fields[6], 10, 32)
+		if err != nil {
+			partial = true
+			continue
+		}
+		route := LocalRoute{
+			Family: "ipv4", Destination: netip.PrefixFrom(destination, prefixLength).Masked().String(),
+			Interface: boundedLocalValue(fields[0], 64), Metric: uint32(metric),
+		}
+		if !gateway.IsUnspecified() {
+			route.Gateway = gateway.String()
+		}
+		routes = append(routes, route)
+	}
+	sort.Slice(routes, func(i, j int) bool { return localRouteSortKey(routes[i]) < localRouteSortKey(routes[j]) })
+	return routes, partial
+}
+
+func parseProcIPv6Routes(data []byte) ([]LocalRoute, bool) {
+	routes := make([]LocalRoute, 0)
+	partial := false
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) == 0 {
+			continue
+		}
+		if len(routes) >= maxLocalRecords {
+			partial = true
+			break
+		}
+		if len(fields) < 10 {
+			partial = true
+			continue
+		}
+		flags, err := strconv.ParseUint(fields[8], 16, 32)
+		if err != nil {
+			partial = true
+			continue
+		}
+		if flags&0x1 == 0 {
+			continue
+		}
+		destination, ok := parseProcIPv6Address(fields[0])
+		if !ok {
+			partial = true
+			continue
+		}
+		prefixLength, err := strconv.ParseUint(fields[1], 16, 8)
+		if err != nil || prefixLength > 128 {
+			partial = true
+			continue
+		}
+		source, ok := parseProcIPv6Address(fields[2])
+		if !ok {
+			partial = true
+			continue
+		}
+		sourcePrefixLength, err := strconv.ParseUint(fields[3], 16, 8)
+		if err != nil || sourcePrefixLength > 128 {
+			partial = true
+			continue
+		}
+		gateway, ok := parseProcIPv6Address(fields[4])
+		if !ok {
+			partial = true
+			continue
+		}
+		metric, err := strconv.ParseUint(fields[5], 16, 32)
+		if err != nil || fields[9] == "" {
+			partial = true
+			continue
+		}
+		route := LocalRoute{
+			Family: "ipv6", Destination: netip.PrefixFrom(destination, int(prefixLength)).Masked().String(),
+			Interface: boundedLocalValue(fields[9], 64), Metric: uint32(metric),
+		}
+		if sourcePrefixLength > 0 {
+			route.SourcePrefix = netip.PrefixFrom(source, int(sourcePrefixLength)).Masked().String()
+		}
+		if !gateway.IsUnspecified() {
+			route.Gateway = gateway.String()
+		}
+		routes = append(routes, route)
+	}
+	sort.Slice(routes, func(i, j int) bool { return localRouteSortKey(routes[i]) < localRouteSortKey(routes[j]) })
+	return routes, partial
+}
+
+func parseProcIPv4Address(encoded string) (netip.Addr, bool) {
+	data, err := hex.DecodeString(encoded)
+	if err != nil || len(data) != 4 {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{data[3], data[2], data[1], data[0]}), true
+}
+
+func parseProcIPv6Address(encoded string) (netip.Addr, bool) {
+	data, err := hex.DecodeString(encoded)
+	if err != nil || len(data) != 16 {
+		return netip.Addr{}, false
+	}
+	var address [16]byte
+	copy(address[:], data)
+	return netip.AddrFrom16(address), true
+}
+
+func uniqueLocalRoutes(input []LocalRoute) []LocalRoute {
+	sort.Slice(input, func(i, j int) bool { return localRouteSortKey(input[i]) < localRouteSortKey(input[j]) })
+	result := input[:0]
+	for _, route := range input {
+		if len(result) == 0 || result[len(result)-1] != route {
+			result = append(result, route)
+		}
+	}
+	return result
+}
+
+func localRouteSortKey(route LocalRoute) string {
+	return strings.Join([]string{route.Family, route.Destination, route.SourcePrefix, route.Gateway, route.Interface, strconv.FormatUint(uint64(route.Metric), 10)}, "\x00")
 }
 
 func parseOSRelease(data []byte) map[string]string {

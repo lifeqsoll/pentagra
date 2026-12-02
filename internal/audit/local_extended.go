@@ -967,8 +967,47 @@ func localStatNoSymlinkPath(source fs.FS, clean string) (fs.FileInfo, error) {
 				return nil, fs.ErrPermission
 			}
 		}
+	} else if err := rejectLocalSymlinkComponents(source, clean); err != nil {
+		return nil, err
 	}
 	return fs.Stat(source, clean)
+}
+
+func rejectLocalSymlinkComponents(source fs.FS, clean string) error {
+	parts := strings.Split(clean, "/")
+	parent := "."
+	for index, part := range parts {
+		entries, err := fs.ReadDir(source, parent)
+		if err != nil {
+			return err
+		}
+		found := false
+		for _, entry := range entries {
+			if entry.Name() != part {
+				continue
+			}
+			found = true
+			if entry.Type()&os.ModeSymlink != 0 {
+				return fs.ErrPermission
+			}
+			info, err := entry.Info()
+			if err != nil {
+				return err
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fs.ErrPermission
+			}
+			if index < len(parts)-1 && !info.IsDir() {
+				return fs.ErrNotExist
+			}
+			break
+		}
+		if !found {
+			return fs.ErrNotExist
+		}
+		parent = strings.Join(parts[:index+1], "/")
+	}
+	return nil
 }
 
 func localModeString(mode fs.FileMode) string { return fmt.Sprintf("%04o", mode.Perm()) }
@@ -1051,16 +1090,14 @@ func collectPostgresLocal(ctx context.Context, source fs.FS, home string, snapsh
 	}
 	dataDirs, partial := discoverPostgresDataDirs(source)
 	for _, dataDir := range dataDirs {
-		checkPostgresPath(source, snapshot, dataDir, "data_directory", true)
-		checkPostgresPath(source, snapshot, dataDir+"/server.key", "server_key", false)
+		partial = checkPostgresPath(source, snapshot, dataDir, "data_directory", true) || partial
+		partial = checkPostgresPath(source, snapshot, dataDir+"/server.key", "server_key", false) || partial
 		for _, child := range []string{"pg_wal", "pg_xlog"} {
-			checkPostgresPath(source, snapshot, dataDir+"/"+child, "wal_directory", true)
+			partial = checkPostgresPath(source, snapshot, dataDir+"/"+child, "wal_directory", true) || partial
 		}
 	}
 	for _, path := range []string{"var/backups/postgresql", "var/lib/postgresql/backups", "var/lib/pgsql/backups", "var/lib/postgres/backups"} {
-		if _, err := fs.Stat(source, path); err == nil {
-			checkPostgresPath(source, snapshot, path, "backup_directory", true)
-		}
+		partial = checkPostgresPath(source, snapshot, path, "backup_directory", true) || partial
 	}
 	for _, config := range snapshot.Configs {
 		if !strings.HasSuffix(config.Path, "postgresql.conf") && !strings.HasSuffix(config.Path, "pg_hba.conf") && config.Path != "etc/pgsql/postgresql.conf" {
@@ -1119,22 +1156,35 @@ func collectPostgresLocal(ctx context.Context, source fs.FS, home string, snapsh
 func discoverPostgresDataDirs(source fs.FS) ([]string, bool) {
 	result := make([]string, 0)
 	partial := false
-	if entries, err := fs.ReadDir(source, "var/lib/postgresql"); err == nil {
-		for _, entry := range entries {
-			if entry.IsDir() && localMajorVersionRE.MatchString(entry.Name()) {
-				path := "var/lib/postgresql/" + entry.Name() + "/main"
-				if info, err := fs.Stat(source, path); err == nil && info.IsDir() {
-					result = append(result, path)
-				} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if root, err := localStatNoSymlinkPath(source, "var/lib/postgresql"); err == nil && root.IsDir() {
+		entries, readErr := fs.ReadDir(source, "var/lib/postgresql")
+		if readErr != nil {
+			partial = true
+		} else {
+			for _, entry := range entries {
+				if entry.Type()&os.ModeSymlink != 0 {
 					partial = true
+					continue
+				}
+				if entry.IsDir() && localMajorVersionRE.MatchString(entry.Name()) {
+					path := "var/lib/postgresql/" + entry.Name() + "/main"
+					if info, err := localStatNoSymlinkPath(source, path); err == nil && info.IsDir() {
+						result = append(result, path)
+					} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+						partial = true
+					}
 				}
 			}
 		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	} else if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			partial = true
+		}
+	} else if !root.IsDir() {
 		partial = true
 	}
 	for _, path := range []string{"var/lib/pgsql/data", "var/lib/postgres/data"} {
-		if info, err := fs.Stat(source, path); err == nil && info.IsDir() {
+		if info, err := localStatNoSymlinkPath(source, path); err == nil && info.IsDir() {
 			result = append(result, path)
 		} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 			partial = true
@@ -1144,10 +1194,10 @@ func discoverPostgresDataDirs(source fs.FS) ([]string, bool) {
 	return result, partial
 }
 
-func checkPostgresPath(source fs.FS, snapshot *LocalSnapshot, path, kind string, directory bool) {
-	info, err := fs.Stat(source, path)
+func checkPostgresPath(source fs.FS, snapshot *LocalSnapshot, path, kind string, directory bool) bool {
+	info, err := localStatNoSymlinkPath(source, path)
 	if err != nil {
-		return
+		return !errors.Is(err, fs.ErrNotExist)
 	}
 	mode := info.Mode().Perm()
 	check := LocalPostgresCheck{Path: path, Mode: localModeString(info.Mode()), Status: "ok"}
@@ -1178,6 +1228,7 @@ func checkPostgresPath(source fs.FS, snapshot *LocalSnapshot, path, kind string,
 		check.Reason = "expected directory path is not a directory"
 	}
 	snapshot.Postgres = append(snapshot.Postgres, check)
+	return false
 }
 
 func localHomePath(home, leaf string) string {

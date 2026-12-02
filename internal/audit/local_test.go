@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -20,6 +21,8 @@ func TestLinuxCollectorReadsOnlyAllowlistedMetadata(t *testing.T) {
 		"proc/net/tcp6":             {Data: []byte("sl local_address rem_address st tx_queue\n0: 00000000000000000000000000000000:01BB 00000000000000000000000000000000:0000 0A 0:0\n")},
 		"proc/net/udp":              {Data: []byte("sl local_address rem_address st tx_queue\n0: 00000000:0035 00000000:0000 07 0:0\n")},
 		"proc/net/udp6":             {Data: []byte("sl local_address rem_address st tx_queue\n")},
+		"proc/net/route":            {Data: []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\neth0 00000000 0102A8C0 0003 0 0 100 00000000 0 0 0\n")},
+		"proc/net/ipv6_route":       {Data: []byte("20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000001 0000000a 00000000 00000000 00000001 eth0\n")},
 		"etc/not-allowlisted":       {Data: []byte("secret file")},
 	}
 	collector := LinuxCollector{
@@ -49,6 +52,33 @@ func TestLinuxCollectorReadsOnlyAllowlistedMetadata(t *testing.T) {
 	}
 	if snapshot.Listeners[0].Port == 0 {
 		t.Fatalf("listener port was not parsed: %#v", snapshot.Listeners)
+	}
+	if len(snapshot.Routes) != 2 {
+		t.Fatalf("routes = %#v, want IPv4 and IPv6 routes", snapshot.Routes)
+	}
+	if snapshot.Routes[0].Family != "ipv4" || snapshot.Routes[0].Destination != "0.0.0.0/0" || snapshot.Routes[0].Gateway != "192.168.2.1" || snapshot.Routes[0].Interface != "eth0" || snapshot.Routes[0].Metric != 100 {
+		t.Fatalf("IPv4 route = %#v", snapshot.Routes[0])
+	}
+	if snapshot.Routes[1].Family != "ipv6" || snapshot.Routes[1].Destination != "2001:db8::/64" || snapshot.Routes[1].Gateway != "::1" || snapshot.Routes[1].Interface != "eth0" || snapshot.Routes[1].Metric != 10 {
+		t.Fatalf("IPv6 route = %#v", snapshot.Routes[1])
+	}
+}
+
+func TestProcRouteParsersSkipDownRoutesAndReportMalformedRows(t *testing.T) {
+	ipv4 := "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n" +
+		"eth0 0002A8C0 00000000 0001 0 0 10 00FFFFFF 0 0 0\n" +
+		"eth1 00000000 0102A8C0 0000 0 0 20 00000000 0 0 0\n" +
+		"malformed route\n"
+	v4Routes, v4Partial := parseProcIPv4Routes([]byte(ipv4))
+	if !v4Partial || len(v4Routes) != 1 || v4Routes[0].Destination != "192.168.2.0/24" || v4Routes[0].Gateway != "" || v4Routes[0].Metric != 10 {
+		t.Fatalf("IPv4 routes = %#v, partial=%t", v4Routes, v4Partial)
+	}
+	ipv6 := "20010db8000000000000000000000000 40 00000000000000000000000000000000 00 00000000000000000000000000000000 00000001 00000000 00000000 00000000 eth1\n" +
+		"20010db8000000000000000000000000 40 20010db8000000000000000000000001 40 00000000000000000000000000000000 0000000a 00000000 00000000 00000001 eth0\n" +
+		"malformed route row\n"
+	v6Routes, v6Partial := parseProcIPv6Routes([]byte(ipv6))
+	if !v6Partial || len(v6Routes) != 1 || v6Routes[0].Destination != "2001:db8::/64" || v6Routes[0].SourcePrefix != "2001:db8::/64" || v6Routes[0].Interface != "eth0" || v6Routes[0].Metric != 10 {
+		t.Fatalf("IPv6 routes = %#v, partial=%t", v6Routes, v6Partial)
 	}
 }
 
@@ -108,10 +138,10 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 		module  string
 		allowed map[string]bool
 	}{
-		{module: "linux-inventory", allowed: map[string]bool{"os-release": true, "kernel": true, "processes": true, "systemd": true, "service-configs": true, "postgres/local-permissions": true, "postgres/secret-indicators": true, "orchestration/kubernetes": true}},
+		{module: "linux-inventory", allowed: map[string]bool{"os-release": true, "kernel": true, "processes": true, "systemd": true, "service-configs": true, "postgres/local-permissions": true, "postgres/secret-indicators": true, "orchestration/kubernetes": true, "routes/ipv4": true, "routes/ipv6": true}},
 		{module: "container-inventory", allowed: map[string]bool{"containers/docker": true, "containers/podman": true}},
 		{module: "kubernetes-inventory", allowed: map[string]bool{"orchestration/kubernetes-manifests": true}},
-		{module: "network-inventory", allowed: map[string]bool{"interfaces": true, "listeners": true}},
+		{module: "network-inventory", allowed: map[string]bool{"interfaces": true, "listeners": true, "routes/ipv4": true, "routes/ipv6": true}},
 		{module: "proxy-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},
 		{module: "vpn-inventory", allowed: map[string]bool{"processes": true, "systemd": true, "service-configs": true}},
 		{module: "core-inventory", allowed: map[string]bool{"listeners": true}},
@@ -124,6 +154,8 @@ func TestLinuxCollectorModuleCollectionUsesOnlyDeclaredSources(t *testing.T) {
 				"proc/net/tcp6":                         {Data: []byte("sl local_address rem_address st tx_queue\n")},
 				"proc/net/udp":                          {Data: []byte("sl local_address rem_address st tx_queue\n")},
 				"proc/net/udp6":                         {Data: []byte("sl local_address rem_address st tx_queue\n")},
+				"proc/net/route":                        {Data: []byte("Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n")},
+				"proc/net/ipv6_route":                   {Data: []byte{}},
 				"proc/101/comm":                         {Data: []byte("xray\n")},
 				"proc/101/cmdline":                      {Data: []byte("/usr/bin/xray\x00run\x00--token=local-secret\x00")},
 				"etc/nginx/nginx.conf":                  {Data: []byte("server_tokens on;\n# token=proxy-secret\n")},
@@ -626,6 +658,87 @@ func TestLocalConfigAllowlistAndPostgresPermissionAndSecretIndicators(t *testing
 	}
 	if !strings.Contains(encoded, "0644") || !strings.Contains(encoded, "PGPASSWORD") {
 		t.Fatalf("permission and environment-secret indicators were not recorded: %s", encoded)
+	}
+}
+
+func TestLocalConfigRejectsSymlinkAndOversizedAllowlistedFiles(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		files fstest.MapFS
+	}{
+		{name: "symlink", files: fstest.MapFS{
+			"etc/nginx/nginx.conf": &fstest.MapFile{Data: []byte("server_tokens on;\n"), Mode: fs.ModeSymlink},
+		}},
+		{name: "oversized", files: fstest.MapFS{
+			"etc/nginx/nginx.conf": &fstest.MapFile{Data: bytes.Repeat([]byte("server_tokens on;\n"), int(maxLocalConfigBytes/18)+1)},
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			snapshot := newLocalSnapshot()
+			if err := collectAllowlistedConfigPaths(context.Background(), test.files, &snapshot, []string{"etc/nginx/nginx.conf"}); err != nil {
+				t.Fatalf("collectAllowlistedConfigPaths(): %v", err)
+			}
+			if len(snapshot.Configs) != 0 {
+				t.Fatalf("unsafe or oversized config was retained: %#v", snapshot.Configs)
+			}
+			status, ok := localStatus(snapshot.Sources, "service-configs")
+			if !ok || status.Status != "partial" || status.Reason == "" {
+				t.Fatalf("service-config status = %#v, found=%t; want explicit partial", status, ok)
+			}
+		})
+	}
+}
+
+func TestPostgresLocalPermissionSourceReportsUnreadableKnownPath(t *testing.T) {
+	source := deniedLocalFS{
+		base: fstest.MapFS{
+			"var/lib/postgresql/16/main":            &fstest.MapFile{Mode: fs.ModeDir | 0o700},
+			"var/lib/postgresql/16/main/PG_VERSION": &fstest.MapFile{Data: []byte("16\n")},
+			"var/lib/postgresql/16/main/pg_wal":     &fstest.MapFile{Mode: fs.ModeDir | 0o700},
+		},
+		denied: "var/lib/postgresql/16/main/pg_wal",
+	}
+	snapshot := newLocalSnapshot()
+	collectPostgresLocal(context.Background(), source, "/home/test", &snapshot)
+	status, ok := localStatus(snapshot.Sources, "postgres/local-permissions")
+	if !ok || status.Status != "partial" || status.Reason == "" {
+		t.Fatalf("PostgreSQL local permission status = %#v, found=%t; want partial", status, ok)
+	}
+}
+
+func TestPostgresLocalDoesNotFollowPasswordFileSymlink(t *testing.T) {
+	source := fstest.MapFS{
+		"home/test/.pgpass": &fstest.MapFile{Data: []byte("db:5432:*:user:must-not-read"), Mode: fs.ModeSymlink},
+	}
+	snapshot := newLocalSnapshot()
+	collectPostgresLocal(context.Background(), source, "/home/test", &snapshot)
+	for _, check := range snapshot.Postgres {
+		if check.Path == "~/.pgpass" {
+			t.Fatalf("symlinked password file was recorded as a regular file: %#v", check)
+		}
+	}
+	status, ok := localStatus(snapshot.Sources, "postgres/secret-indicators")
+	if !ok || status.Status != "partial" {
+		t.Fatalf("secret indicator status = %#v, found=%t; want partial for symlink", status, ok)
+	}
+}
+
+func TestPostgresLocalDoesNotFollowDataDirectorySymlink(t *testing.T) {
+	source := fstest.MapFS{
+		"var/lib/postgresql/16/main": &fstest.MapFile{Data: []byte("../../../../outside"), Mode: fs.ModeSymlink},
+		"outside/PG_VERSION":         &fstest.MapFile{Data: []byte("16\n")},
+		"outside/server.key":         &fstest.MapFile{Data: []byte("private-key-data"), Mode: 0o644},
+	}
+	snapshot := newLocalSnapshot()
+	collectPostgresLocal(context.Background(), source, "/home/test", &snapshot)
+	for _, check := range snapshot.Postgres {
+		if strings.Contains(check.Path, "var/lib/postgresql/16/main") {
+			t.Fatalf("symlinked PostgreSQL data path was inspected: %#v", check)
+		}
+	}
+	status, ok := localStatus(snapshot.Sources, "postgres/local-permissions")
+	if !ok || status.Status != "partial" {
+		t.Fatalf("PostgreSQL local permission status = %#v, found=%t; want partial for symlink", status, ok)
 	}
 }
 

@@ -1,6 +1,6 @@
 id: linux-inventory
 version: 0.1.0
-description: Read allowlisted local OS and kernel metadata, process arguments with secret redaction, systemd and firewall status, and fixed service configurations.
+description: Read allowlisted local OS, kernel, interfaces, IPv4/IPv6 routes, processes with secret-redacted arguments, systemd and firewall status, fixed service configurations, and PostgreSQL path/secret metadata.
 status: implemented
 dependencies: []
 applicable_profiles: [linux-vps, internal-network, vpn, proxy-infrastructure, proxy-vpn]

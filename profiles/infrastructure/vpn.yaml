@@ -1,6 +1,6 @@
 id: vpn
 name: VPN
-description: Local listener inventory with low-confidence VPN port indicators only; no panel or product identification.
+description: Read-only local Linux inventory with low-confidence VPN port indicators; an open UDP port alone does not identify a VPN product or panel.
 category: network
 status: implemented
 modules: [linux-inventory, network-inventory, vpn-inventory]

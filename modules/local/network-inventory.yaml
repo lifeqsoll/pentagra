@@ -1,6 +1,6 @@
 id: network-inventory
 version: 0.1.0
-description: Read local interface addresses and listener protocol/ports with per-source status; do not infer process ownership without socket-to-process evidence.
+description: Read local interface addresses, IPv4/IPv6 routing tables, and listener protocol/ports with independent source status; do not infer process ownership without socket-to-process evidence.
 status: implemented
 dependencies: [linux-inventory]
 applicable_profiles: [linux-vps, internal-network, vpn, proxy-infrastructure, proxy-vpn]

@@ -257,6 +257,22 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 			result.Relations = append(result.Relations, localRelation(hostID, interfaceID, report.RelationConnectsTo, source, evidenceID, 0.99))
 		}
 	}
+	for _, route := range snapshot.Routes {
+		routeID := stableID("local-route", route.Family, route.Destination, route.SourcePrefix, route.Gateway, route.Interface, strconv.FormatUint(uint64(route.Metric), 10))
+		description := route.Family + " route via interface " + security.Redact(route.Interface)
+		if route.Gateway != "" {
+			description += " through " + security.Redact(route.Gateway)
+		}
+		result.Assets = append(result.Assets, report.Asset{
+			ID: routeID, Type: "network_route", Name: security.Redact(route.Destination), Description: description,
+			Source: source, Confidence: 0.95, EvidenceIDs: []string{evidenceID},
+			Metadata: map[string]any{
+				"family": route.Family, "destination": security.Redact(route.Destination), "gateway": security.Redact(route.Gateway),
+				"source_prefix": security.Redact(route.SourcePrefix), "interface": security.Redact(route.Interface), "metric": route.Metric,
+			},
+		})
+		result.Relations = append(result.Relations, localRelation(hostID, routeID, report.RelationRoutesTo, source, evidenceID, 0.95))
+	}
 	for _, listener := range snapshot.Listeners {
 		serviceID := stableID("local-listener", listener.Protocol, strconv.Itoa(listener.Port))
 		host.Services = append(host.Services, report.Service{

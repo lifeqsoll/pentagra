@@ -20,6 +20,7 @@ import (
 func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 	collector := &snapshotCollector{snapshot: audit.LocalSnapshot{
 		OS: map[string]string{"ID": "example"}, Kernel: "6.1-test",
+		Routes:     []audit.LocalRoute{{Family: "ipv4", Destination: "0.0.0.0/0", Gateway: "192.0.2.1", Interface: "eth0", Metric: 100}},
 		Processes:  []audit.LocalProcess{{PID: 42, Name: "xray", Binary: "/usr/bin/xray", Arguments: []string{"xray", "--token=top-secret", "123e4567-e89b-12d3-a456-426614174000"}}},
 		Services:   []audit.LocalService{{Name: "xray.service", Active: "active", State: "running"}},
 		Containers: []audit.LocalContainer{{Runtime: "docker", ID: "container-1", Name: "api", State: "running", Mounts: []audit.LocalContainerMount{{Sensitive: true, ReadWrite: true}}}},
@@ -63,7 +64,20 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 	if gotProcessID == "" {
 		t.Fatalf("process asset missing from %#v", result.Assets)
 	}
+	var routeID string
+	for _, asset := range result.Assets {
+		if asset.Type == "network_route" {
+			routeID = asset.ID
+			if asset.Source == "" || asset.Confidence <= 0 || asset.Metadata["destination"] != "0.0.0.0/0" {
+				t.Errorf("route asset provenance/metadata = %#v", asset)
+			}
+		}
+	}
+	if routeID == "" {
+		t.Fatalf("route asset missing from %#v", result.Assets)
+	}
 	foundRunRelation := false
+	foundRouteRelation := false
 	for _, relation := range result.Relations {
 		if relation.ToID == gotProcessID && relation.Type == report.RelationRuns {
 			foundRunRelation = true
@@ -71,9 +85,25 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 				t.Errorf("RUNS relation provenance = %#v", relation)
 			}
 		}
+		if relation.ToID == routeID && relation.Type == report.RelationRoutesTo {
+			foundRouteRelation = true
+			if len(relation.EvidenceIDs) != 1 || relation.Source == "" || relation.Confidence <= 0 {
+				t.Errorf("ROUTES_TO relation provenance = %#v", relation)
+			}
+		}
 	}
 	if !foundRunRelation {
 		t.Fatalf("host-to-process RUNS relation missing: %#v", result.Relations)
+	}
+	if !foundRouteRelation {
+		t.Fatalf("host-to-route ROUTES_TO relation missing: %#v", result.Relations)
+	}
+	serialized := report.Report{
+		GeneratedAt: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC), Scope: report.AuditScope{Targets: []string{"local"}},
+		Assets: result.Assets, Findings: result.Findings, Evidence: result.Evidence, Relations: result.Relations,
+	}
+	if err := report.WriteJSON(new(strings.Builder), serialized); err != nil {
+		t.Fatalf("local route graph failed report validation: %v", err)
 	}
 	if collector.moduleID != "linux-inventory" {
 		t.Fatalf("collector module = %q", collector.moduleID)

@@ -1,6 +1,6 @@
 id: internal-network
 name: Internal Network
-description: Local interface and listener inventory only; does not probe or expand any network ranges.
+description: Read-only local Linux interface, IPv4/IPv6 route, and listener inventory; does not probe or expand any network ranges.
 category: network
 status: implemented
 modules: [linux-inventory, network-inventory]

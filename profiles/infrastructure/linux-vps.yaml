@@ -1,6 +1,6 @@
 id: linux-vps
 name: Linux VPS
-description: Local read-only Linux inventory of OS, kernel, interfaces, listeners, processes, services, firewall state, Docker/Podman security settings, and allowlisted service and PostgreSQL configuration metadata with secret redaction.
+description: Local read-only Linux inventory of OS, kernel, interfaces, routes, listeners, processes, services, firewall state, Docker/Podman security settings, and allowlisted service and PostgreSQL configuration metadata with secret redaction.
 category: infrastructure
 status: implemented
 modules: [linux-inventory, network-inventory, container-inventory, kubernetes-inventory]
