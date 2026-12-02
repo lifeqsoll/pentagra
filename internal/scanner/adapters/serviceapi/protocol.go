@@ -24,6 +24,7 @@ const (
 var (
 	serviceVersionPattern   = regexp.MustCompile(`^v?[0-9]{1,4}\.[0-9]{1,4}(?:\.[0-9]{1,4})?(?:[-+][A-Za-z0-9.-]{1,64})?$`)
 	dockerAPIVersionPattern = regexp.MustCompile(`^1\.[0-9]{1,3}$`)
+	dockerListPathPattern   = regexp.MustCompile(`^/v1\.[0-9]{1,3}/containers/json$`)
 	kubeNamespacePattern    = regexp.MustCompile(`^[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?$`)
 )
 
@@ -35,7 +36,7 @@ type parsedMetadata struct {
 	ItemCount  *int
 }
 
-func parsePayload(module string, body []byte) (parsedMetadata, error) {
+func parsePayload(module, endpointPath string, body []byte) (parsedMetadata, error) {
 	if len(body) == 0 || len(body) > maxAPIResponse {
 		return parsedMetadata{}, errors.New("API response body is empty or exceeds the configured size limit")
 	}
@@ -44,11 +45,28 @@ func parsePayload(module string, body []byte) (parsedMetadata, error) {
 	}
 	switch module {
 	case searchModule:
+		if endpointPath != "/" {
+			return parsedMetadata{}, errors.New("search API response came from an unexpected endpoint")
+		}
 		return parseSearchRoot(body)
 	case dockerModule:
-		return parseDockerPayload(body)
+		switch {
+		case endpointPath == dockerVersionPath:
+			return parseDockerVersion(body)
+		case dockerListPathPattern.MatchString(endpointPath):
+			return parseDockerList(body)
+		default:
+			return parsedMetadata{}, errors.New("Docker API response came from an unexpected endpoint")
+		}
 	case kubernetesModule:
-		return parseKubernetesPayload(body)
+		switch endpointPath {
+		case kubeVersionPath:
+			return parseKubernetesVersion(body)
+		case "/api/v1/namespaces":
+			return parseKubernetesNamespaces(body)
+		default:
+			return parsedMetadata{}, errors.New("Kubernetes API response came from an unexpected endpoint")
+		}
 	default:
 		return parsedMetadata{}, errors.New("unknown service API module")
 	}
@@ -82,35 +100,10 @@ func parseSearchRoot(body []byte) (parsedMetadata, error) {
 	return parsedMetadata{Product: product, Version: response.Version.Number}, nil
 }
 
-func parseDockerPayload(body []byte) (parsedMetadata, error) {
+func parseDockerVersion(body []byte) (parsedMetadata, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return parsedMetadata{}, errors.New("Docker API response is empty")
-	}
-	if trimmed[0] == '[' {
-		var entries []json.RawMessage
-		if err := json.Unmarshal(trimmed, &entries); err != nil {
-			return parsedMetadata{}, errors.New("Docker container-list response is malformed")
-		}
-		if len(entries) > maxListedItems {
-			return parsedMetadata{}, errors.New("Docker API ignored the one-container result limit")
-		}
-		for _, entry := range entries {
-			var item struct {
-				ID    string   `json:"Id"`
-				Names []string `json:"Names"`
-			}
-			if err := json.Unmarshal(entry, &item); err != nil || item.ID == "" || len(item.Names) == 0 {
-				return parsedMetadata{}, errors.New("Docker container-list entry is malformed")
-			}
-			for _, name := range item.Names {
-				if name == "" {
-					return parsedMetadata{}, errors.New("Docker container-list entry has an empty name")
-				}
-			}
-		}
-		count := len(entries)
-		return parsedMetadata{Product: "docker", ItemKind: "containers", ItemCount: &count}, nil
 	}
 	var response struct {
 		Version    string `json:"Version"`
@@ -125,23 +118,58 @@ func parseDockerPayload(body []byte) (parsedMetadata, error) {
 	return parsedMetadata{Product: "docker", Version: response.Version, APIVersion: response.APIVersion}, nil
 }
 
-func parseKubernetesPayload(body []byte) (parsedMetadata, error) {
+func parseDockerList(body []byte) (parsedMetadata, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return parsedMetadata{}, errors.New("Docker API response is empty")
+	}
+	var entries []json.RawMessage
+	if len(trimmed) == 0 || trimmed[0] != '[' || json.Unmarshal(trimmed, &entries) != nil {
+		return parsedMetadata{}, errors.New("Docker container-list response is malformed")
+	}
+	if len(entries) > maxListedItems {
+		return parsedMetadata{}, errors.New("Docker API ignored the one-container result limit")
+	}
+	for _, entry := range entries {
+		var item struct {
+			ID    string   `json:"Id"`
+			Names []string `json:"Names"`
+		}
+		if err := json.Unmarshal(entry, &item); err != nil || item.ID == "" || len(item.Names) == 0 {
+			return parsedMetadata{}, errors.New("Docker container-list entry is malformed")
+		}
+		for _, name := range item.Names {
+			if name == "" {
+				return parsedMetadata{}, errors.New("Docker container-list entry has an empty name")
+			}
+		}
+	}
+	count := len(entries)
+	return parsedMetadata{Product: "docker", ItemKind: "containers", ItemCount: &count}, nil
+}
+
+func parseKubernetesVersion(body []byte) (parsedMetadata, error) {
 	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 {
 		return parsedMetadata{}, errors.New("Kubernetes API response is empty")
 	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &fields); err != nil {
+	if err := json.Unmarshal(trimmed, &fields); err != nil || fields == nil {
 		return parsedMetadata{}, errors.New("Kubernetes API response is malformed")
 	}
-	if _, hasGitVersion := fields["gitVersion"]; hasGitVersion {
-		var response struct {
-			GitVersion string `json:"gitVersion"`
-		}
-		if err := json.Unmarshal(trimmed, &response); err != nil || !serviceVersionPattern.MatchString(response.GitVersion) {
-			return parsedMetadata{}, errors.New("Kubernetes version response has invalid version metadata")
-		}
-		return parsedMetadata{Product: "kubernetes", Version: response.GitVersion}, nil
+	var response struct {
+		GitVersion string `json:"gitVersion"`
+	}
+	if _, hasGitVersion := fields["gitVersion"]; !hasGitVersion || json.Unmarshal(trimmed, &response) != nil || !serviceVersionPattern.MatchString(response.GitVersion) {
+		return parsedMetadata{}, errors.New("Kubernetes version response has invalid version metadata")
+	}
+	return parsedMetadata{Product: "kubernetes", Version: response.GitVersion}, nil
+}
+
+func parseKubernetesNamespaces(body []byte) (parsedMetadata, error) {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return parsedMetadata{}, errors.New("Kubernetes API response is empty")
 	}
 	var response struct {
 		APIVersion string            `json:"apiVersion"`

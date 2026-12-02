@@ -370,6 +370,10 @@ func (server *Server) handleUpdateNote(response http.ResponseWriter, request *ht
 	input.ID = request.PathValue("id")
 	result, err := server.store.SaveDashboardNote(request.Context(), input)
 	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(response, http.StatusNotFound, "Note was not found")
+			return
+		}
 		writeError(response, http.StatusBadRequest, "Note title, content, or tags are invalid")
 		return
 	}

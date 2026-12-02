@@ -242,7 +242,7 @@ func (adapter Adapter) get(ctx context.Context, client *http.Client, task scanne
 		observed.Outcome = "response_too_large"
 		return endpointResult{observation: observed, status: report.ExecutionFailedOutputLimit, reason: "fixed service API response exceeded the configured size limit"}
 	}
-	metadata, parseErr := parsePayload(task.ModuleID, body)
+	metadata, parseErr := parsePayload(task.ModuleID, path, body)
 	if parseErr != nil {
 		observed.Outcome = "invalid_response"
 		return endpointResult{observation: observed, status: report.ExecutionFailedParse, reason: "fixed service API response did not match its expected structure"}

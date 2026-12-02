@@ -45,6 +45,29 @@ func TestFirewallSaveToolVersionMarkersMatchCommandOutput(t *testing.T) {
 	}
 }
 
+func TestFirewalldToolStatusAcceptsMarkerlessVersionOutput(t *testing.T) {
+	registry, err := LoadFS(Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{output: []byte("firewall-cmd (firewalld) 1.4.2\n")}
+	root := t.TempDir()
+	manager := &Manager{
+		Registry: registry, Platform: CurrentPlatform(), Runner: runner, Root: root, ManagedDir: filepath.Join(root, ".local", "tools"),
+		Lookup: func(string) (string, error) { return "/tools/firewall-cmd", nil },
+	}
+	statuses, err := manager.StatusForIDs(context.Background(), []string{"firewall-cmd"})
+	if err != nil {
+		t.Fatalf("StatusForIDs(): %v", err)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusInstalled || statuses[0].Version != "1.4.2" {
+		t.Fatalf("firewalld status = %#v, want installed version 1.4.2", statuses)
+	}
+	if len(runner.calls) != 1 || strings.Join(runner.calls[0].args, " ") != "--version" {
+		t.Fatalf("firewalld version check calls = %#v, want one --version call", runner.calls)
+	}
+}
+
 func TestHTTPXVersionMarkerMatchesPinnedCommandOutput(t *testing.T) {
 	registry, err := LoadFS(Builtins)
 	if err != nil {

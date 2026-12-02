@@ -133,6 +133,8 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	defer cancel()
 	output := &boundedProcessOutput{limit: outputLimit, cancel: cancel}
 	command := exec.CommandContext(processCtx, status.Path, args...)
+	configureProcessLifetime(command)
+	defer cleanupProcessLifetime(command)
 	command.Dir = workDir
 	command.Env, err = processEnvironment(workDir, limits.Environment)
 	if err != nil {
@@ -153,6 +155,9 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	}
 	if errors.Is(processCtx.Err(), context.DeadlineExceeded) {
 		return finish(report.ExecutionFailedTimeout, "tool exceeded the configured timeout")
+	}
+	if errors.Is(runErr, exec.ErrWaitDelay) {
+		return finish(report.ExecutionFailedExit, "tool left a child process holding output streams open")
 	}
 	if runErr != nil {
 		var exitErr *exec.ExitError

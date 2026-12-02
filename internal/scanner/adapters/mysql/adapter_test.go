@@ -265,6 +265,47 @@ func TestAdapterCancellationDuringAddressPacingStopsNextConnection(t *testing.T)
 	}
 }
 
+func TestAdapterCancellationClosesBlockedProtocolConnection(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	accepted := make(chan struct{})
+	serverDone := make(chan struct{})
+	go func() {
+		defer close(serverDone)
+		connection, acceptErr := listener.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer connection.Close()
+		close(accepted)
+		var request [1]byte
+		_, _ = connection.Read(request[:])
+	}()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resultCh := make(chan scanner.ModuleResult, 1)
+	started := time.Now()
+	go func() { resultCh <- (Adapter{}).Run(ctx, mysqlTask("127.0.0.1", port)) }()
+	select {
+	case <-accepted:
+	case <-time.After(time.Second):
+		t.Fatal("adapter did not connect to the local fixture")
+	}
+	cancel()
+	result := <-resultCh
+	<-serverDone
+	if elapsed := time.Since(started); elapsed > 500*time.Millisecond {
+		t.Fatalf("adapter returned after %s; cancellation did not interrupt the blocked greeting read", elapsed)
+	}
+	if result.Status != report.ExecutionCancelled {
+		t.Fatalf("cancelled MySQL result status = %q, want cancelled", result.Status)
+	}
+}
+
 func mysqlTask(host string, port int) scanner.Task {
 	return scanner.Task{
 		ID: "mysql-capability", ModuleID: "mysql-capability",

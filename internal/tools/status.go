@@ -147,7 +147,7 @@ func (manager *Manager) checkToolStatus(ctx context.Context, tool Tool, platform
 		return result
 	}
 	result.Path = binary
-	if len(tool.VersionArgs) == 0 || strings.TrimSpace(tool.VersionMarker) == "" {
+	if len(tool.VersionArgs) == 0 {
 		result.Status = StatusIncompatible
 		result.Message = "no safe version check is defined in the catalog"
 		return result

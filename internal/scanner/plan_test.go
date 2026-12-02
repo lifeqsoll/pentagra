@@ -83,6 +83,35 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	}
 }
 
+func TestBuildPlanRejectsTaskExpansionBeyondBound(t *testing.T) {
+	authorized := plannerScope()
+	authorized.Policy.AllowedPorts = []int{1}
+	requestedPorts := make([]int, 65535)
+	for index := range requestedPorts {
+		requestedPorts[index] = index + 1
+	}
+	_, err := BuildPlanWithPorts("web", []string{"independent-probe"}, nil, "standard", parsedTargets(t, "example.org"), authorized, plannerRegistry(t), requestedPorts)
+	if err == nil || !strings.Contains(err.Error(), "task limit") {
+		t.Fatalf("BuildPlan() error = %v, want bounded plan task limit", err)
+	}
+}
+
+func TestBuildPlanCarriesNormalizedScopeExclusions(t *testing.T) {
+	authorized := plannerScope()
+	authorized.Exclusions = scope.Exclusions{
+		Domains: []string{"blocked.example.org"}, IPs: []string{"192.0.2.9"},
+		CIDRs: []string{"192.0.2.0/24"}, Ports: []int{8080, 80},
+	}
+	plan, err := BuildPlan("web", []string{"dns-inventory"}, nil, "passive", parsedTargets(t, "example.org"), authorized, plannerRegistry(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"cidr:192.0.2.0/24", "domain:blocked.example.org", "ip:192.0.2.9", "port:80", "port:8080"}
+	if !reflect.DeepEqual(plan.ScopeExclusions, want) {
+		t.Fatalf("plan exclusions = %v, want %v", plan.ScopeExclusions, want)
+	}
+}
+
 func TestBuiltinNetworkAuditsDoNotCreateUnnecessaryDependencies(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {

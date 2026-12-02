@@ -89,6 +89,63 @@ func TestPostgresProbeSendsOnlySSLRequestAndRecordsResponse(t *testing.T) {
 	}
 }
 
+func TestPostgresFollowupProbeUsesSharedDefaultPacing(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	serverErr := make(chan error, 1)
+	requestTimes := make(chan time.Time, 2)
+	go func() {
+		for index, code := range []uint32{postgresSSLCode, postgresGSSCode} {
+			connection, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				serverErr <- acceptErr
+				return
+			}
+			requestTimes <- time.Now()
+			request := make([]byte, 8)
+			if _, readErr := io.ReadFull(connection, request); readErr != nil {
+				_ = connection.Close()
+				serverErr <- readErr
+				return
+			}
+			if got := binary.BigEndian.Uint32(request[4:]); got != code {
+				_ = connection.Close()
+				serverErr <- fmt.Errorf("request %d code = %d, want %d", index, got, code)
+				return
+			}
+			if _, writeErr := connection.Write([]byte{'N'}); writeErr != nil {
+				_ = connection.Close()
+				serverErr <- writeErr
+				return
+			}
+			_ = connection.Close()
+		}
+		serverErr <- nil
+	}()
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	targets, err := target.Parse("127.0.0.1:" + strconv.Itoa(port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	probe := PostgresProbe{CheckGSSENC: true}
+	observations, err := probe.Check(context.Background(), targets[0], postgresScopeWithMethods(port, "PG_SSL_REQUEST", "PG_GSSENC_REQUEST"))
+	if err != nil || len(observations) != 1 {
+		t.Fatalf("Check() observations/error = %#v/%v", observations, err)
+	}
+	firstRequest := <-requestTimes
+	followupRequest := <-requestTimes
+	if gap := followupRequest.Sub(firstRequest); gap < 800*time.Millisecond {
+		t.Fatalf("follow-up request gap = %s, want shared default pacing near %s", gap, postgresPacing)
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPostgresProbeDoesNotDialWhenScopeDenies(t *testing.T) {
 	probe := PostgresProbe{Dialer: dialerFunc(func(context.Context, string, string) (net.Conn, error) {
 		t.Fatal("DialContext called for out-of-scope target")

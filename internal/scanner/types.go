@@ -10,16 +10,17 @@ import (
 )
 
 type Plan struct {
-	ProfileID      string          `json:"profile_id"`
-	Preset         string          `json:"preset"`
-	Targets        []target.Target `json:"targets"`
-	Tasks          []Task          `json:"tasks"`
-	TotalHosts     int             `json:"total_hosts"`
-	MaxRate        int             `json:"max_rate"`
-	MaxConcurrency int             `json:"max_concurrency"`
-	IncludeModules []string        `json:"include_modules,omitempty"`
-	ExcludeModules []string        `json:"exclude_modules,omitempty"`
-	Ports          []int           `json:"ports,omitempty"`
+	ProfileID       string          `json:"profile_id"`
+	Preset          string          `json:"preset"`
+	Targets         []target.Target `json:"targets"`
+	Tasks           []Task          `json:"tasks"`
+	TotalHosts      int             `json:"total_hosts"`
+	MaxRate         int             `json:"max_rate"`
+	MaxConcurrency  int             `json:"max_concurrency"`
+	IncludeModules  []string        `json:"include_modules,omitempty"`
+	ExcludeModules  []string        `json:"exclude_modules,omitempty"`
+	Ports           []int           `json:"ports,omitempty"`
+	ScopeExclusions []string        `json:"scope_exclusions,omitempty"`
 }
 
 type Task struct {

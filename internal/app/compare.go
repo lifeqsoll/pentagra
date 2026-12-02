@@ -2,13 +2,16 @@ package app
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"github.com/spf13/cobra"
 	"penta/internal/report"
+	"penta/internal/scanner"
 	"penta/internal/storage"
 )
 
@@ -65,8 +68,14 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 			if err != nil {
 				return fmt.Errorf("read current scan metadata %q: %w", args[1], err)
 			}
-			baseContext := report.ScanContext{ProfileID: baseScan.ProfileID, Preset: baseScan.Preset, Modules: baseScan.Modules}
-			currentContext := report.ScanContext{ProfileID: currentScan.ProfileID, Preset: currentScan.Preset, Modules: currentScan.Modules}
+			baseContext, err := savedScanContext(baseScan)
+			if err != nil {
+				return fmt.Errorf("read base scan plan context: %w", err)
+			}
+			currentContext, err := savedScanContext(currentScan)
+			if err != nil {
+				return fmt.Errorf("read current scan plan context: %w", err)
+			}
 			comparison, err := report.CompareReportsWithContext(args[0], args[1], base, current, baseContext, currentContext)
 			if err != nil {
 				return fmt.Errorf("compare saved scan reports: %w", err)
@@ -104,6 +113,33 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 	command.Flags().StringVarP(&outputPath, "output", "o", "", "Save a JSON comparison artifact inside the workspace")
 	command.Flags().BoolVar(&failOnChange, "fail-on-change", false, "Exit with status 2 when any added, removed, or changed entity is found")
 	return command
+}
+
+func savedScanContext(scan storage.ScanRecord) (report.ScanContext, error) {
+	var plan scanner.Plan
+	if len(scan.PlanJSON) > 0 {
+		if err := json.Unmarshal(scan.PlanJSON, &plan); err != nil {
+			return report.ScanContext{}, fmt.Errorf("invalid saved plan")
+		}
+	}
+	tasks := make([]string, 0, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		endpoint := task.Target
+		label := endpoint.Host
+		if endpoint.Port != 0 {
+			label = netJoinHostPort(endpoint.Host, endpoint.Port)
+		}
+		if endpoint.Scheme != "" {
+			label = endpoint.Scheme + "://" + label
+		}
+		tasks = append(tasks, fmt.Sprintf("%s|%s|%d", task.ModuleID, label, task.Port))
+	}
+	sort.Strings(tasks)
+	return report.ScanContext{
+		ProfileID: scan.ProfileID, Preset: scan.Preset, Modules: scan.Modules,
+		IncludeModules: plan.IncludeModules, ExcludeModules: plan.ExcludeModules,
+		Targets: targetLabels(plan.Targets), Ports: plan.Ports, TaskSelection: tasks,
+	}, nil
 }
 
 type ComparisonChangesError struct {

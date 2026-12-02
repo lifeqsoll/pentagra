@@ -307,6 +307,9 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 }
 
 func waitForTLSProbe(ctx context.Context, pacer ProbePacer, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if pacer != nil {
 		return pacer.Wait(ctx)
 	}

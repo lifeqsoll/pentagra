@@ -19,6 +19,8 @@ import (
 	"penta/internal/target"
 )
 
+const maxPlanTasks = 25_000
+
 var profileIdentifier = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
 // BuildPlan resolves profile modules and their dependency closure, estimates
@@ -132,6 +134,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 		ProfileID: profileID, Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
 		MaxRate: authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
 		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
+		ScopeExclusions: scopeExclusionLabels(authorized.Exclusions),
 	}
 	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
 	addressBudgets := resolvedAddressBudgets(selectedTargets, totalHosts, authorized.Policy.MaxHosts)
@@ -159,6 +162,9 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				ports = filterMailPorts(ports)
 			}
 			for _, port := range ports {
+				if len(plan.Tasks) >= maxPlanTasks {
+					return Plan{}, fmt.Errorf("scan plan exceeds the task limit of %d; reduce targets, ports, or modules", maxPlanTasks)
+				}
 				task := Task{
 					ModuleID: module.ID, ProfileID: profileID, Target: endpoint, Port: port, Action: action,
 					Category: category, Method: method,
@@ -201,6 +207,24 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 	}
 	attachTaskDependencies(plan.Tasks, moduleList)
 	return plan, nil
+}
+
+func scopeExclusionLabels(exclusions scope.Exclusions) []string {
+	result := make([]string, 0, len(exclusions.Domains)+len(exclusions.IPs)+len(exclusions.CIDRs)+len(exclusions.Ports))
+	for _, domain := range exclusions.Domains {
+		result = append(result, "domain:"+domain)
+	}
+	for _, address := range exclusions.IPs {
+		result = append(result, "ip:"+address)
+	}
+	for _, network := range exclusions.CIDRs {
+		result = append(result, "cidr:"+network)
+	}
+	for _, port := range exclusions.Ports {
+		result = append(result, "port:"+strconv.Itoa(port))
+	}
+	sort.Strings(result)
+	return result
 }
 
 func supportsAnySelectedTarget(module modules.Module, targets []target.Target) bool {

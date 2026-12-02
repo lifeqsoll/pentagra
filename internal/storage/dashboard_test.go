@@ -2,6 +2,8 @@ package storage
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -194,6 +196,29 @@ func TestDeletingLinkedNotePreservesIncomingReference(t *testing.T) {
 	}
 	if graph.Nodes[1].Type != "reference" && graph.Nodes[0].Type != "reference" {
 		t.Fatalf("unresolved reference graph node is missing: %+v", graph.Nodes)
+	}
+}
+
+func TestUpdatingNoteAfterConcurrentDeleteDoesNotResurrectIt(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Race fixture", Content: "Original content"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteDashboardNote(ctx, note.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.SaveDashboardNote(ctx, DashboardNote{ID: note.ID, Title: "Race fixture", Content: "Late autosave"})
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("SaveDashboardNote() error = %v, want sql.ErrNoRows after delete", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, note.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("GetDashboardNote() error = %v, deleted note was recreated", err)
 	}
 }
 

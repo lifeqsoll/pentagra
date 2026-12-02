@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"penta/internal/netutil"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
@@ -145,6 +146,8 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 		}
 		return observation{}, report.ExecutionFailedStart, "could not connect to the authorized MySQL endpoint"
 	}
+	stopClose := netutil.CloseOnContextDone(probeCtx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := probeCtx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)

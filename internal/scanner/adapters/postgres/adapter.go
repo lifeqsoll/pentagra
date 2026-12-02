@@ -464,6 +464,9 @@ func isScopeDenied(err error) bool {
 }
 
 func waitForNext(ctx context.Context, pacer autodetect.Pacer, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if pacer != nil {
 		return pacer.Wait(ctx)
 	}

@@ -710,7 +710,7 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 	sort.Slice(resultList, func(i, j int) bool { return resultList[i].TaskID < resultList[j].TaskID })
 	result := report.Report{
 		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
-		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: profileID, Targets: targetLabels(plan.Targets)},
+		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: profileID, Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...)},
 		Methodology: []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
 	}
 	assetIndex := make(map[string]int)
@@ -933,7 +933,10 @@ func targetLabels(targets []target.Target) []string {
 		if endpoint.Port != 0 {
 			label = netJoinHostPort(endpoint.Host, endpoint.Port)
 		} else if endpoint.Scheme != "" {
-			label = endpoint.Scheme + "://" + endpoint.Host
+			label = endpoint.Host
+		}
+		if endpoint.Scheme != "" {
+			label = endpoint.Scheme + "://" + label
 		}
 		labels = append(labels, label)
 	}

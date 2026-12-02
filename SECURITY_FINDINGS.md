@@ -1,6 +1,6 @@
 # Security Findings
 
-This file records issues identified in the static, offline source review of commit `8ad3c5c`. That review did not contact targets or run dynamic penetration tests. Findings below are fixed in the current worktree; verification status is recorded per item.
+This file records issues identified during offline source reviews and local reproductions. No live targets were contacted. Confirmed findings and correctness defects listed here are fixed in the current changes; verification evidence is recorded per item. This review does not prove the product free of vulnerabilities.
 
 ## SF-001 — Unbounded mail protocol response line
 
@@ -142,3 +142,31 @@ This file records issues identified in the static, offline source review of comm
 - **Impact:** A missing tool, denied task, or partial failure in one module could suppress an otherwise valid independent audit. Direct-IP workflows also inherited irrelevant DNS/HTTP prerequisites.
 - **Fix:** Removed those false dependency declarations; module dependencies now represent actual execution prerequisites. The direct-IP planner test confirms TLS, HTTP, and Nuclei tasks have no unrelated prerequisite edges.
 - **Verification:** `TestBuiltinNetworkAuditsDoNotCreateUnnecessaryDependencies` and the full Go suite passed; `go vet ./...`, dashboard tests/build, Linux amd64/arm64/armv7 build, checksum verification, and `git diff --check` passed. The rebuilt amd64 CLI's `doctor` command exits successfully; this environment's `/usr/bin/dig` is reported incompatible because it cannot load `libssl.so.4`.
+
+## Additional functionality fix — IPv6 targets used the IPv4 Nmap invocation
+
+- **Status:** Fixed; this is an audit coverage defect, not a claimed security vulnerability.
+- **Affected code:** `internal/scanner/adapters/nmap/adapter.go` target-family argument construction.
+- **Evidence:** `BuildArgs` accepted IPv6 addresses and CIDRs but did not pass Nmap's `-6` option. The official Nmap manual documents `-6` as enabling IPv6 scanning. The new argument regression failed before the change.
+- **Impact:** IPv6 service audits could fail or return no IPv6 results despite the target parser accepting IPv6.
+- **Fix:** IPv6 targets now use `-6`; dual-stack DNS answers are split into separate IPv4 and IPv6 Nmap processes so one family is not silently omitted.
+- **Verification:** `TestBuildArgsEnablesIPv6ScanningForIPv6Targets`, `TestBuildArgsRejectsMixedIPFamiliesForOneNmapInvocation`, and a fake-tool dual-stack adapter test passed. The full Go suite, static checks, dashboard tests/build, Linux release build, and checksums passed.
+
+## Additional verified correctness and audit-completeness defects
+
+The following issues were reproduced with local tests or fake tools during a later offline review. They describe PENTAGRA behavior, not third-party CVEs. No external target was contacted.
+
+- **Task checkpoints were delayed until every task in a scheduler wave finished.** `TestSchedulerPersistsCompletedTaskBeforeWaveFinishes` reproduced the lost checkpoint window. The scheduler now persists each result as soon as its worker completes.
+- **PostgreSQL protocol follow-ups recreated their default pacer on each wait.** `TestPostgresFollowupProbeUsesSharedDefaultPacing` observed a 143 microsecond follow-up interval where the default is one second. One default pacer is now reused through the complete protocol audit, and PostgreSQL probes consume the scheduler's shared request gates.
+- **Dashboard autosave could be associated with the wrong selected note.** Frontend lifecycle tests now verify a pending save is flushed before switching notes and stale responses cannot replace the active selection. Save failures keep the editor on the current note.
+- **Installed firewalld was classified as unverified because its catalog entry has no version marker.** `TestFirewalldToolStatusAcceptsMarkerlessVersionOutput` reproduces the catalog-backed status path; markerless parsers are now allowed to validate version output.
+- **A timed-out process could leave a descendant holding stdout/stderr open.** `TestProcessRunnerTimeoutStopsDescendantsHoldingOutputPipes` reproduced a two-second wait after a 50 millisecond timeout. Linux runs now launch process groups, stop descendants on cancellation, and bound output-pipe shutdown.
+- **Service API JSON shapes could be interpreted as the wrong endpoint response.** Loopback fixtures reproduced a false list result from a version response and an invalid follow-up route. Parsing now dispatches on both module and exact endpoint path.
+- **Scan comparison omitted effective plan and scope-exclusion changes.** Comparison now includes normalized target schemes, selected modules, explicit ports, effective module/target/port task selections, and scope exclusions. A saved URL target retains its scheme even when it specifies a port.
+- **Large port selections could expand a plan past persistence bounds before rejection.** `TestBuildPlanRejectsTaskExpansionBeyondBound` reproduced a 65,535-port expansion. The planner now stops at 25,000 tasks and returns an actionable error.
+- **Blocked MySQL, mail, FTP/Redis, and PostgreSQL socket reads did not promptly stop on context cancellation.** `TestAdapterCancellationClosesBlockedProtocolConnection` reproduced a wait until the two-second socket deadline. Active protocol connections are now closed when their operation context is cancelled; MongoDB and AXFR already had this behavior.
+- **Follow-up adapter requests could bypass scan-wide and module-wide rate limits.** `TestHTTPFollowupRequestsUseScanWideRateGate` verifies two follow-ups observe the scheduler's one-request-per-second limit. HTTP, TLS, Nmap follow-ups, mail, DNS transfer, and PostgreSQL use the shared gates when run by the scheduler.
+- **A late note update could recreate a note deleted after the route's existence check.** `TestUpdatingNoteAfterConcurrentDeleteDoesNotResurrectIt` reproduced note resurrection. Explicit-ID saves now require the note to exist in the same transaction; the route returns 404 if a concurrent delete wins.
+- **Resume could keep a task denied after only the saved scope had expired.** `TestResumeRenewsTaskDeniedOnlyByExpiredSavedScope` verifies that a newly supplied, valid scope authorizes the matching pending task; removed targets and ports remain denied by current-scope reconciliation.
+
+Verification for this batch: `./scripts/go.sh test -p 1 ./... -count=1`, `./scripts/go.sh vet ./...`, dashboard `npm test` and `npm run build`, `./scripts/build-linux.sh`, `sha256sum -c SHA256SUMS`, and `git diff --check` passed. The amd64 `penta doctor` command exited successfully; this container's `/usr/bin/dig` is incompatible because its `libssl.so.4` dependency is unavailable. Missing optional tools are reported by doctor and do not fail the command.

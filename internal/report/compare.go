@@ -25,9 +25,14 @@ type ScanComparison struct {
 // ScanContext contains the profile, preset, and module selection saved with a
 // scan. It lets consumers distinguish a changed target from a changed plan.
 type ScanContext struct {
-	ProfileID string   `json:"profile_id,omitempty"`
-	Preset    string   `json:"preset,omitempty"`
-	Modules   []string `json:"modules,omitempty"`
+	ProfileID      string   `json:"profile_id,omitempty"`
+	Preset         string   `json:"preset,omitempty"`
+	Modules        []string `json:"modules,omitempty"`
+	IncludeModules []string `json:"include_modules,omitempty"`
+	ExcludeModules []string `json:"exclude_modules,omitempty"`
+	Targets        []string `json:"targets,omitempty"`
+	Ports          []int    `json:"ports,omitempty"`
+	TaskSelection  []string `json:"task_selection,omitempty"`
 }
 
 // ComparisonChange contains sanitized entity snapshots and explicit evidence
@@ -214,6 +219,12 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		return nil, err
 	}
 	context.Modules = sortedCopy(context.Modules)
+	context.IncludeModules = sortedCopy(context.IncludeModules)
+	context.ExcludeModules = sortedCopy(context.ExcludeModules)
+	context.Targets = sortedCopy(context.Targets)
+	context.TaskSelection = sortedCopy(context.TaskSelection)
+	context.Ports = append([]int(nil), context.Ports...)
+	sort.Ints(context.Ports)
 	if err := add(comparisonEntity{entityType: "scan_context", id: "scan_context", name: context.ProfileID}, context); err != nil {
 		return nil, err
 	}

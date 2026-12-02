@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"penta/internal/autodetect"
+	"penta/internal/netutil"
+	"penta/internal/requestgate"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/target"
@@ -135,9 +137,8 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 	}
 	addressLimitMessage := strings.Join(limitMessages, "; ")
 	observations := make([]PostgresObservation, 0, len(addresses))
-	pacer := p.Pacer
-	if pacer == nil {
-		pacer = &autodetect.IntervalPacer{Interval: postgresPacing}
+	if p.Pacer == nil {
+		p.Pacer = &autodetect.IntervalPacer{Interval: postgresPacing}
 	}
 	for _, address := range addresses {
 		if err := ctx.Err(); err != nil {
@@ -147,7 +148,7 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 		if err := p.authorize(authorized, endpoint.Host, address, port); err != nil {
 			return observations, err
 		}
-		if err := pacer.Wait(ctx); err != nil {
+		if err := p.wait(ctx); err != nil {
 			return observations, fmt.Errorf("PostgreSQL probe canceled while pacing: %w", err)
 		}
 		if err := p.authorize(authorized, endpoint.Host, address, port); err != nil {
@@ -169,14 +170,17 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 			observations = append(observations, observation)
 			continue
 		}
+		stopClose := netutil.CloseOnContextDone(probeCtx, connection)
 		if err := ctx.Err(); err != nil {
 			_ = connection.Close()
+			stopClose()
 			cancel()
 			return observations, fmt.Errorf("PostgreSQL probe canceled: %w", err)
 		}
 		deadline, _ := probeCtx.Deadline()
 		if err := connection.SetDeadline(deadline); err != nil {
 			_ = connection.Close()
+			stopClose()
 			cancel()
 			observation.Error = safeError(err)
 			observations = append(observations, observation)
@@ -211,6 +215,7 @@ func (p PostgresProbe) Check(ctx context.Context, endpoint target.Target, author
 		if connection != nil {
 			_ = connection.Close()
 		}
+		stopClose()
 		cancel()
 		if p.CheckTLSVersions {
 			if observation.Capability == "supported" {
@@ -342,6 +347,8 @@ func (p PostgresProbe) probeGSSENC(ctx context.Context, authorized scope.Scope, 
 	if err != nil {
 		return "failed", "", safeError(err)
 	}
+	stopClose := netutil.CloseOnContextDone(probeCtx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := probeCtx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
@@ -383,6 +390,8 @@ func (p PostgresProbe) probeStartup(ctx context.Context, authorized scope.Scope,
 	if err != nil {
 		return nil, "failed", safeError(err)
 	}
+	stopClose := netutil.CloseOnContextDone(probeCtx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := probeCtx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
@@ -477,6 +486,7 @@ func (p PostgresProbe) probeTLSVersions(ctx context.Context, authorized scope.Sc
 		probeCtx, cancel := context.WithTimeout(ctx, p.timeout())
 		connection, err := p.dialer().DialContext(probeCtx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
 		if err == nil {
+			stopClose := netutil.CloseOnContextDone(probeCtx, connection)
 			if deadline, ok := probeCtx.Deadline(); ok {
 				_ = connection.SetDeadline(deadline)
 			}
@@ -504,6 +514,7 @@ func (p PostgresProbe) probeTLSVersions(ctx context.Context, authorized scope.Sc
 				}
 			}
 			_ = connection.Close()
+			stopClose()
 		}
 		cancel()
 		if err == nil {
@@ -563,6 +574,7 @@ func (p PostgresProbe) probeTLSWeakCiphers(ctx context.Context, authorized scope
 		probeCtx, cancel := context.WithTimeout(ctx, p.timeout())
 		connection, err := p.dialer().DialContext(probeCtx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
 		if err == nil {
+			stopClose := netutil.CloseOnContextDone(probeCtx, connection)
 			if deadline, ok := probeCtx.Deadline(); ok {
 				_ = connection.SetDeadline(deadline)
 			}
@@ -585,6 +597,7 @@ func (p PostgresProbe) probeTLSWeakCiphers(ctx context.Context, authorized scope
 				}
 			}
 			_ = connection.Close()
+			stopClose()
 		}
 		cancel()
 		if err != nil {
@@ -608,6 +621,9 @@ func (observation *PostgresObservation) skipFollowups(reason string) {
 }
 
 func (p PostgresProbe) wait(ctx context.Context) error {
+	if paced, err := requestgate.Wait(ctx); paced || err != nil {
+		return err
+	}
 	pacer := p.Pacer
 	if pacer == nil {
 		pacer = &autodetect.IntervalPacer{Interval: postgresPacing}

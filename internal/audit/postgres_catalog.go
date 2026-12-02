@@ -16,6 +16,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/target"
@@ -171,6 +172,9 @@ func (PGXPostgresCatalogReader) CollectReadOnly(ctx context.Context, serverName,
 	if err := validatePostgresCatalogQueries(queries); err != nil {
 		return nil, nil, err
 	}
+	if _, err := requestgate.Wait(ctx); err != nil {
+		return nil, nil, err
+	}
 	config, err := postgresPGXConfig(serverName, address, port, credentials, timeout)
 	if err != nil {
 		return nil, nil, err
@@ -184,6 +188,9 @@ func (PGXPostgresCatalogReader) CollectReadOnly(ctx context.Context, serverName,
 	statuses := make([]PostgresCatalogQueryStatus, 0, len(queries))
 	for _, query := range queries {
 		if err := ctx.Err(); err != nil {
+			return sections, statuses, err
+		}
+		if _, err := requestgate.Wait(ctx); err != nil {
 			return sections, statuses, err
 		}
 		status := PostgresCatalogQueryStatus{ID: query.ID, Status: "failed"}

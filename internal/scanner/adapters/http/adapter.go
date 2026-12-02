@@ -947,6 +947,9 @@ func reportSeverity(value string) string {
 }
 
 func waitForRequestRate(ctx context.Context, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if rate < 1 {
 		return fmt.Errorf("rate limit is not configured")
 	}

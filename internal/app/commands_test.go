@@ -3,6 +3,7 @@ package app
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -1123,6 +1124,79 @@ func TestResumeDoesNotRetainRemovedImplicitPortAuthorization(t *testing.T) {
 	}
 	if len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope {
 		t.Fatalf("resumed execution = %#v, want a scope denial", resumed.ModuleExecutions)
+	}
+}
+
+func TestResumeRenewsTaskDeniedOnlyByExpiredSavedScope(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	writeScope := func(name, expiry string) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		contents := fmt.Sprintf("engagement:\n  name: resume renewal test\n  authorized: true\n  expires_at: %s\ntargets:\n  ips: [127.0.0.1]\npolicy:\n  active_scanning: true\n  max_rate: 1\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [8080]\n  allowed_methods: [NETWORK_SERVICE_AUDIT]\n  allowed_categories: [network]\n", expiry)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	savedScopePath := writeScope("saved.yaml", "2030-01-01T00:00:00Z")
+	currentScopePath := writeScope("current.yaml", "2031-01-01T00:00:00Z")
+	var calls atomic.Int32
+	deps := scanDependencies{
+		OpenStore: storage.Open,
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"network-service-audit": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+				if calls.Add(1) == 1 {
+					return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "leave task pending for resume"}
+				}
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+	}
+	scanCommand := newScanCommandWithDependencies(deps)
+	var scanOutput bytes.Buffer
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "network-service-audit", "--target", "127.0.0.1", "--modules", "network-service-audit", "--scope", savedScopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial report: %v; output=%s", err, scanOutput.String())
+	}
+	storePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	db, err := sql.Open("sqlite", storePath)
+	if err != nil {
+		t.Fatalf("open scan database: %v", err)
+	}
+	defer db.Close()
+	savedScopeYAML, err := os.ReadFile(savedScopePath)
+	if err != nil {
+		t.Fatalf("read saved scope fixture: %v", err)
+	}
+	expiredScope := strings.ReplaceAll(string(savedScopeYAML), "2030-01-01T00:00:00Z", "2020-01-01T00:00:00Z")
+	if _, err := db.Exec(`UPDATE scopes SET scope_yaml=? WHERE id=(SELECT scope_id FROM scans WHERE id=?)`, expiredScope, initial.ID); err != nil {
+		t.Fatalf("expire the persisted scope fixture: %v", err)
+	}
+
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", currentScopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume with renewed current scope: %v; output=%s", err, resumeOutput.String())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("adapter calls = %d, want the expired saved task to run under the renewed scope", got)
+	}
+	var resumed report.Report
+	if err := json.Unmarshal(resumeOutput.Bytes(), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v; output=%s", err, resumeOutput.String())
+	}
+	if len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionCompleted {
+		t.Fatalf("resumed execution = %#v, want completed after current scope renewal", resumed.ModuleExecutions)
 	}
 }
 

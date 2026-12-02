@@ -110,6 +110,71 @@ func TestSchedulerBoundsConcurrencyAndEmitsProgress(t *testing.T) {
 	}
 }
 
+func TestSchedulerPersistsCompletedTaskBeforeWaveFinishes(t *testing.T) {
+	plan := Plan{MaxConcurrency: 2, MaxRate: 1000, Tasks: []Task{
+		simpleTask("fast", "fast"), simpleTask("slow", "slow"),
+	}}
+	fastReturned := make(chan struct{})
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+	progress := make(chan TaskResult, 2)
+	finished := make(chan ScanResult, 1)
+	adapters := map[string]Adapter{
+		"fast": adapterFunc(func(context.Context, Task) ModuleResult {
+			close(fastReturned)
+			return ModuleResult{Status: report.ExecutionCompleted}
+		}),
+		"slow": adapterFunc(func(ctx context.Context, _ Task) ModuleResult {
+			close(slowStarted)
+			select {
+			case <-slowRelease:
+				return ModuleResult{Status: report.ExecutionCompleted}
+			case <-ctx.Done():
+				return ModuleResult{Status: report.ExecutionCancelled, Reason: "cancelled"}
+			}
+		}),
+	}
+	go func() {
+		finished <- (Scheduler{}).Run(context.Background(), plan, adapters, SchedulerLimits{}, func(result TaskResult) { progress <- result })
+	}()
+	select {
+	case <-slowStarted:
+	case <-time.After(time.Second):
+		close(slowRelease)
+		t.Fatal("slow task did not start")
+	}
+	select {
+	case <-fastReturned:
+	case <-time.After(time.Second):
+		close(slowRelease)
+		t.Fatal("fast task did not return")
+	}
+	select {
+	case result := <-progress:
+		if result.TaskID != "fast" || result.Status != report.ExecutionCompleted {
+			close(slowRelease)
+			t.Fatalf("first persisted result = %#v, want completed fast task", result)
+		}
+	case <-time.After(100 * time.Millisecond):
+		close(slowRelease)
+		select {
+		case <-finished:
+		case <-time.After(time.Second):
+			t.Fatal("scheduler did not finish after releasing the slow task")
+		}
+		t.Fatal("completed fast task was not checkpointed while the slow task remained active")
+	}
+	close(slowRelease)
+	select {
+	case result := <-finished:
+		if len(result.Tasks) != 2 {
+			t.Fatalf("scheduler tasks = %d, want 2", len(result.Tasks))
+		}
+	case <-time.After(time.Second):
+		t.Fatal("scheduler did not finish after releasing the slow task")
+	}
+}
+
 func receiveStart(t *testing.T, started <-chan string) string {
 	t.Helper()
 	select {

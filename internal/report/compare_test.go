@@ -128,6 +128,27 @@ func TestCompareReportsIgnoresObservationCollectionTimestamps(t *testing.T) {
 	}
 }
 
+func TestCompareReportsIncludesEffectivePlanSelectionAndExclusions(t *testing.T) {
+	base := Report{ID: "plan-base", GeneratedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), Scope: AuditScope{Targets: []string{"https://app.example.test:443"}, Exclusions: []string{"port:8443"}}}
+	current := Report{ID: "plan-current", GeneratedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC), Scope: AuditScope{Targets: []string{"https://app.example.test:443"}, Exclusions: []string{"port:443"}}}
+	baseContext := ScanContext{ProfileID: "web-application", Preset: "standard", Modules: []string{"http-analysis"}, IncludeModules: []string{"http-analysis"}, ExcludeModules: []string{"tls-audit"}, Targets: []string{"https://app.example.test:443"}, Ports: []int{443}, TaskSelection: []string{"http-analysis|https://app.example.test:443|443"}}
+	currentContext := ScanContext{ProfileID: "web-application", Preset: "standard", Modules: []string{"http-analysis"}, IncludeModules: []string{"http-analysis"}, ExcludeModules: []string{"tls-audit"}, Targets: []string{"https://app.example.test:443"}, Ports: []int{8443}, TaskSelection: []string{"http-analysis|https://app.example.test:443|8443"}}
+	comparison, err := CompareReportsWithContext("plan-base", "plan-current", base, current, baseContext, currentContext)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Changed, "scope", "scope")
+	assertComparisonChange(t, comparison.Changed, "scan_context", "scan_context")
+	change := findComparisonChange(comparison.Changed, "scan_context", "scan_context")
+	var after ScanContext
+	if err := json.Unmarshal(change.After, &after); err != nil {
+		t.Fatal(err)
+	}
+	if len(after.Ports) != 1 || after.Ports[0] != 8443 || len(after.TaskSelection) != 1 || !strings.Contains(after.TaskSelection[0], "8443") {
+		t.Fatalf("comparison omitted effective plan selection: %#v", after)
+	}
+}
+
 func assertComparisonChange(t *testing.T, items []ComparisonChange, kind, id string) {
 	t.Helper()
 	if change := findComparisonChange(items, kind, id); change == nil {

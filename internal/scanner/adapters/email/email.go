@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"penta/internal/netutil"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
@@ -498,6 +499,8 @@ func probeMailAddress(ctx context.Context, task scanner.Task, protocol string, a
 		failure := classifyNetworkError(ctx, "connect to the authorized mail service", err)
 		return scanner.ModuleResult{}, &failure
 	}
+	stopClose := netutil.CloseOnContextDone(ctx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := ctx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
@@ -777,6 +780,9 @@ func authorize(task scanner.Task, host string, port int, action scope.Action) er
 }
 
 func waitForDNSRate(ctx context.Context, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if rate < 1 {
 		rate = 1
 	}
@@ -954,6 +960,9 @@ func authorizeMailWithHosts(task scanner.Task, host string, port int, action sco
 }
 
 func waitForMailProbe(ctx context.Context, pacer MailProbePacer, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if pacer != nil {
 		return pacer.Wait(ctx)
 	}

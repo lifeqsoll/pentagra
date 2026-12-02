@@ -3,17 +3,15 @@ package scanner
 import (
 	"context"
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scope"
 )
 
 type Scheduler struct{}
-
-type schedulerRateGateKey struct{}
 
 type schedulerRateGates struct {
 	scan   *rateGate
@@ -40,11 +38,7 @@ func WaitForAdditionalRequest(ctx context.Context) (paced bool, err error) {
 	if ctx == nil {
 		return false, nil
 	}
-	gates, ok := ctx.Value(schedulerRateGateKey{}).(schedulerRateGates)
-	if !ok || gates.scan == nil && gates.module == nil {
-		return false, nil
-	}
-	return true, gates.Wait(ctx)
+	return requestgate.Wait(ctx)
 }
 
 func (Scheduler) Run(ctx context.Context, plan Plan, adapters map[string]Adapter, requested SchedulerLimits, progress func(TaskResult)) ScanResult {
@@ -155,14 +149,13 @@ func (Scheduler) Run(ctx context.Context, plan Plan, adapters map[string]Adapter
 			continue
 		}
 
-		waveResults := runWave(ctx, ready, adapters, limits, rateGate, moduleRateGates)
-		for _, taskResult := range waveResults {
+		runWave(ctx, ready, adapters, limits, rateGate, moduleRateGates, func(taskResult TaskResult) {
 			done[taskResult.TaskID] = taskResult
 			delete(pending, taskResult.TaskID)
 			if progress != nil {
 				progress(taskResult)
 			}
-		}
+		})
 	}
 	for _, task := range plan.Tasks {
 		if taskResult, ok := done[task.ID]; ok {
@@ -204,7 +197,7 @@ func clampSchedulerLimits(plan Plan, requested SchedulerLimits) SchedulerLimits 
 	return SchedulerLimits{Concurrency: concurrency, Rate: rate}
 }
 
-func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, limits SchedulerLimits, rateGate *rateGate, moduleRateGates map[string]*rateGate) []TaskResult {
+func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, limits SchedulerLimits, rateGate *rateGate, moduleRateGates map[string]*rateGate, onResult func(TaskResult)) {
 	workers := limits.Concurrency
 	if workers < 1 {
 		workers = 1
@@ -230,13 +223,13 @@ func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, lim
 			}
 		}()
 	}
-	out := make([]TaskResult, 0, len(tasks))
 	for index := 0; index < len(tasks); index++ {
-		out = append(out, <-results)
+		result := <-results
+		if onResult != nil {
+			onResult(result)
+		}
 	}
 	group.Wait()
-	sort.SliceStable(out, func(i, j int) bool { return out[i].TaskID < out[j].TaskID })
-	return out
 }
 
 func capTaskLimit(taskLimit, schedulerLimit int) int {
@@ -293,7 +286,7 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate, modul
 			result = taskResult(task, report.ExecutionFailedStart, "module adapter panicked", started)
 		}
 	}()
-	ctx = context.WithValue(ctx, schedulerRateGateKey{}, schedulerRateGates{scan: rateGate, module: moduleRateGate})
+	ctx = requestgate.With(ctx, schedulerRateGates{scan: rateGate, module: moduleRateGate})
 	moduleResult := adapter.Run(ctx, task)
 	if parent.Err() != nil {
 		return taskResult(task, report.ExecutionCancelled, "execution cancelled", started)

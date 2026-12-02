@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -40,6 +41,15 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 		os.Exit(7)
 	case "sleep":
 		time.Sleep(2 * time.Second)
+	case "spawn-child":
+		child := exec.Command(os.Args[0], "-test.run=^TestProcessRunnerChildHelper$")
+		child.Env = []string{"PENTA_PROCESS_HELPER_MODE=sleep"}
+		child.Stdout, child.Stderr = os.Stdout, os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(98)
+		}
+		fmt.Fprintln(os.Stdout, "child started")
+		os.Exit(0)
 	case "large":
 		_, _ = os.Stdout.Write([]byte(strings.Repeat("x", 64<<10)))
 	case "stdin":
@@ -162,6 +172,20 @@ func TestProcessRunnerRecordsTimeoutAndCancellation(t *testing.T) {
 			t.Fatalf("result = %#v, want cancelled", result)
 		}
 	})
+}
+
+func TestProcessRunnerTimeoutStopsDescendantsHoldingOutputPipes(t *testing.T) {
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+	started := time.Now()
+	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
+		Timeout: 50 * time.Millisecond, Environment: []string{"PENTA_PROCESS_HELPER_MODE=spawn-child"},
+	})
+	if result.Status != report.ExecutionFailedTimeout {
+		t.Fatalf("result = %#v, want timeout", result)
+	}
+	if elapsed := time.Since(started); elapsed > 750*time.Millisecond {
+		t.Fatalf("Run() took %s after timeout; a child may still hold the output pipe", elapsed)
+	}
 }
 
 func TestProcessRunnerCapsOutput(t *testing.T) {

@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"penta/internal/netutil"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
@@ -81,13 +82,50 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if status != "" {
 		return scanner.ModuleResult{Status: status, Reason: reason}
 	}
-	args, targets, err := BuildArgs(task, targets)
+	targetGroups, err := splitTargetsByFamily(targets)
 	if err != nil {
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
 	}
-	process := adapter.Runner.Run(ctx, "nmap", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 32 << 20})
-	hosts, parseErr := ParseXML(process.Stdout)
-	scopedHosts, unexpectedHosts, unexpectedPorts := filterHostsToTargets(hosts, targets, task.Port)
+	var hosts []Host
+	type groupFailure struct {
+		family string
+		status report.ExecutionStatus
+		reason string
+	}
+	failures := make([]groupFailure, 0)
+	completedGroups := 0
+	for _, group := range targetGroups {
+		if err := ctx.Err(); err != nil {
+			failures = append(failures, groupFailure{family: group.name(), status: report.ExecutionCancelled, reason: "execution cancelled before the address-family scan started"})
+			break
+		}
+		args, _, argsErr := BuildArgs(task, group.targets)
+		if argsErr != nil {
+			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(argsErr.Error())}
+		}
+		process := adapter.Runner.Run(ctx, "nmap", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 32 << 20})
+		groupHosts, parseErr := ParseXML(process.Stdout)
+		hosts = append(hosts, groupHosts...)
+		if process.Status != report.ExecutionCompleted {
+			failures = append(failures, groupFailure{family: group.name(), status: process.Status, reason: process.Reason})
+			if process.Status == report.ExecutionCancelled || process.Status == report.ExecutionFailedTimeout ||
+				process.Status == report.ExecutionSkippedMissingTool || process.Status == report.ExecutionSkippedUnverifiedTool ||
+				process.Status == report.ExecutionFailedStart {
+				break
+			}
+			continue
+		}
+		if parseErr != nil {
+			failures = append(failures, groupFailure{family: group.name(), status: report.ExecutionFailedParse, reason: "Nmap returned malformed or incomplete XML output"})
+			continue
+		}
+		completedGroups++
+	}
+	allTargets := make([]string, 0)
+	for _, group := range targetGroups {
+		allTargets = append(allTargets, group.targets...)
+	}
+	scopedHosts, unexpectedHosts, unexpectedPorts := filterHostsToTargets(hosts, allTargets, task.Port)
 	result := Normalize(task, scopedHosts)
 	if unexpectedHosts > 0 {
 		appendNmapReason(&result, fmt.Sprintf("discarded %d Nmap host record(s) outside the requested target set", unexpectedHosts))
@@ -101,19 +139,20 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 			result.Status = report.ExecutionPartial
 		}
 	}
-	if process.Status != report.ExecutionCompleted {
-		result.Status = process.Status
-		appendNmapReason(&result, process.Reason)
-		if parseErr != nil && len(hosts) > 0 {
-			appendNmapReason(&result, "partial Nmap XML was retained")
+	if len(failures) > 0 {
+		for _, failure := range failures {
+			appendNmapReason(&result, fmt.Sprintf("Nmap %s batch %s: %s", failure.family, failure.status, security.Redact(failure.reason)))
 		}
-		return result
-	}
-	if parseErr != nil {
-		result.Status = report.ExecutionFailedParse
-		appendNmapReason(&result, "Nmap returned malformed or incomplete XML output")
-		if len(hosts) > 0 {
-			appendNmapReason(&result, "valid records decoded before the parse error were retained")
+		firstFailure := failures[0]
+		if firstFailure.status == report.ExecutionCancelled || firstFailure.status == report.ExecutionFailedTimeout {
+			result.Status = firstFailure.status
+		} else if len(targetGroups) == 1 || completedGroups == 0 && len(scopedHosts) == 0 {
+			result.Status = firstFailure.status
+		} else {
+			result.Status = report.ExecutionPartial
+		}
+		if len(scopedHosts) > 0 {
+			appendNmapReason(&result, "valid records parsed before or between address-family failures were retained")
 		}
 		return result
 	}
@@ -248,14 +287,16 @@ func probeRedisPING(ctx context.Context, address string, port int, timeout time.
 	defer cancel()
 	connection, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", net.JoinHostPort(parsed.Unmap().String(), strconv.Itoa(port)))
 	if err != nil {
-		return redisProbeIndeterminate, err
+		return redisProbeIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
+	stopClose := netutil.CloseOnContextDone(probeCtx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := probeCtx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
 	}
 	if _, err := io.WriteString(connection, "*1\r\n$4\r\nPING\r\n"); err != nil {
-		return redisProbeIndeterminate, err
+		return redisProbeIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
 	reader := bufio.NewReaderSize(connection, maxRedisResponseBytes)
 	line, err := reader.ReadSlice('\n')
@@ -263,7 +304,7 @@ func probeRedisPING(ctx context.Context, address string, port int, timeout time.
 		if err == nil {
 			err = fmt.Errorf("invalid or oversized Redis response line")
 		}
-		return redisProbeIndeterminate, err
+		return redisProbeIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
 	if string(line) == "+PONG\r\n" {
 		return redisProbeAccepted, nil
@@ -351,8 +392,10 @@ func probeFTPAuthTLS(ctx context.Context, address string, port int, timeout time
 	defer cancel()
 	connection, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", net.JoinHostPort(parsed.Unmap().String(), strconv.Itoa(port)))
 	if err != nil {
-		return ftpTLSIndeterminate, err
+		return ftpTLSIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
+	stopClose := netutil.CloseOnContextDone(probeCtx, connection)
+	defer stopClose()
 	defer connection.Close()
 	if deadline, ok := probeCtx.Deadline(); ok {
 		_ = connection.SetDeadline(deadline)
@@ -360,23 +403,23 @@ func probeFTPAuthTLS(ctx context.Context, address string, port int, timeout time
 	reader := bufio.NewReaderSize(connection, maxFTPReplyLineBytes)
 	greeting, err := readFTPReply(reader)
 	if err != nil {
-		return ftpTLSIndeterminate, err
+		return ftpTLSIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
 	if greeting == 120 {
 		greeting, err = readFTPReply(reader)
 		if err != nil {
-			return ftpTLSIndeterminate, err
+			return ftpTLSIndeterminate, classifyProbeIOError(probeCtx, err)
 		}
 	}
 	if greeting != 220 {
 		return ftpTLSIndeterminate, fmt.Errorf("FTP greeting was not ready")
 	}
 	if _, err := io.WriteString(connection, "AUTH TLS\r\n"); err != nil {
-		return ftpTLSIndeterminate, err
+		return ftpTLSIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
 	response, err := readFTPReply(reader)
 	if err != nil {
-		return ftpTLSIndeterminate, err
+		return ftpTLSIndeterminate, classifyProbeIOError(probeCtx, err)
 	}
 	switch response {
 	case 234:
@@ -388,6 +431,13 @@ func probeFTPAuthTLS(ctx context.Context, address string, port int, timeout time
 	default:
 		return ftpTLSIndeterminate, nil
 	}
+}
+
+func classifyProbeIOError(ctx context.Context, err error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
 }
 
 func readFTPReply(reader *bufio.Reader) (int, error) {
@@ -461,6 +511,9 @@ func addFTPProbeObservation(result *scanner.ModuleResult, address string, port i
 }
 
 func waitForNmapProbeRate(ctx context.Context, rate int) error {
+	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
+		return err
+	}
 	if rate < 1 || rate > 1000 {
 		return fmt.Errorf("invalid rate")
 	}
@@ -636,6 +689,7 @@ func BuildArgs(task scanner.Task, requestedTargets []string) ([]string, []string
 	}
 	targets := make([]string, 0, len(requestedTargets))
 	seen := make(map[string]struct{}, len(requestedTargets))
+	var addressFamilySet, ipv6 bool
 	for _, value := range requestedTargets {
 		parsed, err := target.Parse(value)
 		if err != nil || len(parsed) != 1 || (parsed[0].Kind != target.KindAddress && parsed[0].Kind != target.KindNetwork) || parsed[0].Port != 0 || parsed[0].Scheme != "" {
@@ -644,11 +698,19 @@ func BuildArgs(task scanner.Task, requestedTargets []string) ([]string, []string
 		if _, duplicate := seen[parsed[0].Host]; duplicate {
 			continue
 		}
+		isIPv6 := targetIsIPv6(parsed[0])
+		if addressFamilySet && ipv6 != isIPv6 {
+			return nil, nil, fmt.Errorf("Nmap requires IPv4 and IPv6 address families to be scanned separately")
+		}
+		addressFamilySet, ipv6 = true, isIPv6
 		seen[parsed[0].Host] = struct{}{}
 		targets = append(targets, parsed[0].Host)
 	}
 	sort.Strings(targets)
 	args := []string{"-n", "-Pn", "--disable-arp-ping", "-sT", "-sV"}
+	if ipv6 {
+		args = append(args, "-6")
+	}
 	if task.Preset == "deep" {
 		args = append(args, "--version-intensity", "7")
 	} else {
@@ -666,6 +728,52 @@ func BuildArgs(task scanner.Task, requestedTargets []string) ([]string, []string
 	)
 	args = append(args, targets...)
 	return args, targets, nil
+}
+
+type nmapTargetGroup struct {
+	ipv6    bool
+	targets []string
+}
+
+func (group nmapTargetGroup) name() string {
+	if group.ipv6 {
+		return "IPv6"
+	}
+	return "IPv4"
+}
+
+func splitTargetsByFamily(requestedTargets []string) ([]nmapTargetGroup, error) {
+	groups := []nmapTargetGroup{{targets: make([]string, 0)}, {ipv6: true, targets: make([]string, 0)}}
+	for _, value := range requestedTargets {
+		parsed, err := target.Parse(value)
+		if err != nil || len(parsed) != 1 || (parsed[0].Kind != target.KindAddress && parsed[0].Kind != target.KindNetwork) || parsed[0].Port != 0 || parsed[0].Scheme != "" {
+			return nil, fmt.Errorf("Nmap target must be an IP address or CIDR")
+		}
+		index := 0
+		if targetIsIPv6(parsed[0]) {
+			index = 1
+		}
+		groups[index].targets = append(groups[index].targets, parsed[0].Host)
+	}
+	result := make([]nmapTargetGroup, 0, len(groups))
+	for _, group := range groups {
+		if len(group.targets) > 0 {
+			result = append(result, group)
+		}
+	}
+	if len(result) == 0 {
+		return nil, fmt.Errorf("at least one authorized Nmap target is required")
+	}
+	return result, nil
+}
+
+func targetIsIPv6(endpoint target.Target) bool {
+	if endpoint.Kind == target.KindNetwork {
+		prefix, err := netip.ParsePrefix(endpoint.Host)
+		return err == nil && prefix.Addr().Is6()
+	}
+	address, err := netip.ParseAddr(endpoint.Host)
+	return err == nil && address.Is6()
 }
 
 func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {

@@ -19,6 +19,33 @@ import (
 
 const httpxFixture = `{"url":"https://example.org/","input":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200,"title":"Example","webserver":"nginx/1.25","location":"","tech":["nginx"],"header":{"Server":"nginx/1.25","X-Powered-By":"Express/4.17.1","Access-Control-Allow-Origin":"*","Access-Control-Allow-Credentials":"true","Content-Type":"text/html; charset=utf-8; boundary=private-response-body","Content-Length":"128","Set-Cookie":"session=private-token"},"body":"private-response-body"}`
 
+type httpRateGateProbe struct{ elapsed time.Duration }
+
+func (probe *httpRateGateProbe) Run(ctx context.Context, _ scanner.Task) scanner.ModuleResult {
+	started := time.Now()
+	for range 2 {
+		if err := waitForRequestRate(ctx, 1000); err != nil {
+			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "rate gate stopped"}
+		}
+	}
+	probe.elapsed = time.Since(started)
+	return scanner.ModuleResult{Status: report.ExecutionCompleted}
+}
+
+func TestHTTPFollowupRequestsUseScanWideRateGate(t *testing.T) {
+	probe := &httpRateGateProbe{}
+	result := (scanner.Scheduler{}).Run(context.Background(), scanner.Plan{
+		MaxRate: 1, MaxConcurrency: 1,
+		Tasks: []scanner.Task{{ID: "http-gate", ModuleID: "http-analysis", Action: scope.ActionActive, Rate: 1, Concurrency: 1, Timeout: 5 * time.Second}},
+	}, map[string]scanner.Adapter{"http-analysis": probe}, scanner.SchedulerLimits{Rate: 1, Concurrency: 1}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionCompleted {
+		t.Fatalf("scan result = %#v", result.Tasks)
+	}
+	if probe.elapsed < 1700*time.Millisecond {
+		t.Fatalf("two follow-up requests completed in %s; scheduler-wide 1 request/second pacing was not applied", probe.elapsed)
+	}
+}
+
 func TestParseHTTPXJSONLRetainsValidLinesAndRedactsHeaders(t *testing.T) {
 	input := httpxFixture + "\ninvalid-json\n{\"url\":\"https://api.example.org/\",\"status_code\":204}\n"
 	records, err := ParseJSONL([]byte(input))

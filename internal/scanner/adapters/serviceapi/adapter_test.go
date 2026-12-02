@@ -87,6 +87,44 @@ func TestDockerAPIUsesOnlyVersionAndSingleContainerRead(t *testing.T) {
 	}
 }
 
+func TestDockerVersionEndpointRejectsContainerListShape(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		paths = append(paths, request.URL.RequestURI())
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(response, `[]`)
+	}))
+	defer server.Close()
+
+	task := networkTask(t, dockerModule, "docker_api", "DOCKER_API_GET", server.URL)
+	result := (Adapter{}).Run(context.Background(), task)
+	if len(paths) != 1 || paths[0] != "/version" {
+		t.Fatalf("Docker follow-up paths = %v, want only /version until valid version metadata is returned", paths)
+	}
+	if len(result.Findings) != 0 {
+		t.Fatalf("invalid Docker version response produced findings: %#v", result.Findings)
+	}
+}
+
+func TestDockerContainerListEndpointRejectsVersionObjectShape(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
+		paths = append(paths, request.URL.RequestURI())
+		response.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(response, `{"Version":"27.5.1","ApiVersion":"1.47"}`)
+	}))
+	defer server.Close()
+
+	task := networkTask(t, dockerModule, "docker_api", "DOCKER_API_GET", server.URL)
+	result := (Adapter{}).Run(context.Background(), task)
+	if len(paths) != 2 || paths[0] != "/version" || paths[1] != "/v1.47/containers/json?all=0&limit=1" {
+		t.Fatalf("Docker request paths = %v, want the fixed version then one versioned listing", paths)
+	}
+	if len(result.Findings) != 0 {
+		t.Fatalf("version-shaped listing response produced a container-exposure finding: %#v", result.Findings)
+	}
+}
+
 func TestDockerFollowUpRequestConsumesSchedulerAndModuleRateSlots(t *testing.T) {
 	var requestTimes []time.Time
 	server := httptest.NewServer(http.HandlerFunc(func(response http.ResponseWriter, request *http.Request) {
@@ -322,18 +360,18 @@ func TestHTTPSProbeRecordsNegotiatedTLS(t *testing.T) {
 
 func TestPayloadParsersRejectMalformedDuplicateAndUnexpectedData(t *testing.T) {
 	tests := []struct {
-		name, module string
-		body         string
+		name, module, path string
+		body               string
 	}{
-		{name: "search duplicate field", module: "search-api-audit", body: `{"version":{"number":"8.1.0"},"version":{"number":"8.2.0"},"tagline":"You Know, for Search"}`},
-		{name: "search malformed version", module: "search-api-audit", body: `{"version":{"number":"8.x"},"tagline":"You Know, for Search"}`},
-		{name: "docker non-array", module: "docker-api-audit", body: `{"items":[]}`},
-		{name: "kubernetes wrong kind", module: "kubernetes-api-audit", body: `{"apiVersion":"v1","kind":"PodList","items":[]}`},
-		{name: "malformed JSON", module: "kubernetes-api-audit", body: `{"kind":`},
+		{name: "search duplicate field", module: "search-api-audit", path: "/", body: `{"version":{"number":"8.1.0"},"version":{"number":"8.2.0"},"tagline":"You Know, for Search"}`},
+		{name: "search malformed version", module: "search-api-audit", path: "/", body: `{"version":{"number":"8.x"},"tagline":"You Know, for Search"}`},
+		{name: "docker non-array listing", module: "docker-api-audit", path: "/v1.47/containers/json", body: `{"items":[]}`},
+		{name: "kubernetes wrong kind", module: "kubernetes-api-audit", path: "/api/v1/namespaces", body: `{"apiVersion":"v1","kind":"PodList","items":[]}`},
+		{name: "malformed JSON", module: "kubernetes-api-audit", path: "/version", body: `{"kind":`},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if _, err := parsePayload(test.module, []byte(test.body)); err == nil {
+			if _, err := parsePayload(test.module, test.path, []byte(test.body)); err == nil {
 				t.Fatal("parsePayload() accepted an invalid response")
 			}
 		})

@@ -35,24 +35,30 @@ func TestCompareCommandReadsSavedReportsAndPrintsJSON(t *testing.T) {
 			preset = "deep"
 			modules = append(modules, "tls-audit")
 		}
+		planJSON := []byte(`{"profile_id":"web-application","targets":[{"kind":"domain","host":"app.example.test","scheme":"https","port":443}],"include_modules":["http-analysis"],"exclude_modules":[],"ports":[443],"tasks":[{"module_id":"http-analysis","target":{"kind":"domain","host":"app.example.test","scheme":"https","port":443},"port":443}]}`)
+		if index == 1 {
+			planJSON = []byte(`{"profile_id":"web-application","targets":[{"kind":"domain","host":"app.example.test","scheme":"https","port":443}],"include_modules":["http-analysis","tls-audit"],"exclude_modules":[],"ports":[443,8443],"tasks":[{"module_id":"http-analysis","target":{"kind":"domain","host":"app.example.test","scheme":"https","port":443},"port":443},{"module_id":"tls-audit","target":{"kind":"domain","host":"app.example.test","scheme":"https","port":443},"port":8443}]}`)
+		}
 		if err := store.CreateScan(context.Background(), storage.ScanRecord{
 			ID: scanID, EngagementID: engagementID, EngagementName: "authorized comparison fixture",
 			ProfileID: "web-application", Preset: preset, Status: "completed",
 			ScopeYAML: "engagement:\n  name: fixture\n  authorized: true\n", Targets: []string{"app.example.test"},
-			Modules: modules, PlanJSON: []byte(`{"profile_id":"web-application"}`), StartedAt: started.Add(time.Duration(index) * time.Hour),
+			Modules: modules, PlanJSON: planJSON, StartedAt: started.Add(time.Duration(index) * time.Hour),
 		}); err != nil {
 			t.Fatalf("CreateScan(%s): %v", scanID, err)
 		}
 		assets := []report.Asset{{ID: "host-1", Type: "host", Name: "app.example.test", Confidence: 1}}
+		exclusions := []string{"port:8443"}
 		if index == 0 {
 			assets[0].Description = "older metadata"
 		} else {
+			exclusions = []string{"port:443"}
 			assets[0].Description = "newer metadata"
 			assets = append(assets, report.Asset{ID: "service-host", Type: "host", Name: "api.example.test", Confidence: 1})
 		}
 		if err := store.PersistScanReport(context.Background(), scanID, engagementID, report.Report{
 			ID: scanID, Title: "Comparison fixture", GeneratedAt: started.Add(time.Duration(index) * time.Hour),
-			Scope: report.AuditScope{Targets: []string{"app.example.test"}}, Assets: assets,
+			Scope: report.AuditScope{Targets: []string{"app.example.test"}, Exclusions: exclusions}, Assets: assets,
 		}); err != nil {
 			t.Fatalf("PersistScanReport(%s): %v", scanID, err)
 		}
@@ -74,8 +80,13 @@ func TestCompareCommandReadsSavedReportsAndPrintsJSON(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &comparison); err != nil {
 		t.Fatalf("compare output is not JSON: %v: %s", err, output.String())
 	}
-	if comparison.BaseScanID != "scan-compare-old" || comparison.CurrentScanID != "scan-compare-new" || len(comparison.Added) != 1 || comparison.Added[0].ID != "service-host" || len(comparison.Changed) != 2 || !appHasComparisonChange(comparison.Changed, "asset", "host-1") || !appHasComparisonChange(comparison.Changed, "scan_context", "scan_context") {
+	if comparison.BaseScanID != "scan-compare-old" || comparison.CurrentScanID != "scan-compare-new" || len(comparison.Added) != 1 || comparison.Added[0].ID != "service-host" || len(comparison.Changed) != 3 || !appHasComparisonChange(comparison.Changed, "asset", "host-1") || !appHasComparisonChange(comparison.Changed, "scope", "scope") || !appHasComparisonChange(comparison.Changed, "scan_context", "scan_context") {
 		t.Fatalf("unexpected scan comparison: %#v", comparison)
+	}
+	var currentContext report.ScanContext
+	contextChange := findAppComparisonChange(comparison.Changed, "scan_context", "scan_context")
+	if contextChange == nil || json.Unmarshal(contextChange.After, &currentContext) != nil || len(currentContext.Ports) != 2 || len(currentContext.TaskSelection) != 2 || len(currentContext.Targets) != 1 || currentContext.Targets[0] != "https://app.example.test:443" {
+		t.Fatalf("comparison omitted saved effective plan context: %#v / %#v", contextChange, currentContext)
 	}
 	artifact, err := os.ReadFile(filepath.Join(root, artifactPath))
 	if err != nil {
@@ -110,6 +121,15 @@ func appHasComparisonChange(items []report.ComparisonChange, kind, id string) bo
 		}
 	}
 	return false
+}
+
+func findAppComparisonChange(items []report.ComparisonChange, kind, id string) *report.ComparisonChange {
+	for index := range items {
+		if items[index].EntityType == kind && items[index].ID == id {
+			return &items[index]
+		}
+	}
+	return nil
 }
 
 func TestExitCodeDistinguishesThresholdFailureFromOtherErrors(t *testing.T) {

@@ -439,11 +439,11 @@ func authorize(task scanner.Task, host string, port int, action scope.Action) er
 }
 
 func waitProbe(ctx context.Context, pacer Pacer, rate int) error {
-	if pacer != nil {
-		return pacer.Wait(ctx)
-	}
 	if paced, err := scanner.WaitForAdditionalRequest(ctx); paced || err != nil {
 		return err
+	}
+	if pacer != nil {
+		return pacer.Wait(ctx)
 	}
 	if rate < 1 {
 		rate = 1

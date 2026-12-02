@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -266,6 +267,51 @@ func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
 	}
 }
 
+func TestBuildArgsEnablesIPv6ScanningForIPv6Targets(t *testing.T) {
+	task := scanner.Task{
+		Target: target.Target{Kind: target.KindAddress, Host: "2001:db8::10"},
+		Port:   443, Rate: 5, Concurrency: 2, Preset: "standard",
+	}
+	args, targets, err := BuildArgs(task, []string{"2001:db8::10"})
+	if err != nil {
+		t.Fatalf("BuildArgs(): %v", err)
+	}
+	if !containsArg(args, "-6") {
+		t.Fatalf("IPv6 Nmap invocation is missing -6: %v", args)
+	}
+	if len(targets) != 1 || targets[0] != "2001:db8::10" {
+		t.Fatalf("IPv6 targets = %v, want the authorized IPv6 endpoint", targets)
+	}
+
+	task.Target = target.Target{Kind: target.KindAddress, Host: "192.0.2.10"}
+	ipv4Args, _, err := BuildArgs(task, []string{"192.0.2.10"})
+	if err != nil {
+		t.Fatalf("BuildArgs(IPv4): %v", err)
+	}
+	if containsArg(ipv4Args, "-6") {
+		t.Fatalf("IPv4 Nmap invocation unexpectedly enables IPv6: %v", ipv4Args)
+	}
+}
+
+func TestBuildArgsRejectsMixedIPFamiliesForOneNmapInvocation(t *testing.T) {
+	task := scanner.Task{
+		Target: target.Target{Kind: target.KindAddress, Host: "192.0.2.10"},
+		Port:   443, Rate: 5, Concurrency: 2, Preset: "standard",
+	}
+	if _, _, err := BuildArgs(task, []string{"192.0.2.10", "2001:db8::10"}); err == nil || !strings.Contains(err.Error(), "address families") {
+		t.Fatalf("BuildArgs(mixed IP families) error = %v, want an explicit family separation error", err)
+	}
+}
+
+func containsArg(args []string, wanted string) bool {
+	for _, arg := range args {
+		if arg == wanted {
+			return true
+		}
+	}
+	return false
+}
+
 func TestBuildArgsSelectsFixedNSEScriptsByPreset(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -423,6 +469,63 @@ func TestNmapAdapterRunsAgainstLoopbackWhenToolIsAvailable(t *testing.T) {
 		}
 	}
 	t.Fatalf("Nmap did not identify the loopback listener as open on %d: %#v", port, result.Assets)
+}
+
+func TestAdapterRunsIPv4AndIPv6TargetsInSeparateNmapInvocations(t *testing.T) {
+	workspace := t.TempDir()
+	argsPath := filepath.Join(workspace, "nmap-args.txt")
+	binaryPath := filepath.Join(workspace, "nmap")
+	fixture := `<nmaprun scanner="nmap">
+<host><status state="up"/><address addr="192.0.2.10" addrtype="ipv4"/><ports><port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port></ports></host>
+<host><status state="up"/><address addr="2001:db8::10" addrtype="ipv6"/><ports><port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port></ports></host>
+</nmaprun>`
+	script := fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\ncat <<'PENTAGRA_XML'\n%s\nPENTAGRA_XML\n", argsPath, fixture)
+	if err := os.WriteFile(binaryPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	toolStatus := toolmanager.ToolStatus{ToolID: "nmap", Status: toolmanager.StatusInstalled, Version: "7.95", Path: binaryPath}
+	runner := &scanner.ProcessRunner{Tools: statusResolverStub{status: toolStatus}, Workspace: workspace}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "dual-stack Nmap test", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"dual.example.test"}, IPs: []string{"192.0.2.10", "2001:db8::10"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 5, MaxConcurrency: 1, MaxHosts: 2,
+			AllowedPorts: []int{80}, AllowedMethods: []string{"NETWORK_SERVICE_AUDIT"}, AllowedCategories: []string{"network"},
+		},
+	}
+	task := scanner.Task{
+		ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindDomain, Host: "dual.example.test"},
+		Port: 80, Action: scope.ActionActive, Category: "network", Method: "NETWORK_SERVICE_AUDIT",
+		Rate: 1, Concurrency: 1, HostsRequested: 1, Preset: "standard", Timeout: 5 * time.Second,
+		AuthorizedScope: authorized,
+	}
+	result := (Adapter{Runner: runner, Resolver: resolverStub{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10"), netip.MustParseAddr("2001:db8::10")}}}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted {
+		t.Fatalf("dual-stack Nmap status=%s reason=%q", result.Status, result.Reason)
+	}
+	seenHosts := map[string]bool{}
+	for _, asset := range result.Assets {
+		if asset.Type == "host" {
+			seenHosts[asset.Address] = true
+		}
+	}
+	if len(seenHosts) != 2 || !seenHosts["192.0.2.10"] || !seenHosts["2001:db8::10"] {
+		t.Fatalf("dual-stack Nmap host assets = %#v, want both authorized addresses", seenHosts)
+	}
+	data, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatalf("read invocation arguments: %v", err)
+	}
+	invocations := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(invocations) != 2 {
+		t.Fatalf("Nmap invocation count = %d, want one per address family: %q", len(invocations), data)
+	}
+	if strings.Contains(invocations[0], "-6") || !strings.Contains(invocations[0], "192.0.2.10") {
+		t.Errorf("IPv4 invocation arguments = %q", invocations[0])
+	}
+	if !strings.Contains(" "+invocations[1]+" ", " -6 ") || !strings.Contains(invocations[1], "2001:db8::10") {
+		t.Errorf("IPv6 invocation arguments = %q", invocations[1])
+	}
 }
 
 func TestAuthorizedAddressFilterUsesOnlyExplicitlyScopedIPs(t *testing.T) {

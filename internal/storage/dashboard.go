@@ -431,6 +431,7 @@ func (store *Store) GetDashboardEvidence(ctx context.Context, id string) (Dashbo
 
 func (store *Store) SaveDashboardNote(ctx context.Context, input DashboardNote) (DashboardNote, error) {
 	input.Title = strings.TrimSpace(input.Title)
+	updating := input.ID != ""
 	if input.ID != "" && !stableIDPattern.MatchString(input.ID) {
 		return DashboardNote{}, errors.New("note ID is invalid")
 	}
@@ -477,6 +478,9 @@ func (store *Store) SaveDashboardNote(ctx context.Context, input DashboardNote) 
 		return DashboardNote{}, fmt.Errorf("read existing note: %w", err)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
+		if updating {
+			return DashboardNote{}, sql.ErrNoRows
+		}
 		created = formatTime(now)
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO notes(id, project_id, title, content, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET title=excluded.title, content=excluded.content, updated_at=excluded.updated_at`, input.ID, input.Title, input.Content, created, formatTime(now)); err != nil {
