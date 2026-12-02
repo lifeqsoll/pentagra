@@ -17,6 +17,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	localadapter "penta/internal/scanner/adapters/local"
+	mongodbadapter "penta/internal/scanner/adapters/mongodb"
 	mysqladapter "penta/internal/scanner/adapters/mysql"
 	"penta/internal/scanner/adapters/nuclei"
 	postgresadapter "penta/internal/scanner/adapters/postgres"
@@ -234,6 +235,9 @@ func TestBuildScanAdaptersRegisterPostgreSQLModulesWithRuntimeCredentials(t *tes
 	}
 	if _, ok := adapters["mysql-capability"].(mysqladapter.Adapter); !ok {
 		t.Fatalf("mysql-capability adapter has type %T", adapters["mysql-capability"])
+	}
+	if _, ok := adapters["mongodb-capability"].(mongodbadapter.Adapter); !ok {
+		t.Fatalf("mongodb-capability adapter has type %T", adapters["mongodb-capability"])
 	}
 	if _, err := json.Marshal(scanner.Task{ModuleID: "postgres-inventory"}); err != nil {
 		t.Fatal(err)

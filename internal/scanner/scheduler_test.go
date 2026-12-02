@@ -173,6 +173,33 @@ func TestSchedulerClampsRequestedLimitsAndReportsMissingAdapter(t *testing.T) {
 	}
 }
 
+func TestSchedulerEnforcesLowerPerModuleRateAlongsideScanRate(t *testing.T) {
+	plan := Plan{
+		MaxConcurrency: 2,
+		MaxRate:        10,
+		Tasks: []Task{
+			{ID: "module-one", ModuleID: "throttled-probe", Action: scope.ActionActive, Rate: 1, Concurrency: 2, Timeout: 3 * time.Second},
+			{ID: "module-two", ModuleID: "throttled-probe", Action: scope.ActionActive, Rate: 1, Concurrency: 2, Timeout: 3 * time.Second},
+		},
+	}
+	started := make(chan time.Time, 2)
+	adapter := adapterFunc(func(_ context.Context, task Task) ModuleResult {
+		started <- time.Now()
+		return completedResult(task)
+	})
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"throttled-probe": adapter}, SchedulerLimits{Concurrency: 2, Rate: 10}, nil)
+	if len(result.Tasks) != 2 || result.Tasks[0].Status != report.ExecutionCompleted || result.Tasks[1].Status != report.ExecutionCompleted {
+		t.Fatalf("scheduled tasks = %#v, want both completed", result.Tasks)
+	}
+	first, second := <-started, <-started
+	if gap := second.Sub(first); gap < 850*time.Millisecond && gap > -850*time.Millisecond {
+		if gap < 0 {
+			gap = -gap
+		}
+		t.Fatalf("same-module task starts were only %s apart; module rate=1 should apply under scan rate=10", gap)
+	}
+}
+
 func TestSchedulerHonorsLowerRequestedLimits(t *testing.T) {
 	plan := Plan{MaxConcurrency: 4, MaxRate: 10, Tasks: []Task{{ID: "one", ModuleID: "probe", Concurrency: 4, Rate: 10}}}
 	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapterFunc(func(_ context.Context, task Task) ModuleResult {

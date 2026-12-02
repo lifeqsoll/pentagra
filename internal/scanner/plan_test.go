@@ -244,6 +244,44 @@ func TestMySQLProfilePlansOnlyExplicitAuthorizedPort(t *testing.T) {
 	}
 }
 
+func TestMongoDBProfilePlansOnlyExplicitAuthorizedPort(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "MongoDB planner test", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{27017}, AllowedMethods: []string{"DNS_QUERY", "MONGODB_CAPABILITY"},
+			AllowedCategories: []string{"dns", "mongodb"},
+		},
+	}
+	plan, err := BuildPlan("mongodb", nil, nil, "standard", parsedTargets(t, "127.0.0.1:27017"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(mongodb): %v", err)
+	}
+	var mongodbTask *Task
+	for index := range plan.Tasks {
+		if plan.Tasks[index].ModuleID == "mongodb-capability" {
+			mongodbTask = &plan.Tasks[index]
+		}
+	}
+	if mongodbTask == nil || mongodbTask.Port != 27017 || mongodbTask.InitialStatus != "" {
+		t.Fatalf("MongoDB profile plan = %#v, want an authorized explicit-port capability check", plan.Tasks)
+	}
+	denied, err := BuildPlan("mongodb", nil, nil, "standard", parsedTargets(t, "127.0.0.1:27018"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan(out-of-scope MongoDB port): %v", err)
+	}
+	for _, task := range denied.Tasks {
+		if task.ModuleID == "mongodb-capability" && task.InitialStatus != report.ExecutionDeniedScope {
+			t.Fatalf("out-of-scope MongoDB task = %#v, want explicit scope denial", task)
+		}
+	}
+}
+
 func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 	for _, test := range []struct {
 		id, category, method string
@@ -253,6 +291,7 @@ func TestPhase6AdapterModulesHaveExplicitScopeCategoryAndMethod(t *testing.T) {
 		{"email-dns-audit", "email", "EMAIL_DNS"},
 		{"mail-starttls-audit", "email", "MAIL_STARTTLS_METADATA"},
 		{"mysql-capability", "mysql", "MYSQL_CAPABILITY"},
+		{"mongodb-capability", "mongodb", "MONGODB_CAPABILITY"},
 	} {
 		category, method := categoryAndMethod(modules.Module{ID: test.id})
 		if category != test.category || method != test.method {

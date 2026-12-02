@@ -3,7 +3,7 @@ version: 0.1.0
 description: Collect DNS A, AAAA, CNAME, NS, MX, TXT, SOA, and CAA answers with structured provenance.
 status: implemented
 dependencies: []
-applicable_profiles: [https-landing, web-application, rest-api, dns-server, mail-security, postgresql, mysql, proxy-vpn, passive-attack-surface]
+applicable_profiles: [https-landing, web-application, rest-api, dns-server, mail-security, postgresql, mysql, mongodb, proxy-vpn, passive-attack-surface]
 required_tools: [dnsx]
 permissions: [network:passive]
 risk_level: low

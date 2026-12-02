@@ -158,7 +158,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				if module.ID == "passive-subdomain-discovery" {
 					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
 				}
-				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "panel-fingerprint") && endpoint.Kind == target.KindDomain {
+				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint") && endpoint.Kind == target.KindDomain {
 					task.MaxResolvedAddresses = addressBudgets[endpointKey(endpoint)]
 				}
 				task.ID = taskID(module.ID, endpoint, port)
@@ -447,6 +447,8 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "postgresql", "PG_AUTH_READONLY"
 	case "mysql-capability":
 		return "mysql", "MYSQL_CAPABILITY"
+	case "mongodb-capability":
+		return "mongodb", "MONGODB_CAPABILITY"
 	default:
 		category := strings.SplitN(module.ID, "-", 2)[0]
 		return category, strings.ToUpper(strings.ReplaceAll(module.ID, "-", "_"))

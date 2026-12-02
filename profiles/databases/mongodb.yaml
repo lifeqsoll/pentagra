@@ -1,0 +1,9 @@
+id: mongodb
+name: MongoDB
+description: MongoDB wire-protocol metadata and bounded unauthenticated database-name visibility audit.
+category: databases
+status: implemented
+modules:
+  - dns-inventory
+  - mongodb-capability
+tags: [database, mongodb]

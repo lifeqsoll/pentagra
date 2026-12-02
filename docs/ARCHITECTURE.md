@@ -21,9 +21,9 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 - `internal/scope` validates policy documents and authorizes each planned operation.
 - `internal/modules` and `internal/profiles` load strict embedded YAML registries.
 - `internal/scanner` builds plans, schedules dependency-aware tasks, applies execution limits, and persists task results.
-- `internal/scanner/adapters` contains structured DNS, email, HTTP, Nmap, Nuclei, MySQL/MariaDB, PostgreSQL, Proxy/VPN, TLS, and local inventory adapters.
+- `internal/scanner/adapters` contains structured DNS, email, HTTP, Nmap, Nuclei, MongoDB, MySQL/MariaDB, PostgreSQL, Proxy/VPN, TLS, and local inventory adapters.
 - `internal/scanner/process` resolves registered executables through the Tool Manager and runs argument vectors with bounded output, contexts, timeouts, and sanitized statuses.
-- `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, bounded Docker/Podman configuration metadata collection, and offline Kubernetes manifest checks. The MySQL/MariaDB adapter performs its bounded protocol exchange directly and does not issue SQL.
+- `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, bounded Docker/Podman configuration metadata collection, and offline Kubernetes manifest checks. The MySQL/MariaDB adapter performs its bounded protocol exchange directly and does not issue SQL. The MongoDB adapter uses the pinned official BSON package for bounded OP_MSG encoding and parsing; it reads no collections or documents.
 - `internal/report` validates and serializes evidence-backed findings and graph relations.
 - `internal/storage` owns SQLite migrations, scan checkpoints, graph reads and upserts, dashboard notes, note history, and attachments.
 - `internal/dashboard` serves the loopback API, authentication bootstrap, export handlers, and embedded web assets.

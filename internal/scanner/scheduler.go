@@ -13,6 +13,40 @@ import (
 
 type Scheduler struct{}
 
+type schedulerRateGateKey struct{}
+
+type schedulerRateGates struct {
+	scan   *rateGate
+	module *rateGate
+}
+
+func (gates schedulerRateGates) Wait(ctx context.Context) error {
+	if gates.module != nil {
+		if err := gates.module.Wait(ctx); err != nil {
+			return err
+		}
+	}
+	if gates.scan != nil && gates.scan != gates.module {
+		return gates.scan.Wait(ctx)
+	}
+	return nil
+}
+
+// WaitForAdditionalRequest consumes another slot from the scan-wide and
+// module-specific rate gates for adapter operations performed after the
+// scheduler starts a task. It returns paced=false when the context was not
+// created by Scheduler.
+func WaitForAdditionalRequest(ctx context.Context) (paced bool, err error) {
+	if ctx == nil {
+		return false, nil
+	}
+	gates, ok := ctx.Value(schedulerRateGateKey{}).(schedulerRateGates)
+	if !ok || gates.scan == nil && gates.module == nil {
+		return false, nil
+	}
+	return true, gates.Wait(ctx)
+}
+
 func (Scheduler) Run(ctx context.Context, plan Plan, adapters map[string]Adapter, requested SchedulerLimits, progress func(TaskResult)) ScanResult {
 	if ctx == nil {
 		ctx = context.Background()
@@ -48,6 +82,7 @@ func (Scheduler) Run(ctx context.Context, plan Plan, adapters map[string]Adapter
 	}
 	done := make(map[string]TaskResult, len(plan.Tasks))
 	rateGate := newRateGate(limits.Rate)
+	moduleRateGates := buildModuleRateGates(plan.Tasks, limits.Rate)
 	for len(pending) > 0 {
 		var ready []Task
 		var resolved []TaskResult
@@ -120,7 +155,7 @@ func (Scheduler) Run(ctx context.Context, plan Plan, adapters map[string]Adapter
 			continue
 		}
 
-		waveResults := runWave(ctx, ready, adapters, limits, rateGate)
+		waveResults := runWave(ctx, ready, adapters, limits, rateGate, moduleRateGates)
 		for _, taskResult := range waveResults {
 			done[taskResult.TaskID] = taskResult
 			delete(pending, taskResult.TaskID)
@@ -169,7 +204,7 @@ func clampSchedulerLimits(plan Plan, requested SchedulerLimits) SchedulerLimits 
 	return SchedulerLimits{Concurrency: concurrency, Rate: rate}
 }
 
-func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, limits SchedulerLimits, rateGate *rateGate) []TaskResult {
+func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, limits SchedulerLimits, rateGate *rateGate, moduleRateGates map[string]*rateGate) []TaskResult {
 	workers := limits.Concurrency
 	if workers < 1 {
 		workers = 1
@@ -191,7 +226,7 @@ func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, lim
 			for task := range jobs {
 				task.Concurrency = capTaskLimit(task.Concurrency, limits.Concurrency)
 				task.Rate = capTaskLimit(task.Rate, limits.Rate)
-				results <- runTask(ctx, task, adapters[task.ModuleID], rateGate)
+				results <- runTask(ctx, task, adapters[task.ModuleID], rateGate, moduleRateGates[task.ModuleID])
 			}
 		}()
 	}
@@ -214,7 +249,7 @@ func capTaskLimit(taskLimit, schedulerLimit int) int {
 	return taskLimit
 }
 
-func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateGate) (result TaskResult) {
+func runTask(parent context.Context, task Task, adapter Adapter, rateGate, moduleRateGate *rateGate) (result TaskResult) {
 	startedAt := time.Now()
 	started := startedAt.UTC()
 	result = taskResult(task, report.ExecutionFailedStart, "adapter did not return a task result", started)
@@ -231,7 +266,7 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 	}
 	defer cancel()
 	if requiresRateGate(task.Action) {
-		if err := rateGate.Wait(ctx); err != nil {
+		if err := (schedulerRateGates{scan: rateGate, module: moduleRateGate}).Wait(ctx); err != nil {
 			if parent.Err() != nil {
 				return taskResult(task, report.ExecutionCancelled, "execution cancelled while waiting for rate limit", started)
 			}
@@ -258,6 +293,7 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 			result = taskResult(task, report.ExecutionFailedStart, "module adapter panicked", started)
 		}
 	}()
+	ctx = context.WithValue(ctx, schedulerRateGateKey{}, schedulerRateGates{scan: rateGate, module: moduleRateGate})
 	moduleResult := adapter.Run(ctx, task)
 	if parent.Err() != nil {
 		return taskResult(task, report.ExecutionCancelled, "execution cancelled", started)
@@ -280,6 +316,29 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate *rateG
 		result.Reason = "module adapter reported " + string(result.Status)
 	}
 	return result
+}
+
+func buildModuleRateGates(tasks []Task, scanRate int) map[string]*rateGate {
+	rates := make(map[string]int)
+	for _, task := range tasks {
+		if !requiresRateGate(task.Action) {
+			continue
+		}
+		rate := task.Rate
+		if rate < 1 || rate > scanRate {
+			rate = scanRate
+		}
+		if current, exists := rates[task.ModuleID]; !exists || rate < current {
+			rates[task.ModuleID] = rate
+		}
+	}
+	gates := make(map[string]*rateGate)
+	for moduleID, rate := range rates {
+		if rate < scanRate {
+			gates[moduleID] = newRateGate(rate)
+		}
+	}
+	return gates
 }
 
 func initialTaskResult(task Task) TaskResult {

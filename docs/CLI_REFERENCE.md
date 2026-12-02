@@ -77,7 +77,7 @@ Supported presets are `passive`, `standard`, and `deep`; the default is `standar
 
 Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
 
-All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL and MySQL/MariaDB checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
+All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, and PostgreSQL, MySQL/MariaDB, and MongoDB checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
 Every scan profile creates resumable SQLite task records. For exact profile/module coverage and technical limits, see [Current Execution Coverage](CAPABILITIES.md).
 
@@ -110,6 +110,15 @@ penta scan --profile mysql --target AUTHORIZED_DB:3306 --ports 3306 \
 ```
 
 The scope must allow category `mysql`, method `MYSQL_CAPABILITY`, and port `3306` (or the selected port). A domain target also needs its resolved destination IPs listed in scope for the active connection.
+
+The `mongodb` profile sends a fixed `hello` followed by one read-only `listDatabases` request only when the server's wire-version metadata permits it. It retains the database count, not database names, and reads no collections or documents.
+
+```sh
+penta scan --profile mongodb --target AUTHORIZED_DB:27017 --ports 27017 \
+  --preset standard --scope SCOPE.yaml --ack-authorized --json
+```
+
+The scope must allow category `mongodb`, method `MONGODB_CAPABILITY`, and the selected TCP port. Domain targets also require the destination IP to be explicitly in scope. The adapter attempts TLS first; certificate identity is checked separately by `tls-audit`.
 
 ## Resume and reports
 

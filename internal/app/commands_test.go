@@ -464,6 +464,7 @@ func TestOrchestratedProfilesUseAdaptersByDefault(t *testing.T) {
 		{profile: "passive-attack-surface", target: "mail.example.test", modules: []string{"dns-inventory", "passive-subdomain-discovery"}},
 		{profile: "network-service-audit", target: "127.0.0.1", modules: []string{"network-service-audit"}},
 		{profile: "mysql", target: "127.0.0.1:3306", modules: []string{"dns-inventory", "mysql-capability"}},
+		{profile: "mongodb", target: "127.0.0.1:27017", modules: []string{"dns-inventory", "mongodb-capability"}},
 	}
 	for _, test := range tests {
 		t.Run(test.profile, func(t *testing.T) {
@@ -606,6 +607,8 @@ func defaultProfileTestTarget(profileID string) string {
 		return "127.0.0.1:5432"
 	case "mysql":
 		return "127.0.0.1:3306"
+	case "mongodb":
+		return "127.0.0.1:27017"
 	case "proxy-vpn":
 		return "http://127.0.0.1:80"
 	case "dns-server", "passive-attack-surface":
@@ -631,9 +634,9 @@ policy:
   max_rate: 1000
   max_concurrency: 64
   max_hosts: 32
-  allowed_ports: [22, 25, 80, 110, 143, 443, 465, 3306, 5432, 587, 993, 995]
-  allowed_methods: [DNS_QUERY, SUBDOMAIN_DISCOVERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, TLS_HANDSHAKE, HEAD, NUCLEI_HTTP_SAFE, NETWORK_SERVICE_AUDIT, PG_SSL_REQUEST, PG_AUTH_READONLY, MYSQL_CAPABILITY, LOCAL_READ]
-  allowed_categories: [dns, email, http, tls, vulnerability, network, mysql, postgresql, local_inventory]
+  allowed_ports: [22, 25, 80, 110, 143, 443, 465, 3306, 5432, 587, 993, 995, 27017]
+  allowed_methods: [DNS_QUERY, SUBDOMAIN_DISCOVERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, TLS_HANDSHAKE, HEAD, NUCLEI_HTTP_SAFE, NETWORK_SERVICE_AUDIT, PG_SSL_REQUEST, PG_AUTH_READONLY, MYSQL_CAPABILITY, MONGODB_CAPABILITY, LOCAL_READ]
+  allowed_categories: [dns, email, http, tls, vulnerability, network, mysql, mongodb, postgresql, local_inventory]
 `
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
@@ -1554,9 +1557,9 @@ policy:
   max_rate: 1
   max_concurrency: 1
   max_hosts: 4
-  allowed_ports: [25, 465, 587, 110, 995, 143, 993, 80, 443, 3306]
-  allowed_methods: [DNS_QUERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, SUBDOMAIN_DISCOVERY, NETWORK_SERVICE_AUDIT, MYSQL_CAPABILITY]
-  allowed_categories: [dns, email, network, mysql]
+  allowed_ports: [25, 465, 587, 110, 995, 143, 993, 80, 443, 3306, 27017]
+  allowed_methods: [DNS_QUERY, EMAIL_DNS, MAIL_STARTTLS_METADATA, SUBDOMAIN_DISCOVERY, NETWORK_SERVICE_AUDIT, MYSQL_CAPABILITY, MONGODB_CAPABILITY]
+  allowed_categories: [dns, email, network, mysql, mongodb]
 `
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatal(err)
