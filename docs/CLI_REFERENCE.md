@@ -95,7 +95,7 @@ Supported presets are `passive`, `standard`, and `deep`; the default is `standar
 
 ### Execution path and adapter coverage
 
-Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
+Every profile, including a single-target scan, runs through the planner and orchestrator. The same scope checks, adapters, SQLite checkpoints, and resume behavior apply to local and network profiles. Plans are limited to 25,000 tasks; reduce targets, ports, or modules when a plan exceeds the limit. Use `--dry-run` to validate and print a plan without running adapters or creating a scan record.
 
 All implemented built-in modules have adapters, including DNS, email, TLS, HTTP, Nuclei, Nmap, local inventory, panel fingerprinting, PostgreSQL, MySQL/MariaDB, MongoDB, Elasticsearch/OpenSearch, Docker API, and Kubernetes API checks. `penta modules list` shows catalog state, adapter availability, and required external-tool status separately. Use `penta modules list --config CONFIG.yaml` to read tool settings from a specific config file. Missing adapters fail preflight before SQLite is opened; missing external binaries remain explicit per-module outcomes.
 
@@ -166,9 +166,9 @@ penta compare BASE_SCAN_ID CURRENT_SCAN_ID --json \
   --output reports/scan-comparison.json --fail-on-change
 ```
 
-Resume revalidates the saved and current authorization scope, applies stricter limits, and schedules incomplete tasks. Results are upserted using stable scan-scoped identifiers. `penta report` validates an existing JSON report and exports Markdown or JSON; standalone HTML and SARIF reports are not available.
+Resume reauthorizes pending tasks against the newly supplied scope, applies the stricter rate and concurrency limits, and schedules incomplete tasks. A renewed grant can clear a denial inherited only from an expired saved scope; removed targets and ports remain denied. Results are upserted using stable scan-scoped identifiers. `penta report` validates an existing JSON report and exports Markdown or JSON; standalone HTML and SARIF reports are not available.
 
-`penta compare` reads two saved reports and scan plans from the local SQLite database without modifying it. It compares scope, profile/preset/module selection, assets, services, findings, evidence, and relations using their stable IDs (with deterministic derived IDs for legacy entities lacking one). JSON changes include sanitized before/after records and explicit evidence reference additions/removals; changed evidence records appear under `changed`.
+`penta compare` reads two saved reports and scan plans from the local SQLite database without modifying it. It compares scope exclusions, effective target URLs/schemes, profile/preset/module selection, explicit ports, task selections, assets, services, findings, evidence, and relations using their stable IDs (with deterministic derived IDs for legacy entities lacking one). JSON changes include sanitized before/after records and explicit evidence reference additions/removals; changed evidence records appear under `changed`.
 
 `--output` writes a private mode-0600 JSON artifact inside the workspace and never overwrites an existing file. `--json` prints the same comparison to stdout. `--fail-on-change` returns exit status 2 when any entity was added, removed, or changed; a clean comparison exits 0 and other command errors exit 1. This supports basic CI gating, but there is no severity threshold, SARIF conversion, or CI-specific scan policy yet.
 
