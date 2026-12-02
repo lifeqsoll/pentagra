@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"database/sql"
 	"os"
 	"path/filepath"
@@ -88,6 +89,43 @@ func TestOpenCreatesPrivateDatabase(t *testing.T) {
 	}
 	if info.Mode().Perm()&0o077 != 0 {
 		t.Fatalf("database permissions = %04o, want no group/other access", info.Mode().Perm())
+	}
+}
+
+func TestOpenReadOnlyDoesNotCreateOrMutateDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "readonly.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(): %v", err)
+	}
+	defer reader.Close()
+	var tables int
+	if err := reader.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM sqlite_master WHERE type='table'`).Scan(&tables); err != nil || tables == 0 {
+		t.Fatalf("read-only query failed: tables=%d err=%v", tables, err)
+	}
+	if _, err := reader.db.ExecContext(context.Background(), `CREATE TABLE forbidden_write (id INTEGER)`); err == nil {
+		t.Fatal("read-only database accepted a write")
+	}
+	missing := filepath.Join(t.TempDir(), "missing.db")
+	if _, err := OpenReadOnly(missing); err == nil {
+		t.Fatal("OpenReadOnly() created or accepted a missing database")
+	}
+	if _, err := os.Lstat(missing); !os.IsNotExist(err) {
+		t.Fatalf("missing database appeared after read-only open: %v", err)
+	}
+	link := filepath.Join(t.TempDir(), "database-link.db")
+	if err := os.Symlink(path, link); err != nil {
+		t.Skipf("symlink creation is unavailable: %v", err)
+	}
+	if _, err := OpenReadOnly(link); err == nil {
+		t.Fatal("OpenReadOnly() accepted a symlink")
 	}
 }
 

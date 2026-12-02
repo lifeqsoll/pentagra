@@ -43,7 +43,7 @@ penta config show
 penta scope check --file SCOPE.yaml --host AUTHORIZED_HOST --action passive
 ```
 
-`penta detect` accepts domains, URLs, IP addresses, CIDRs, and target files. It requires an explicit scope file and authorization acknowledgment.
+`penta detect` accepts domains, URLs, IP addresses, CIDRs, and target files. It requires an explicit scope file and authorization acknowledgment. It collects DNS record metadata, TLS certificate metadata, and allowlisted HTTP `HEAD` response headers only; it does not read response bodies, follow aliases or redirects, expand CIDRs, inventory local files, or identify CMS, REST/GraphQL/SOAP, OAuth/OIDC/SAML, or WebSocket implementations. Those categories remain unknown unless a supported audit module provides evidence. Run a local inventory with an orchestrated local profile, for example `penta scan --profile linux-vps --local` with the required scope and acknowledgment.
 
 ```sh
 penta detect --target AUTHORIZED_TARGET --scope SCOPE.yaml \
@@ -162,9 +162,17 @@ The scope methods are `SEARCH_API_GET`, `DOCKER_API_GET`, and `KUBERNETES_API_GE
 ```sh
 penta resume SCAN_ID --scope SCOPE.yaml --ack-authorized --json
 penta report --input reports/scan.json --format markdown --output reports/scan.md
+penta compare BASE_SCAN_ID CURRENT_SCAN_ID --json \
+  --output reports/scan-comparison.json --fail-on-change
 ```
 
-Resume revalidates the saved and current authorization scope, applies stricter limits, and schedules incomplete tasks. Results are upserted using stable scan-scoped identifiers.
+Resume revalidates the saved and current authorization scope, applies stricter limits, and schedules incomplete tasks. Results are upserted using stable scan-scoped identifiers. `penta report` validates an existing JSON report and exports Markdown or JSON; standalone HTML and SARIF reports are not available.
+
+`penta compare` reads two saved reports and scan plans from the local SQLite database without modifying it. It compares scope, profile/preset/module selection, assets, services, findings, evidence, and relations using their stable IDs (with deterministic derived IDs for legacy entities lacking one). JSON changes include sanitized before/after records and explicit evidence reference additions/removals; changed evidence records appear under `changed`.
+
+`--output` writes a private mode-0600 JSON artifact inside the workspace and never overwrites an existing file. `--json` prints the same comparison to stdout. `--fail-on-change` returns exit status 2 when any entity was added, removed, or changed; a clean comparison exits 0 and other command errors exit 1. This supports basic CI gating, but there is no severity threshold, SARIF conversion, or CI-specific scan policy yet.
+
+Executable plugins are not loaded. Before any plugin support is enabled, the project requires a versioned manifest, signature verification, process isolation, Tool Manager-only executable resolution, explicit scope/action declarations, bounded output/resources, deadlines/cancellation, strict structured-output validation, and secret-redaction tests. The dashboard provides interactive graph filters and exports, but PENTAGRA has no general-purpose graph query language or analytics CLI.
 
 ## Tool installation
 

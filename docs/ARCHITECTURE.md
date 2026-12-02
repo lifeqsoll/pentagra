@@ -13,7 +13,7 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 5. Resolve external executables through the Tool Manager, prefer structured output, and keep skip, timeout, parse, launch, and exit failures visible per module.
 6. Normalize assets, services, findings, evidence, and relations with provenance and confidence.
 7. Persist scan tasks and graph entities in SQLite. Resume revalidates scope and upserts stable identifiers.
-8. Render a JSON report or write a private workspace-local report.
+8. Render a JSON report or write a private workspace-local report. `penta compare` opens SQLite read-only and produces a stable entity/evidence diff between saved reports.
 
 ## Main packages
 
@@ -24,11 +24,15 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 - `internal/scanner/adapters` contains structured DNS and DNSSEC, email/DKIM, opt-in bounded AXFR, HTTP, Nmap, Nuclei, MongoDB, MySQL/MariaDB, PostgreSQL, service API, Proxy/VPN, TLS, and local inventory adapters. DNSSEC results retain resolver assertions rather than claiming independent chain validation. AXFR stores aggregate counts only. The service API adapter performs fixed scoped GET checks against Elasticsearch/OpenSearch, Docker Engine, and Kubernetes endpoints and stores normalized metadata only.
 - `internal/scanner/process` resolves registered executables through the Tool Manager and runs argument vectors with bounded output, contexts, timeouts, and sanitized statuses.
 - `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, bounded Docker/Podman configuration metadata collection, and offline Kubernetes manifest checks. The MySQL/MariaDB adapter performs its bounded protocol exchange directly and does not issue SQL. The MongoDB adapter uses the pinned official BSON package for bounded OP_MSG encoding and parsing; it reads no collections or documents.
-- `internal/report` validates and serializes evidence-backed findings and graph relations.
-- `internal/storage` owns SQLite migrations, scan checkpoints, graph reads and upserts, dashboard notes, note history, and attachments.
+- `internal/report` validates and serializes evidence-backed findings and graph relations, and compares normalized report entities with explicit added/removed/changed evidence-reference semantics.
+- `internal/storage` owns SQLite migrations, scan checkpoints, graph reads and upserts, dashboard notes, note history, and attachments; report comparison uses a separate read-only database opener and does not run migrations.
 - `internal/dashboard` serves the loopback API, authentication bootstrap, export handlers, and embedded web assets.
 - `internal/security` redacts sensitive values before persistence and user-visible output.
 - `internal/tools` maintains the embedded tool catalog, platform checks, versions, and explicitly requested workspace-local installs.
+
+## Future executable-plugin boundary
+
+PENTAGRA does not currently load executable plugins. Any future manifest must declare a schema version, plugin ID/version, a Tool Manager tool ID (never an arbitrary executable path), supported target kinds, requested scope categories/methods, input/output schemas, and resource limits. The host must verify a trusted signature before launch, run the process in an isolated environment, enforce scope, deadline, cancellation, CPU/memory/output bounds, validate structured output before normalization, redact secrets, and preserve explicit failure statuses. Plugin enablement remains blocked until isolation and signature verification have platform-specific tests; this is an acceptance contract, not a shipped feature.
 
 ## Graph and provenance
 

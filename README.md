@@ -73,6 +73,15 @@ Resume an interrupted scan after revalidating its scope:
 penta resume SCAN_ID --scope SCOPE.yaml --ack-authorized --json
 ```
 
+Compare two saved scans and optionally produce a CI-friendly JSON artifact and exit status:
+
+```sh
+penta compare BASE_SCAN_ID CURRENT_SCAN_ID --json \
+  --output reports/scan-comparison.json --fail-on-change
+```
+
+`penta compare` reads SQLite in read-only mode. It reports changes to scope, scan profile/preset/modules, assets, services, findings, evidence, and relationships. Exit status is `2` when `--fail-on-change` sees a difference, `0` when there are none, and `1` for an operational error. The artifact stays inside the workspace, uses mode `0600`, and is never overwritten.
+
 Replace placeholders only with targets and scope limits approved by the asset owner. Network scans require an explicit scope file and `--ack-authorized`.
 
 ## Tools and local data

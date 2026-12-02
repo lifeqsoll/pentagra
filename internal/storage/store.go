@@ -61,6 +61,42 @@ func Open(path string) (*Store, error) {
 	return &Store{db: db}, nil
 }
 
+// OpenReadOnly opens an existing SQLite database without applying migrations
+// or changing its permissions. It is intended for report and comparison reads.
+func OpenReadOnly(path string) (*Store, error) {
+	if strings.TrimSpace(path) == "" || strings.HasPrefix(path, "file:") || path == ":memory:" {
+		return nil, errors.New("read-only SQLite path must name an existing filesystem database")
+	}
+	localPath, err := filepath.Abs(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve read-only database path: %w", err)
+	}
+	info, err := os.Lstat(localPath)
+	if err != nil {
+		return nil, fmt.Errorf("inspect read-only database: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, errors.New("read-only database must be a regular non-symlink file")
+	}
+	query := url.Values{}
+	query.Set("mode", "ro")
+	query.Add("_pragma", "busy_timeout(5000)")
+	dsn := (&url.URL{Scheme: "file", Path: localPath, RawQuery: query.Encode()}).String()
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open read-only SQLite database: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("connect to read-only SQLite database: %w", err)
+	}
+	return &Store{db: db}, nil
+}
+
 func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil

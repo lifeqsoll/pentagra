@@ -1,0 +1,155 @@
+package app
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/spf13/cobra"
+	"penta/internal/report"
+	"penta/internal/storage"
+)
+
+func newCompareCommand() *cobra.Command {
+	return newCompareCommandWithStoreOpener(storage.OpenReadOnly)
+}
+
+func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, error)) *cobra.Command {
+	var jsonOutput, failOnChange bool
+	var outputPath string
+	command := &cobra.Command{
+		Use:   "compare BASE_SCAN_ID CURRENT_SCAN_ID",
+		Short: "Compare two saved scan reports",
+		Args:  cobra.ExactArgs(2),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if openStore == nil {
+				return errors.New("scan comparison database reader is unavailable")
+			}
+			root, err := workspaceRoot()
+			if err != nil {
+				return fmt.Errorf("resolve workspace: %w", err)
+			}
+			root, err = filepath.EvalSymlinks(root)
+			if err != nil {
+				return fmt.Errorf("resolve workspace path: %w", err)
+			}
+			databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+			if err := verifyExistingPathWithin(root, filepath.Dir(databasePath)); err != nil {
+				return fmt.Errorf("inspect scan database location: %w", err)
+			}
+			if info, err := os.Lstat(databasePath); err != nil {
+				return fmt.Errorf("inspect scan database: %w", err)
+			} else if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+				return errors.New("scan database must be a regular non-symlink file")
+			}
+			store, err := openStore(databasePath)
+			if err != nil {
+				return fmt.Errorf("open scan database read-only: %w", err)
+			}
+			defer store.Close()
+			base, err := store.GetScanReport(cmd.Context(), args[0])
+			if err != nil {
+				return fmt.Errorf("read base scan %q: %w", args[0], err)
+			}
+			baseScan, err := store.GetScan(cmd.Context(), args[0])
+			if err != nil {
+				return fmt.Errorf("read base scan metadata %q: %w", args[0], err)
+			}
+			current, err := store.GetScanReport(cmd.Context(), args[1])
+			if err != nil {
+				return fmt.Errorf("read current scan %q: %w", args[1], err)
+			}
+			currentScan, err := store.GetScan(cmd.Context(), args[1])
+			if err != nil {
+				return fmt.Errorf("read current scan metadata %q: %w", args[1], err)
+			}
+			baseContext := report.ScanContext{ProfileID: baseScan.ProfileID, Preset: baseScan.Preset, Modules: baseScan.Modules}
+			currentContext := report.ScanContext{ProfileID: currentScan.ProfileID, Preset: currentScan.Preset, Modules: currentScan.Modules}
+			comparison, err := report.CompareReportsWithContext(args[0], args[1], base, current, baseContext, currentContext)
+			if err != nil {
+				return fmt.Errorf("compare saved scan reports: %w", err)
+			}
+			var jsonArtifact bytes.Buffer
+			if err := writeJSON(&jsonArtifact, comparison); err != nil {
+				return fmt.Errorf("encode scan comparison: %w", err)
+			}
+			if outputPath != "" {
+				written, err := writeWorkspaceArtifact(outputPath, jsonArtifact.Bytes())
+				if err != nil {
+					return fmt.Errorf("write comparison artifact: %w", err)
+				}
+				if !jsonOutput {
+					if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Comparison artifact: %s\n", written); err != nil {
+						return err
+					}
+				}
+			}
+			if jsonOutput {
+				err = writeJSON(cmd.OutOrStdout(), comparison)
+			} else if outputPath == "" {
+				err = writeComparisonText(cmd, comparison)
+			}
+			if err != nil {
+				return err
+			}
+			if failOnChange && (len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed) > 0) {
+				return ComparisonChangesError{Added: len(comparison.Added), Removed: len(comparison.Removed), Changed: len(comparison.Changed)}
+			}
+			return nil
+		},
+	}
+	command.Flags().BoolVar(&jsonOutput, "json", false, "Print the structured comparison as JSON")
+	command.Flags().StringVarP(&outputPath, "output", "o", "", "Save a JSON comparison artifact inside the workspace")
+	command.Flags().BoolVar(&failOnChange, "fail-on-change", false, "Exit with status 2 when any added, removed, or changed entity is found")
+	return command
+}
+
+type ComparisonChangesError struct {
+	Added   int
+	Removed int
+	Changed int
+}
+
+func (err ComparisonChangesError) Error() string {
+	return fmt.Sprintf("scan comparison found changes (added=%d removed=%d changed=%d)", err.Added, err.Removed, err.Changed)
+}
+
+func (ComparisonChangesError) ExitCode() int { return 2 }
+
+// ExitCode returns 2 for a requested comparison threshold failure, 1 for
+// other command errors, and 0 when there is no error.
+func ExitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var coded interface{ ExitCode() int }
+	if errors.As(err, &coded) {
+		return coded.ExitCode()
+	}
+	return 1
+}
+
+func writeComparisonText(cmd *cobra.Command, comparison report.ScanComparison) error {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Scan comparison: %s -> %s\nAdded: %d  Removed: %d  Changed: %d\n",
+		comparison.BaseScanID, comparison.CurrentScanID, len(comparison.Added), len(comparison.Removed), len(comparison.Changed)); err != nil {
+		return err
+	}
+	for _, group := range []struct {
+		label string
+		items []report.ComparisonChange
+	}{{"Added", comparison.Added}, {"Removed", comparison.Removed}, {"Changed", comparison.Changed}} {
+		for _, item := range group.items {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s: %s\n", group.label, item.EntityType, item.ID, item.Name); err != nil {
+				return err
+			}
+			if len(item.EvidenceAdded)+len(item.EvidenceRemoved) > 0 {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  evidence added: %v; removed: %v\n", item.EvidenceAdded, item.EvidenceRemoved); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}

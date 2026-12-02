@@ -1,0 +1,294 @@
+package report
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+)
+
+// ScanComparison describes normalized entity and evidence changes between two
+// persisted scan reports. Generated timestamps and scan IDs are not compared.
+type ScanComparison struct {
+	SchemaVersion int                `json:"schema_version"`
+	BaseScanID    string             `json:"base_scan_id"`
+	CurrentScanID string             `json:"current_scan_id"`
+	Added         []ComparisonChange `json:"added"`
+	Removed       []ComparisonChange `json:"removed"`
+	Changed       []ComparisonChange `json:"changed"`
+}
+
+// ScanContext contains the profile, preset, and module selection saved with a
+// scan. It lets consumers distinguish a changed target from a changed plan.
+type ScanContext struct {
+	ProfileID string   `json:"profile_id,omitempty"`
+	Preset    string   `json:"preset,omitempty"`
+	Modules   []string `json:"modules,omitempty"`
+}
+
+// ComparisonChange contains sanitized entity snapshots and explicit evidence
+// reference changes. Before is populated for removed/changed entities; After
+// is populated for added/changed entities.
+type ComparisonChange struct {
+	EntityType      string          `json:"entity_type"`
+	ID              string          `json:"id"`
+	Name            string          `json:"name,omitempty"`
+	EvidenceAdded   []string        `json:"evidence_added,omitempty"`
+	EvidenceRemoved []string        `json:"evidence_removed,omitempty"`
+	Before          json.RawMessage `json:"before,omitempty"`
+	After           json.RawMessage `json:"after,omitempty"`
+}
+
+type comparisonEntity struct {
+	entityType  string
+	id          string
+	name        string
+	evidenceIDs []string
+	content     []byte
+}
+
+// CompareReports compares stable report entities from older and newer scans.
+// It sanitizes and validates both reports before producing deterministic diffs.
+func CompareReports(baseScanID, currentScanID string, base, current Report) (ScanComparison, error) {
+	return CompareReportsWithContext(baseScanID, currentScanID, base, current, ScanContext{}, ScanContext{})
+}
+
+// CompareReportsWithContext compares reports and their persisted scan plans.
+func CompareReportsWithContext(baseScanID, currentScanID string, base, current Report, baseContext, currentContext ScanContext) (ScanComparison, error) {
+	if strings.TrimSpace(baseScanID) == "" || strings.TrimSpace(currentScanID) == "" || baseScanID == currentScanID {
+		return ScanComparison{}, fmt.Errorf("comparison requires two distinct scan IDs")
+	}
+	if base.ID != "" && base.ID != baseScanID {
+		return ScanComparison{}, fmt.Errorf("base report ID does not match the requested scan ID")
+	}
+	if current.ID != "" && current.ID != currentScanID {
+		return ScanComparison{}, fmt.Errorf("current report ID does not match the requested scan ID")
+	}
+	safeBase, err := sanitizedReport(base)
+	if err != nil {
+		return ScanComparison{}, fmt.Errorf("validate base report: %w", err)
+	}
+	safeCurrent, err := sanitizedReport(current)
+	if err != nil {
+		return ScanComparison{}, fmt.Errorf("validate current report: %w", err)
+	}
+	baseEntities, err := comparisonEntities(safeBase, baseContext)
+	if err != nil {
+		return ScanComparison{}, err
+	}
+	currentEntities, err := comparisonEntities(safeCurrent, currentContext)
+	if err != nil {
+		return ScanComparison{}, err
+	}
+	comparison := ScanComparison{
+		SchemaVersion: 1, BaseScanID: baseScanID, CurrentScanID: currentScanID,
+		Added: []ComparisonChange{}, Removed: []ComparisonChange{}, Changed: []ComparisonChange{},
+	}
+	keys := make(map[string]struct{}, len(baseEntities)+len(currentEntities))
+	for key := range baseEntities {
+		keys[key] = struct{}{}
+	}
+	for key := range currentEntities {
+		keys[key] = struct{}{}
+	}
+	orderedKeys := make([]string, 0, len(keys))
+	for key := range keys {
+		orderedKeys = append(orderedKeys, key)
+	}
+	sort.Strings(orderedKeys)
+	for _, key := range orderedKeys {
+		before, existedBefore := baseEntities[key]
+		after, existsAfter := currentEntities[key]
+		switch {
+		case !existedBefore:
+			comparison.Added = append(comparison.Added, changeFor(nil, &after))
+		case !existsAfter:
+			comparison.Removed = append(comparison.Removed, changeFor(&before, nil))
+		case !bytes.Equal(before.content, after.content):
+			comparison.Changed = append(comparison.Changed, changeFor(&before, &after))
+		}
+	}
+	return comparison, nil
+}
+
+func sanitizedReport(input Report) (Report, error) {
+	var encoded bytes.Buffer
+	if err := WriteJSON(&encoded, input); err != nil {
+		return Report{}, err
+	}
+	var result Report
+	if err := json.Unmarshal(encoded.Bytes(), &result); err != nil {
+		return Report{}, fmt.Errorf("decode sanitized report")
+	}
+	return result, nil
+}
+
+func comparisonEntities(input Report, context ScanContext) (map[string]comparisonEntity, error) {
+	entities := make(map[string]comparisonEntity)
+	add := func(entity comparisonEntity, value any) error {
+		encoded, err := json.Marshal(value)
+		if err != nil {
+			return fmt.Errorf("encode %s comparison entity: %w", entity.entityType, err)
+		}
+		entity.content = encoded
+		key := entity.entityType + "\x00" + entity.id
+		if _, exists := entities[key]; exists {
+			return fmt.Errorf("report contains duplicate %s comparison identifier %q", entity.entityType, entity.id)
+		}
+		entities[key] = entity
+		return nil
+	}
+	for _, asset := range input.Assets {
+		services := append([]Service(nil), asset.Services...)
+		asset.Services = nil
+		asset.EvidenceIDs = uniqueSortedStrings(asset.EvidenceIDs)
+		id := asset.ID
+		if id == "" {
+			id = derivedComparisonID("asset", asset.Type, asset.Name, asset.Address)
+		}
+		if err := add(comparisonEntity{entityType: "asset", id: id, name: comparisonFirstNonempty(asset.Name, asset.Address), evidenceIDs: asset.EvidenceIDs}, asset); err != nil {
+			return nil, err
+		}
+		for _, service := range services {
+			service.EvidenceIDs = uniqueSortedStrings(service.EvidenceIDs)
+			serviceID := service.ID
+			if serviceID == "" {
+				serviceID = derivedComparisonID("service", id, service.Protocol, fmt.Sprint(service.Port))
+			}
+			name := comparisonFirstNonempty(service.Name, fmt.Sprintf("%s/%d", service.Protocol, service.Port))
+			if err := add(comparisonEntity{entityType: "service", id: serviceID, name: name, evidenceIDs: service.EvidenceIDs}, service); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for _, finding := range input.Findings {
+		finding.EvidenceIDs = uniqueSortedStrings(finding.EvidenceIDs)
+		id := finding.ID
+		if id == "" {
+			id = derivedComparisonID("finding", finding.Title, finding.Asset, finding.Service, finding.SourceTool)
+		}
+		evidenceIDs := append([]string(nil), finding.EvidenceIDs...)
+		if finding.EvidenceID != "" {
+			evidenceIDs = append(evidenceIDs, finding.EvidenceID)
+		}
+		if err := add(comparisonEntity{entityType: "finding", id: id, name: finding.Title, evidenceIDs: evidenceIDs}, finding); err != nil {
+			return nil, err
+		}
+	}
+	for _, evidence := range input.Evidence {
+		id := evidence.ID
+		if id == "" {
+			id = derivedComparisonID("evidence", evidence.Kind, evidence.SourceTool, evidence.Summary)
+		}
+		if err := add(comparisonEntity{entityType: "evidence", id: id, name: comparisonFirstNonempty(evidence.Summary, evidence.Kind)}, evidence); err != nil {
+			return nil, err
+		}
+	}
+	for _, relation := range input.Relations {
+		relation.EvidenceIDs = uniqueSortedStrings(relation.EvidenceIDs)
+		id := relation.ID
+		if id == "" {
+			id = derivedComparisonID("relation", relation.FromID, string(relation.Type), relation.ToID, relation.Source)
+		}
+		name := fmt.Sprintf("%s %s %s", relation.FromID, relation.Type, relation.ToID)
+		if err := add(comparisonEntity{entityType: "relation", id: id, name: name, evidenceIDs: relation.EvidenceIDs}, relation); err != nil {
+			return nil, err
+		}
+	}
+	scopeValue := input.Scope
+	scopeValue.Targets = sortedCopy(scopeValue.Targets)
+	scopeValue.Exclusions = sortedCopy(scopeValue.Exclusions)
+	if err := add(comparisonEntity{entityType: "scope", id: "scope", name: scopeValue.Engagement}, scopeValue); err != nil {
+		return nil, err
+	}
+	context.Modules = sortedCopy(context.Modules)
+	if err := add(comparisonEntity{entityType: "scan_context", id: "scan_context", name: context.ProfileID}, context); err != nil {
+		return nil, err
+	}
+	return entities, nil
+}
+
+func changeFor(before, after *comparisonEntity) ComparisonChange {
+	var base, current *comparisonEntity
+	if before != nil {
+		base = before
+	}
+	if after != nil {
+		current = after
+	}
+	entity := current
+	if entity == nil {
+		entity = base
+	}
+	change := ComparisonChange{EntityType: entity.entityType, ID: entity.id, Name: entity.name}
+	if base != nil {
+		change.Before = append(json.RawMessage(nil), base.content...)
+	}
+	if current != nil {
+		change.After = append(json.RawMessage(nil), current.content...)
+	}
+	if base != nil && current != nil {
+		baseEvidence := make(map[string]struct{}, len(base.evidenceIDs))
+		currentEvidence := make(map[string]struct{}, len(current.evidenceIDs))
+		for _, id := range base.evidenceIDs {
+			baseEvidence[id] = struct{}{}
+		}
+		for _, id := range current.evidenceIDs {
+			currentEvidence[id] = struct{}{}
+		}
+		for id := range currentEvidence {
+			if _, exists := baseEvidence[id]; !exists {
+				change.EvidenceAdded = append(change.EvidenceAdded, id)
+			}
+		}
+		for id := range baseEvidence {
+			if _, exists := currentEvidence[id]; !exists {
+				change.EvidenceRemoved = append(change.EvidenceRemoved, id)
+			}
+		}
+		sort.Strings(change.EvidenceAdded)
+		sort.Strings(change.EvidenceRemoved)
+	} else if base == nil && current != nil {
+		change.EvidenceAdded = uniqueSortedStrings(current.evidenceIDs)
+	} else if base != nil && current == nil {
+		change.EvidenceRemoved = uniqueSortedStrings(base.evidenceIDs)
+	}
+	return change
+}
+
+func uniqueSortedStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	result := make([]string, 0, len(values))
+	for _, value := range values {
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+func derivedComparisonID(parts ...string) string {
+	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return "derived:" + hex.EncodeToString(digest[:12])
+}
+
+func sortedCopy(values []string) []string {
+	result := append([]string(nil), values...)
+	sort.Strings(result)
+	return result
+}
+
+func comparisonFirstNonempty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}

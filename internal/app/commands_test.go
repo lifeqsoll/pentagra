@@ -1559,11 +1559,13 @@ func TestUnavailableCommandsRemainExplicit(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "accepts 1 arg") || strings.Contains(err.Error(), "not available yet") {
 		t.Fatalf("resume should be a real command requiring a scan ID, output=%q err=%v", output, err)
 	}
-	for _, name := range []string{"compare", "update"} {
-		output, err := runCommand(t, name)
-		if err == nil || !strings.Contains(err.Error(), "unavailable") || strings.Contains(err.Error(), "Phase") {
-			t.Errorf("%s should report its plain unavailable status, output=%q err=%v", name, output, err)
-		}
+	output, err = runCommand(t, "compare")
+	if err == nil || !strings.Contains(err.Error(), "accepts 2 arg") {
+		t.Errorf("compare should require two scan IDs, output=%q err=%v", output, err)
+	}
+	output, err = runCommand(t, "update")
+	if err == nil || !strings.Contains(err.Error(), "unavailable") || strings.Contains(err.Error(), "Phase") {
+		t.Errorf("update should report its plain unavailable status, output=%q err=%v", output, err)
 	}
 }
 

@@ -36,12 +36,11 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newConfigCommand())
 	root.AddCommand(newScopeCommand())
 	root.AddCommand(newReportCommand())
+	root.AddCommand(newCompareCommand())
 	root.AddCommand(newDetectCommand())
 	root.AddCommand(newScanCommand())
 	root.AddCommand(newResumeCommand())
-	for _, name := range []string{"compare", "update"} {
-		root.AddCommand(unavailableCommand(name))
-	}
+	root.AddCommand(unavailableCommand("update"))
 }
 
 func newScanCommand() *cobra.Command {
@@ -73,6 +72,14 @@ func unavailableCommand(name string) *cobra.Command {
 }
 
 func writeAuditReport(requestedPath string, auditReport report.Report) (string, error) {
+	var encoded bytes.Buffer
+	if err := report.WriteJSON(&encoded, auditReport); err != nil {
+		return "", err
+	}
+	return writeWorkspaceArtifact(requestedPath, encoded.Bytes())
+}
+
+func writeWorkspaceArtifact(requestedPath string, encoded []byte) (string, error) {
 	root, err := workspaceRoot()
 	if err != nil {
 		return "", fmt.Errorf("resolve workspace root: %w", err)
@@ -87,57 +94,53 @@ func writeAuditReport(requestedPath string, auditReport report.Report) (string, 
 	}
 	destination, err = filepath.Abs(destination)
 	if err != nil {
-		return "", fmt.Errorf("resolve report output path: %w", err)
+		return "", fmt.Errorf("resolve artifact output path: %w", err)
 	}
 	if !pathWithin(root, filepath.Clean(destination)) || filepath.Clean(destination) == filepath.Clean(root) {
-		return "", fmt.Errorf("report output must be a file inside the workspace")
+		return "", fmt.Errorf("artifact output must be a file inside the workspace")
 	}
 	parent := filepath.Dir(destination)
 	if err := verifyExistingPathWithin(root, parent); err != nil {
 		return "", err
 	}
 	if err := os.MkdirAll(parent, 0o700); err != nil {
-		return "", fmt.Errorf("create report output directory: %w", err)
+		return "", fmt.Errorf("create artifact output directory: %w", err)
 	}
 	resolvedParent, err := filepath.EvalSymlinks(parent)
 	if err != nil {
-		return "", fmt.Errorf("resolve report output directory: %w", err)
+		return "", fmt.Errorf("resolve artifact output directory: %w", err)
 	}
 	if !pathWithin(root, resolvedParent) {
-		return "", fmt.Errorf("report output must stay inside the workspace")
+		return "", fmt.Errorf("artifact output must stay inside the workspace")
 	}
 	destination = filepath.Join(resolvedParent, filepath.Base(destination))
 
-	var encoded bytes.Buffer
-	if err := report.WriteJSON(&encoded, auditReport); err != nil {
-		return "", err
-	}
-	temporary, err := os.CreateTemp(resolvedParent, ".penta-report-*.tmp")
+	temporary, err := os.CreateTemp(resolvedParent, ".penta-artifact-*.tmp")
 	if err != nil {
-		return "", fmt.Errorf("create temporary report: %w", err)
+		return "", fmt.Errorf("create temporary artifact: %w", err)
 	}
 	temporaryName := temporary.Name()
 	defer os.Remove(temporaryName)
 	if err := temporary.Chmod(0o600); err != nil {
 		_ = temporary.Close()
-		return "", fmt.Errorf("set report permissions: %w", err)
+		return "", fmt.Errorf("set artifact permissions: %w", err)
 	}
-	if _, err := temporary.Write(encoded.Bytes()); err != nil {
+	if _, err := temporary.Write(encoded); err != nil {
 		_ = temporary.Close()
-		return "", fmt.Errorf("write temporary report: %w", err)
+		return "", fmt.Errorf("write temporary artifact: %w", err)
 	}
 	if err := temporary.Sync(); err != nil {
 		_ = temporary.Close()
-		return "", fmt.Errorf("sync temporary report: %w", err)
+		return "", fmt.Errorf("sync temporary artifact: %w", err)
 	}
 	if err := temporary.Close(); err != nil {
-		return "", fmt.Errorf("close temporary report: %w", err)
+		return "", fmt.Errorf("close temporary artifact: %w", err)
 	}
 	if err := os.Link(temporaryName, destination); err != nil {
-		return "", fmt.Errorf("create report without overwriting an existing file: %w", err)
+		return "", fmt.Errorf("create artifact without overwriting an existing file: %w", err)
 	}
 	if err := os.Remove(temporaryName); err != nil {
-		return "", fmt.Errorf("remove temporary report link: %w", err)
+		return "", fmt.Errorf("remove temporary artifact link: %w", err)
 	}
 	if directory, err := os.Open(resolvedParent); err == nil {
 		_ = directory.Sync()

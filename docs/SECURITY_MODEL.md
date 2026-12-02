@@ -9,7 +9,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - DNS answers are not automatically treated as authorized targets. Active adapters re-check resolved addresses and omit or deny out-of-scope addresses. A domain-only grant does not authorize connections to its resolved IPs; include intended IPs or CIDRs in scope.
 - Redirect hops are parsed and checked against scope before follow-up requests. Unsafe schemes, user information, loops, and out-of-scope destinations stop the chain. The HTTP adapter follows at most five HEAD redirects manually, re-resolves each hostname, authorizes every returned IP, and passes only the allowed IP set to httpx. A DNS answer that changes to an unauthorized address stops the chain before another request.
 - The `passive` preset excludes active modules. `standard` and `deep` remain subject to scope; current planner adapter coverage and profile routing are documented in [Current Execution Coverage](CAPABILITIES.md).
-- Local inventory requires `config_read` authorization for `local_inventory` and reads only allowlisted sources and paths.
+- Local inventory requires `config_read` authorization for `local_inventory` and reads only allowlisted sources and paths. Network inventory reads interface addresses, Linux IPv4/IPv6 route tables, and TCP/UDP listener ports; it does not probe those destinations or infer process ownership from a port.
 
 ## Network checks
 
@@ -52,9 +52,9 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 
 ## Local inventory and secret handling
 
-- Linux inventory reads allowlisted OS, network, process, systemd, firewall, container, and service-configuration metadata. Optional sources have independent statuses so one unavailable command does not abort the inventory.
-- Sensitive configuration values, credentials, UUIDs, private keys, tokens, and subscription URLs are redacted before persistence or export.
-- Process arguments are filtered for secret-like values. Arbitrary user files and arbitrary filesystem paths are not collected.
+- Linux inventory reads allowlisted OS, kernel, interface, route, listener, process, systemd, firewall, container, and service-configuration metadata. Optional commands and route tables have independent statuses so one unavailable source does not abort the inventory.
+- Allowlisted config files are capped at 128 KiB and path components are checked for symlinks before reading. Raw config bodies are not included in output; only selected settings, file metadata, and a generic secret-presence signal are retained. Sensitive values, credentials, UUIDs, private keys, tokens, and subscription URLs are redacted before persistence or export.
+- Process arguments are filtered for secret-like values. PostgreSQL local checks use known paths and inspect permissions for data, WAL, backup, server-key, and configuration paths without reading key or backup contents. They record PGPASSWORD, PGPASSFILE, and `~/.pgpass` presence without values; unknown data directories are not followed. Arbitrary user files and arbitrary filesystem paths are not collected.
 - Reports, task results, scan state, dashboard notes, and attachments are stored locally in the workspace. Text attachments are redacted before storage. Report output is private and does not overwrite existing files.
 
 ## Dashboard boundary
@@ -72,4 +72,4 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 
 ## Known limits
 
-PENTAGRA is an audit orchestrator, not a guarantee that a system is secure. Service/version detection and response metadata can be incomplete or misleading. External tools must be installed and verified before their adapters can run. The dashboard displays saved SQLite data and does not start scans. Windows/Active Directory, cloud, wireless, and additional database audit coverage is not currently implemented. The search, Docker, and Kubernetes API profiles cover only the fixed operations documented above. Plugin and differential workflows are unavailable. Scope and owner authorization remain the operator's responsibility.
+PENTAGRA is an audit orchestrator, not a guarantee that a system is secure. Service/version detection and response metadata can be incomplete or misleading. External tools must be installed and verified before their adapters can run. The dashboard displays saved SQLite data and does not start scans. Windows/Active Directory, cloud, wireless, and additional database audit coverage is not currently implemented. The search, Docker, and Kubernetes API profiles cover only the fixed operations documented above. `penta compare` reads persisted reports in SQLite and writes only an optional private comparison artifact; `--fail-on-change` returns status 2 for a non-empty diff. Executable plugins are not accepted. Scope and owner authorization remain the operator's responsibility.
