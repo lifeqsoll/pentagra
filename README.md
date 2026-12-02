@@ -1,3 +1,177 @@
+<h1 align="center">PENTAGRA</h1>
+
+<p align="center">
+  <strong>From reconnaissance to infrastructure intelligence.</strong>
+</p>
+
+<p align="center">
+  A local-first security auditing platform for infrastructure assessment,<br>
+  asset intelligence, data correlation, and evidence-driven analysis.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Built%20with-Go-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go">
+  <img src="https://img.shields.io/badge/Platform-Linux-FCC624?style=flat-square&logo=linux&logoColor=black" alt="Linux">
+  <img src="https://img.shields.io/badge/Storage-SQLite-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite">
+  <img src="https://img.shields.io/badge/Local--first-Yes-2E8B57?style=flat-square" alt="Local-first">
+  <img src="https://img.shields.io/badge/Status-Active%20Development-D97706?style=flat-square" alt="Active development">
+</p>
+
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#getting-started">Getting Started</a> ·
+  <a href="#documentation">Documentation</a> ·
+  <a href="#roadmap">Roadmap</a>
+</p>
+
+---
+
+## Overview
+
+**PENTAGRA (Pentest Audit & Graph)** is a Go-based workspace for authorized infrastructure security assessments. Its goal is to bring audit orchestration, asset inventory, evidence, research notes, and infrastructure visualization into a single local environment.
+
+The project began as an integration layer for existing security tools. It is evolving into a broader platform that treats tool output as structured observations rather than isolated reports, helping analysts understand what is known about an infrastructure, how its components relate, and how that knowledge changes over time.
+
+PENTAGRA is not intended to replace established security tools. It brings them together under a common workflow and data model, with the long-term goal of reducing repetitive work and making the reasoning behind findings and relationships easier to review.
+
+> [!NOTE]
+> PENTAGRA is under active development. Some capabilities described in the roadmap are planned or being expanded, rather than available as complete features today.
+
+## Features
+
+The current repository documents the following capabilities:
+
+| Component | Capability |
+| --- | --- |
+| Audit orchestration | Shared planning and execution workflow, explicit scope, configurable presets, resource limits, and cancellation. |
+| Tool Manager | Integrations with Nmap, dnsx, subfinder, httpx, and Nuclei, with explicit reporting of execution failures. |
+| Built-in checks | DNS and mail security, TLS, infrastructure services, database interfaces, container infrastructure, and local Linux collectors. |
+| Asset inventory | Common representations of assets, services, findings, supporting evidence, and relationships. |
+| Knowledge graph | Interactive infrastructure visualization using Sigma.js. |
+| Scan history | SQLite-backed persistence, checkpoints, interrupted-run recovery, and comparison of saved assessments. |
+| Research workspace | Searchable Markdown notes, tags, wikilinks, backlinks, revisions, attachments, and Obsidian-compatible export. |
+| Interfaces | Local web dashboard, CLI, and TUI. |
+| Data export | Graph exchange formats and local image rendering. |
+
+For module-specific behavior and limitations, see [Current Execution Coverage](docs/CAPABILITIES.md).
+
+## Asset intelligence & knowledge graph
+
+PENTAGRA brings observations from different sources into a common representation of infrastructure. The existing graph and inventory provide the foundation for a more comprehensive **Asset Intelligence** and **Correlation Engine**.
+
+The direction of development is to make relationships explainable, preserve their supporting evidence, distinguish established facts from hypotheses, and let analysts review the associations suggested by the platform.
+
+Graph exports currently include JSON, GraphML, CSV, Mermaid, and DOT. SVG and PNG rendering takes place in the browser.
+
+## Research workspace
+
+Research notes are stored alongside assessment data, making it possible to keep documentation, observations, and supporting material in one workspace. The notes interface supports Markdown, internal links, backlinks, tags, search, revision history, and attachments. Notes can also be exported as an Obsidian-compatible ZIP archive.
+
+## Getting started
+
+### Build and launch
+
+From the repository root, build the Linux executables and open the dashboard:
+
+```sh
+./scripts/build-linux.sh
+./dist/linux-amd64/penta ui
+```
+
+The build supports Linux x86-64, ARM64, and ARMv7. The executable is named `penta`. Linux builds use `CGO_ENABLED=0`.
+
+The dashboard provides a one-time local URL and listens on `127.0.0.1`. Keep the process running while using the interface. A fixed local port can be selected with `--port`.
+
+To verify the packaged build artifacts:
+
+```sh
+cd dist && sha256sum -c SHA256SUMS
+```
+
+### Interfaces
+
+Once the appropriate executable directory is available on your `PATH`, the following commands are available:
+
+```sh
+penta doctor
+penta ui
+penta tui
+penta graph
+penta notes
+```
+
+The graph and notes commands open the corresponding views of the local dashboard. Running `penta` without a subcommand opens the terminal workflow.
+
+### Explore the workspace
+
+```sh
+penta profiles list
+penta modules list
+penta tools status
+```
+
+Before conducting a network assessment, define the authorized scope and review the proposed plan. PENTAGRA requires an explicit scope file and authorization acknowledgement for network scans. Refer to the [CLI Reference](docs/CLI_REFERENCE.md) for audit, dry-run, resume, and comparison workflows.
+
+## Execution & local data
+
+External tools are managed separately from scan execution. PENTAGRA reports missing tools, verification errors, timeouts, unsuccessful processes, and parsing errors as module outcomes rather than treating them as valid observations. Tools are not automatically installed or updated during a scan.
+
+The workspace holds the database, assessment reports, managed executables, caches, temporary data, and build artifacts by default. Sensitive values are subject to redaction before storage and export.
+
+Saved scan comparisons operate on the database in read-only mode. See the [CLI Reference](docs/CLI_REFERENCE.md) for comparison output, exit status, and artifact handling.
+
+## Roadmap
+
+The next stage of PENTAGRA focuses on expanding the existing workspace into a more complete audit lifecycle and infrastructure intelligence platform.
+
+- [ ] Expanded project management and black-box, grey-box, and white-box audit templates.
+- [ ] Flexible, reusable audit profiles and improved configuration interfaces.
+- [ ] Extended Asset Intelligence and explainable Correlation Engine.
+- [ ] Cross-project knowledge analysis with access controls.
+- [ ] Advanced graph views, grouping, filtering, relationship review, and change history.
+- [ ] Clear separation of confirmed observations, hypotheses, and potential findings.
+- [ ] Evidence processing, finding deduplication, and confidence assessment.
+- [ ] Rich technical and analytical reports with visualizations, recommendations, and review workflows.
+- [ ] Further improvements to the execution engine, SQLite storage, resource management, and interruption recovery.
+- [ ] Continued refinement of the dashboard, CLI, and TUI.
+
+This roadmap describes the intended direction, including improvements to features that already exist in a more limited form.
+
+## Documentation
+
+| Document | Description |
+| --- | --- |
+| [CLI Reference](docs/CLI_REFERENCE.md) | Commands, options, and workflows. |
+| [Dashboard Guide](docs/DASHBOARD.md) | Local web interface. |
+| [Architecture](docs/ARCHITECTURE.md) | Internal components and system design. |
+| [Current Execution Coverage](docs/CAPABILITIES.md) | Implemented modules and their limitations. |
+| [Security Model](docs/SECURITY_MODEL.md) | Scope, safety boundaries, and data handling. |
+| [Master Specification](docs/PENTA_MASTER_SPEC.md) | Project specification. |
+
+## Development
+
+Run the existing development checks from the repository root:
+
+```sh
+./scripts/go.sh test ./... -count=1
+npm --prefix internal/dashboard/web test
+./scripts/build-dashboard.sh
+./scripts/build-linux.sh
+```
+
+Feedback, bug reports, and suggestions are welcome through [GitHub Issues](https://github.com/lifeqsoll/pentagra/issues).
+
+## Responsible use
+
+PENTAGRA is designed for authorized security assessments. Use it only against systems you own or have explicit permission to assess. Discovered assets should not be treated as automatically authorized targets. Scope validation, constrained execution, sensitive-data redaction, and evidence provenance are central to the project's security model.
+
+---
+
+<p align="center">
+  <strong>PENTAGRA</strong><br>
+  From reconnaissance to infrastructure intelligence.
+</p>
 # PENTAGRA
 
 **Pentest Audit & Graph** is a local workspace for authorized infrastructure security audits. The compiled executable is named `penta`.
