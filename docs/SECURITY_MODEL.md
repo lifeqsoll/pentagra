@@ -6,6 +6,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 
 - Network scans require a valid scope file and the explicit `--ack-authorized` flag.
 - Each task checks the target, action, category, method, port, time window, rate, concurrency, exclusions, and host budget before it runs. Its execution context also ends at the earlier of the configured task timeout, engagement expiry, or the end of the active authorized time window.
+- Auto-detect applies the same execution deadline and shares the scope host budget across DNS-resolved addresses, not just the input target list.
 - DNS answers are not automatically treated as authorized targets. Active adapters re-check resolved addresses and omit or deny out-of-scope addresses. A domain-only grant does not authorize connections to its resolved IPs; include intended IPs or CIDRs in scope.
 - Redirect hops are parsed and checked against scope before follow-up requests. Unsafe schemes, user information, loops, and out-of-scope destinations stop the chain. The HTTP adapter follows at most five HEAD redirects manually, re-resolves each hostname, authorizes every returned IP, and passes only the allowed IP set to httpx. A DNS answer that changes to an unauthorized address stops the chain before another request.
 - The `passive` preset excludes active modules. `standard` and `deep` remain subject to scope; current planner adapter coverage and profile routing are documented in [Current Execution Coverage](CAPABILITIES.md).
@@ -60,7 +61,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 ## Dashboard boundary
 
 - The embedded dashboard binds only to `127.0.0.1`; requests with a different `Host` are rejected.
-- A random one-time capability in the startup URL bootstraps an `HttpOnly`, `SameSite=Strict` session. Mutating requests require the exact local `Origin` and CSRF token.
+- A random one-time capability in the startup URL bootstraps a bearer session held in origin-scoped `sessionStorage`. API calls send it in the `Authorization` header without ambient cookies. Mutating requests require the exact local `Origin` and CSRF token.
 - A restrictive Content Security Policy and response headers are set. Dashboard scripts, styles, and graph libraries are embedded; remote assets are not loaded.
 - Attachments are restricted to text, common image, and PDF types, limited to 5 MiB each, and downloaded as attachments.
 

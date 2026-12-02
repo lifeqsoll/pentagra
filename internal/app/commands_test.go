@@ -1063,6 +1063,69 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 	}
 }
 
+func TestResumeDoesNotRetainRemovedImplicitPortAuthorization(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	writeNetworkScope := func(name string, port int) string {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), name)
+		contents := fmt.Sprintf("engagement:\n  name: resume port scope test\n  authorized: true\ntargets:\n  ips: [127.0.0.1]\npolicy:\n  active_scanning: true\n  max_rate: 1\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [%d]\n  allowed_methods: [NETWORK_SERVICE_AUDIT]\n  allowed_categories: [network]\n", port)
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	savedScopePath := writeNetworkScope("saved.yaml", 8080)
+	currentScopePath := writeNetworkScope("current.yaml", 80)
+	var calls atomic.Int32
+	var retriedPort atomic.Int32
+	deps := scanDependencies{
+		OpenStore: storage.Open,
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{"network-service-audit": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+				if calls.Add(1) == 1 {
+					return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "leave task pending for resume"}
+				}
+				retriedPort.Store(int32(task.Port))
+				return scanner.ModuleResult{Status: report.ExecutionCompleted}
+			})}, nil
+		},
+	}
+	scanCommand := newScanCommandWithDependencies(deps)
+	var scanOutput bytes.Buffer
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "network-service-audit", "--target", "127.0.0.1", "--modules", "network-service-audit", "--scope", savedScopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
+		t.Fatalf("decode initial report: %v; output=%s", err, scanOutput.String())
+	}
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", currentScopePath, "--ack-authorized", "--json"})
+	if err := resume.Execute(); err != nil {
+		t.Fatalf("resume with removed port grant: %v; output=%s", err, resumeOutput.String())
+	}
+	if got := retriedPort.Load(); got != 0 {
+		t.Fatalf("resume probed port %d that is absent from the current scope", got)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("adapter calls = %d, want only the initial pending task; current scope must deny the retry", got)
+	}
+	var resumed report.Report
+	if err := json.Unmarshal(resumeOutput.Bytes(), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v; output=%s", err, resumeOutput.String())
+	}
+	if len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope {
+		t.Fatalf("resumed execution = %#v, want a scope denial", resumed.ModuleExecutions)
+	}
+}
+
 func TestOrchestratedScanPersistsCancellation(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)

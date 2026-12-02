@@ -341,6 +341,16 @@ func TestProcessArgumentRedactionCoversShortPasswordAliases(t *testing.T) {
 	}
 }
 
+func TestProcessArgumentRedactionCoversAttachedMySQLAndRedisPasswords(t *testing.T) {
+	got := redactProcessArguments([]string{"mysqldump", "-pMySQL-secret", "redis-cli", "-a", "Redis-secret"})
+	joined := strings.Join(got, " ")
+	for _, secret := range []string{"MySQL-secret", "Redis-secret"} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("redactProcessArguments() leaked %q in %#v", secret, got)
+		}
+	}
+}
+
 func TestLinuxCollectorMissingOptionalCommandsDegradePerSource(t *testing.T) {
 	collector := LinuxCollector{
 		FS: fstest.MapFS{"etc/os-release": {Data: []byte("NAME=Example\n")}}, GOOS: "linux",

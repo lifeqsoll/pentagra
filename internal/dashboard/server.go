@@ -22,11 +22,7 @@ import (
 	"penta/internal/storage"
 )
 
-const (
-	sessionCookieName = "penta_session"
-	sessionMaxAge     = 8 * 60 * 60
-	maxNoteRequest    = 300 << 10
-)
+const maxNoteRequest = 300 << 10
 
 type Server struct {
 	store         *storage.Store
@@ -126,8 +122,9 @@ func (server *Server) hostOnly(next http.Handler) http.Handler {
 
 func (server *Server) auth(mutating bool, next http.HandlerFunc) http.HandlerFunc {
 	return func(response http.ResponseWriter, request *http.Request) {
-		cookie, err := request.Cookie(sessionCookieName)
-		if err != nil || subtle.ConstantTimeCompare([]byte(cookie.Value), []byte(server.session)) != 1 {
+		scheme, token, ok := strings.Cut(request.Header.Get("Authorization"), " ")
+		if !ok || !strings.EqualFold(scheme, "Bearer") || token == "" ||
+			strings.TrimSpace(token) != token || subtle.ConstantTimeCompare([]byte(token), []byte(server.session)) != 1 {
 			writeError(response, http.StatusUnauthorized, "Dashboard session is required")
 			return
 		}
@@ -164,8 +161,7 @@ func (server *Server) handleBootstrap(response http.ResponseWriter, request *htt
 		writeError(response, http.StatusUnauthorized, "Dashboard capability is invalid or already used")
 		return
 	}
-	http.SetCookie(response, &http.Cookie{Name: sessionCookieName, Value: server.session, Path: "/", HttpOnly: true, SameSite: http.SameSiteStrictMode, MaxAge: sessionMaxAge})
-	writeJSON(response, http.StatusOK, map[string]string{"csrf": server.csrf})
+	writeJSON(response, http.StatusOK, map[string]string{"session": server.session, "csrf": server.csrf})
 }
 
 func (server *Server) handleGetSession(response http.ResponseWriter, _ *http.Request) {

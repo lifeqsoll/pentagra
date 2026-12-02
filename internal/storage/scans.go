@@ -290,6 +290,15 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 	if err := tx.QueryRowContext(ctx, `SELECT engagement_id FROM scans WHERE id=?`, scanID).Scan(&actualEngagement); err != nil || actualEngagement != engagementID {
 		return fmt.Errorf("scan engagement does not match report engagement")
 	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_nodes WHERE scan_id=?`, scanID); err != nil {
+		return fmt.Errorf("replace prior scan graph nodes: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM findings WHERE scan_id=?`, scanID); err != nil {
+		return fmt.Errorf("replace prior scan findings: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM evidence WHERE scan_id=?`, scanID); err != nil {
+		return fmt.Errorf("replace prior scan evidence: %w", err)
+	}
 	entityIDs := make(map[string]string)
 	evidenceIDs := make(map[string]string)
 	hostIDs := make(map[string]string)

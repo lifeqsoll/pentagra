@@ -36,6 +36,8 @@ These modules currently have adapters registered in the planner/orchestrator:
 
 Every `penta scan` profile uses the planner and orchestrator, including single-target and local profiles. The same scope checks, module adapters, task checkpoints, report normalization, and resume behavior apply throughout. `--modules`, `--exclude`, `--ports`, `--target-file`, `--preset`, `--threads`, `--rate`, and `--timeout` customize that plan. `--dry-run` validates and prints the plan without running adapters or creating a scan record.
 
+HTTP, TLS, Nuclei, PostgreSQL catalog, and Proxy/VPN panel adapters resolve and validate their own inputs. Their plan entries do not hard-depend on separate DNS or HTTP metadata tasks; a failure in one independent audit therefore does not suppress the others.
+
 ## Profile and auto-detect coverage
 
 The built-in profile catalog groups the implemented checks by audit workflow; a profile name does not imply broader protocol-specific coverage than its module list provides. `https-landing` and `web-application` run the same generic DNS/TLS/HTTP perimeter modules. `rest-api` also runs that generic perimeter set for an API host; it does not discover routes or schemas or test request bodies or authentication. `linux-vps` covers the documented local Linux collectors. The MySQL/MariaDB and MongoDB profiles perform their bounded external protocol checks; PostgreSQL supports external capability, optional authenticated catalog, and local metadata checks. Proxy/VPN profiles identify local listeners at low confidence and scoped HTTP panel candidates only from supported header evidence.

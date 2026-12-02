@@ -20,7 +20,7 @@ Every `penta scan` profile uses the planner and orchestrator. Module catalog sta
 - `internal/target` parses domains, URLs, IP addresses, CIDRs, and local targets.
 - `internal/scope` validates policy documents and authorizes each planned operation.
 - `internal/modules` and `internal/profiles` load strict embedded YAML registries.
-- `internal/scanner` builds plans, schedules dependency-aware tasks, applies execution limits, and persists task results.
+- `internal/scanner` builds plans, schedules dependency-aware tasks, applies execution limits, and persists task results. A module dependency is a required execution prerequisite; independent adapters must not declare one just to share a target or repeat metadata collection.
 - `internal/scanner/adapters` contains structured DNS and DNSSEC, email/DKIM, opt-in bounded AXFR, HTTP, Nmap, Nuclei, MongoDB, MySQL/MariaDB, PostgreSQL, service API, Proxy/VPN, TLS, and local inventory adapters. DNSSEC results retain resolver assertions rather than claiming independent chain validation. AXFR stores aggregate counts only. The service API adapter performs fixed scoped GET checks against Elasticsearch/OpenSearch, Docker Engine, and Kubernetes endpoints and stores normalized metadata only.
 - `internal/scanner/process` resolves registered executables through the Tool Manager and runs argument vectors with bounded output, contexts, timeouts, and sanitized statuses.
 - `internal/audit` implements PostgreSQL protocol/catalog checks, allowlisted local Linux inventory, bounded Docker/Podman configuration metadata collection, and offline Kubernetes manifest checks. The MySQL/MariaDB adapter performs its bounded protocol exchange directly and does not issue SQL. The MongoDB adapter uses the pinned official BSON package for bounded OP_MSG encoding and parsing; it reads no collections or documents.
@@ -42,7 +42,7 @@ The stable relation vocabulary includes `EXPOSES`, `RUNS`, `CONNECTS_TO`, `RESOL
 
 ## Dashboard
 
-`penta ui`, `penta graph`, and `penta notes` start the same local server and select the initial view. The server binds to `127.0.0.1`, embeds the Sigma.js/Graphology frontend, and serves data from the workspace SQLite database. A one-time URL capability bootstraps an `HttpOnly`, `SameSite=Strict` session. Mutating requests require the exact local `Origin` and a CSRF token. Graph exports are generated from persisted records; SVG and PNG images are rendered locally by the browser.
+`penta ui`, `penta graph`, and `penta notes` start the same local server and select the initial view. The server binds to `127.0.0.1`, embeds the Sigma.js/Graphology frontend, and serves data from the workspace SQLite database. A one-time URL capability bootstraps a bearer session held in origin-scoped `sessionStorage`; API calls send it in the `Authorization` header without ambient cookies. Mutating requests require the exact local `Origin` and a CSRF token. Graph exports are generated from persisted records; SVG and PNG images are rendered locally by the browser.
 
 ## Workspace data
 

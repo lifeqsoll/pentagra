@@ -2,7 +2,7 @@ id: postgres-inventory
 version: 0.1.0
 description: Audit PostgreSQL roles, memberships, security settings, HBA rules, schema/database ACLs, extensions, and sensitive function grants through fixed pg_catalog queries in read-only transactions.
 status: implemented
-dependencies: [dns-inventory]
+dependencies: []
 applicable_profiles: [postgresql]
 required_tools: []
 permissions: [network:connect, database:read-only, scope:explicit]

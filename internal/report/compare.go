@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 )
 
 // ScanComparison describes normalized entity and evidence changes between two
@@ -165,6 +166,8 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		}
 	}
 	for _, finding := range input.Findings {
+		finding.FirstSeen = ""
+		finding.LastSeen = ""
 		finding.EvidenceIDs = uniqueSortedStrings(finding.EvidenceIDs)
 		id := finding.ID
 		if id == "" {
@@ -179,6 +182,12 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		}
 	}
 	for _, evidence := range input.Evidence {
+		evidence.CollectedAt = time.Time{}
+		if evidence.Content != "" {
+			evidence.Content = normalizeObservationContent(evidence.Content)
+			evidence.SHA256 = ""
+		}
+		evidence.Metadata = normalizeObservationMap(evidence.Metadata)
 		id := evidence.ID
 		if id == "" {
 			id = derivedComparisonID("evidence", evidence.Kind, evidence.SourceTool, evidence.Summary)
@@ -209,6 +218,50 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		return nil, err
 	}
 	return entities, nil
+}
+
+func normalizeObservationContent(content string) string {
+	var value any
+	if err := json.Unmarshal([]byte(content), &value); err != nil {
+		return content
+	}
+	normalized, err := json.Marshal(normalizeObservationValue(value))
+	if err != nil {
+		return content
+	}
+	return string(normalized)
+}
+
+func normalizeObservationMap(input map[string]any) map[string]any {
+	if input == nil {
+		return nil
+	}
+	value := normalizeObservationValue(input)
+	normalized, _ := value.(map[string]any)
+	return normalized
+}
+
+func normalizeObservationValue(value any) any {
+	switch typed := value.(type) {
+	case map[string]any:
+		normalized := make(map[string]any, len(typed))
+		for key, child := range typed {
+			switch strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key)) {
+			case "collectedat", "generatedat", "timestamp":
+				continue
+			}
+			normalized[key] = normalizeObservationValue(child)
+		}
+		return normalized
+	case []any:
+		normalized := make([]any, len(typed))
+		for index, child := range typed {
+			normalized[index] = normalizeObservationValue(child)
+		}
+		return normalized
+	default:
+		return value
+	}
 }
 
 func changeFor(before, after *comparisonEntity) ComparisonChange {

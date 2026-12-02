@@ -39,4 +39,4 @@ Attachments are stored in the local SQLite database. Supported types are text, M
 
 ## Local security
 
-The dashboard binds only to `127.0.0.1`. A random one-time capability in the startup URL bootstraps an `HttpOnly`, `SameSite=Strict` session. Mutating requests require the exact local `Origin` and a CSRF token. The server validates the `Host`, sets a restrictive Content Security Policy and response headers, and embeds its assets; it does not load remote scripts or stylesheets.
+The dashboard binds only to `127.0.0.1`. A random one-time capability in the startup URL bootstraps a bearer session that the browser keeps in origin-scoped `sessionStorage`; API calls send it in the `Authorization` header and omit ambient cookies. Mutating requests require the exact local `Origin` and a CSRF token. The server validates the `Host`, sets a restrictive Content Security Policy and response headers, and embeds its assets; it does not load remote scripts or stylesheets.

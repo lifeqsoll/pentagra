@@ -89,7 +89,7 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 			t.Errorf("built-in module %q status = %q, want implemented", module.ID, module.Status)
 		}
 	}
-	want := []string{"dns-inventory", "tls-audit", "http-analysis"}
+	want := []string{"http-analysis"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Resolve(builtins) IDs = %v, want %v", ids, want)
 	}

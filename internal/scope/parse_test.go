@@ -3,6 +3,7 @@ package scope
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseScope(t *testing.T) {
@@ -52,5 +53,32 @@ targets:
 	_, err := Parse(strings.NewReader(input))
 	if err == nil || !strings.Contains(err.Error(), "typo_field") {
 		t.Fatalf("Parse() error = %v, want unknown field error", err)
+	}
+}
+
+func TestParsePreservesFractionalTimeWindowBounds(t *testing.T) {
+	input := `engagement:
+  name: timed lab
+  authorized: true
+targets:
+  ips: [192.0.2.10]
+policy:
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  time_windows:
+    - start: "2030-01-01T00:00:00.900Z"
+      end: "2030-01-01T00:01:00.900Z"
+`
+	scope, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("Parse(): %v", err)
+	}
+	if got := scope.Policy.TimeWindows[0].Start; got != "2030-01-01T00:00:00.9Z" {
+		t.Fatalf("normalized start = %q, want fractional seconds preserved", got)
+	}
+	beforeStart := time.Date(2030, time.January, 1, 0, 0, 0, 500_000_000, time.UTC)
+	if withinTimeWindow(scope.Policy.TimeWindows, beforeStart) {
+		t.Fatal("time window admitted a request before its fractional start bound")
 	}
 }

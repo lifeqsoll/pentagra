@@ -4,7 +4,7 @@ import { resetGraphView } from "./graph-controls.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 
 const $ = (selector) => document.querySelector(selector);
-const state = { csrf: "", note: null, notes: [], graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
+const state = { session: "", csrf: "", note: null, notes: [], graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
 const palette = { domain: "#69d8c6", subdomain: "#69d8c6", ip: "#79a9ff", ip_address: "#79a9ff", host: "#71d8a5", server: "#71d8a5", service: "#eebd73", port: "#eebd73", finding: "#ff758b", evidence: "#b9a4ff", note: "#ef91c9", certificate: "#6bc7ed", container: "#8da3b3", default: "#99aabd" };
 
 function toast(message, isError = false) {
@@ -18,18 +18,33 @@ function toast(message, isError = false) {
 
 async function api(path, options = {}) {
   const headers = new Headers(options.headers || {});
+  if (state.session) headers.set("Authorization", `Bearer ${state.session}`);
   headers.set("Accept", "application/json");
-  if (options.body !== undefined) {
-    headers.set("Content-Type", "application/json");
-    if (options.method && !["GET", "HEAD"].includes(options.method.toUpperCase())) headers.set("X-CSRF-Token", state.csrf);
-  }
-  const response = await fetch(path, { ...options, headers, credentials: "same-origin", cache: "no-store" });
+  const method = (options.method || "GET").toUpperCase();
+  if (options.body !== undefined && !headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  if (!["GET", "HEAD", "OPTIONS"].includes(method)) headers.set("X-CSRF-Token", state.csrf);
+  const response = await fetch(path, { ...options, headers, credentials: "omit", cache: "no-store" });
   if (!response.ok) {
+    if (response.status === 401) {
+      state.session = ""; state.csrf = "";
+      try { sessionStorage.removeItem("pentagra-session"); } catch {}
+    }
     const payload = await response.json().catch(() => ({}));
     throw new Error(payload.error || `Request failed (${response.status})`);
   }
   if (response.status === 204) return null;
   return response.json();
+}
+
+async function authenticatedFetch(path, options = {}) {
+  const headers = new Headers(options.headers || {});
+  if (state.session) headers.set("Authorization", `Bearer ${state.session}`);
+  const response = await fetch(path, { ...options, headers, credentials: "omit", cache: "no-store" });
+  if (response.status === 401) {
+    state.session = ""; state.csrf = "";
+    try { sessionStorage.removeItem("pentagra-session"); } catch {}
+  }
+  return response;
 }
 
 function nodeColor(type) { return palette[String(type || "").toLowerCase()] || palette.default; }
@@ -361,7 +376,7 @@ function renderAttachments(note) {
     const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachment.sha256.slice(0, 16)}`); row.append(detail);
     const actions = document.createElement("div"); actions.className = "attachment-actions";
     const download = addText(actions, "button", "Download", "button quiet"); download.type = "button"; download.addEventListener("click", async () => {
-      try { const response = await fetch(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { credentials: "same-origin", cache: "no-store" }); if (!response.ok) throw new Error(`Download failed (${response.status})`); downloadBlob(await response.blob(), attachment.filename); } catch (error) { toast(error.message, true); }
+      try { const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { credentials: "omit", cache: "no-store" }); if (!response.ok) throw new Error(`Download failed (${response.status})`); downloadBlob(await response.blob(), attachment.filename); } catch (error) { toast(error.message, true); }
     });
     const remove = addText(actions, "button", "Remove", "button quiet"); remove.type = "button"; remove.addEventListener("click", async () => {
       if (!window.confirm(`Delete attachment ${attachment.filename}?`)) return;
@@ -376,7 +391,7 @@ async function uploadAttachment(file) {
   if (!state.note?.id) { toast("Save the note before attaching a file.", true); return; }
   if (file.size < 1 || file.size > 5 * 1024 * 1024) { toast("Attachments must be between 1 byte and 5 MiB.", true); return; }
   try {
-    const response = await fetch(`/api/notes/${encodeURIComponent(state.note.id)}/attachments`, { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": state.csrf, "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" }, body: file });
+    const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(state.note.id)}/attachments`, { method: "POST", credentials: "omit", cache: "no-store", headers: { "X-CSRF-Token": state.csrf, "X-File-Name": encodeURIComponent(file.name), "Content-Type": "application/octet-stream" }, body: file });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Upload failed (${response.status})`); }
     state.note = await api(`/api/notes/${encodeURIComponent(state.note.id)}`); renderAttachments(state.note); toast("Attachment stored in the local note database.");
   } catch (error) { toast(error.message, true); }
@@ -420,7 +435,7 @@ async function exportGraph(format) {
   if (format === "svg" || format === "png") return exportImage(format);
   if (format === "notes") return exportNotes();
   try {
-    const response = await fetch(`/api/export?format=${encodeURIComponent(format)}`, { credentials: "same-origin", cache: "no-store" });
+    const response = await authenticatedFetch(`/api/export?format=${encodeURIComponent(format)}`, { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Export failed (${response.status})`); }
     const blob = await response.blob(); const url = URL.createObjectURL(blob); const link = document.createElement("a"); link.href = url; link.download = `pentagra-graph.${format === "graphml" ? "graphml" : format}`; link.click(); URL.revokeObjectURL(url); toast(`${format.toUpperCase()} export downloaded.`);
   } catch (error) { toast(error.message, true); }
@@ -461,7 +476,7 @@ async function exportImage(format) {
 
 async function exportNotes() {
   try {
-    const response = await fetch("/api/notes/export?format=obsidian", { credentials: "same-origin", cache: "no-store" });
+    const response = await authenticatedFetch("/api/notes/export?format=obsidian", { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Export failed (${response.status})`); }
     downloadBlob(await response.blob(), "pentagra-notes.zip"); toast("Markdown notes archive downloaded.");
   } catch (error) { toast(error.message, true); }
@@ -472,10 +487,16 @@ async function initialize() {
   const token = new URLSearchParams(location.hash.replace(/^#/, "")).get("token");
   try {
     if (token) {
-      const response = await fetch("/api/session", { method: "POST", credentials: "same-origin", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ token }) });
+      const response = await fetch("/api/session", { method: "POST", credentials: "omit", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ token }) });
       if (!response.ok) throw new Error("The one-time dashboard link is invalid or already used.");
       session = await response.json(); history.replaceState(null, "", `${location.pathname}${location.search}`);
-    } else session = await api("/api/session");
+    } else {
+      try { state.session = sessionStorage.getItem("pentagra-session") || ""; } catch {}
+      if (!state.session) throw new Error("Open the one-time dashboard link from the terminal.");
+      session = await api("/api/session");
+    }
+    if (session.session) state.session = session.session;
+    if (state.session) try { sessionStorage.setItem("pentagra-session", state.session); } catch {}
     state.csrf = session.csrf;
   } catch {
     $("#auth-state").hidden = false; document.querySelectorAll(".view").forEach((section) => { section.hidden = true; }); document.querySelector(".topbar").hidden = true; return;

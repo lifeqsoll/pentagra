@@ -146,6 +146,76 @@ func TestEnginePreservesUnknownInfrastructure(t *testing.T) {
 	}
 }
 
+func TestEngineCancelsProbesAtScopeDeadline(t *testing.T) {
+	now := time.Now().UTC()
+	authorized := authorizedScope([]string{"127.0.0.1"}, nil, []int{80, 443}, []string{"http", "tls"}, []string{"HEAD", "TLS_HANDSHAKE"})
+	authorized.Policy.TimeWindows = []scope.TimeWindow{{
+		Start: now.Add(-time.Second).Format(time.RFC3339Nano),
+		End:   now.Add(50 * time.Millisecond).Format(time.RFC3339Nano),
+	}}
+	var dialCalls int
+	engine := Engine{
+		Prober: EndpointProber{Dialer: countingFailedDialer{calls: &dialCalls}},
+		Pacer:  delayedContextPacer{delay: 100 * time.Millisecond},
+	}
+	if _, err := engine.Detect(context.Background(), []target.Target{{Kind: target.KindAddress, Host: "127.0.0.1"}}, authorized); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Detect(): %v", err)
+	}
+	if dialCalls != 0 {
+		t.Fatalf("probe dialed %d time(s) after waiting past the scope deadline", dialCalls)
+	}
+}
+
+func TestEngineCapsResolvedAddressesToScopeHostBudget(t *testing.T) {
+	resolver := &fakeResolver{ips: []net.IP{
+		net.ParseIP("198.51.100.10"),
+		net.ParseIP("198.51.100.11"),
+		net.ParseIP("198.51.100.12"),
+	}}
+	dialer := &recordingDialer{inner: failingDialer{}}
+	authorized := authorizedScope([]string{"example.test"}, []string{"198.51.100.0/24"}, []int{80, 443}, []string{"dns", "http", "tls"}, []string{"HEAD", "TLS_HANDSHAKE"})
+	authorized.Policy.MaxHosts = 1
+	engine := Engine{Resolver: resolver, Prober: EndpointProber{Dialer: dialer}, Pacer: noOpPacer{}}
+	endpoint, err := target.Parse("example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := engine.Detect(context.Background(), endpoint, authorized); err != nil {
+		t.Fatalf("Detect(): %v", err)
+	}
+	probedHosts := make(map[string]struct{})
+	for _, address := range dialer.addresses {
+		host, _, err := net.SplitHostPort(address)
+		if err != nil {
+			t.Fatalf("split probed endpoint %q: %v", address, err)
+		}
+		probedHosts[host] = struct{}{}
+	}
+	if len(probedHosts) > authorized.Policy.MaxHosts {
+		t.Fatalf("probed %d resolved hosts with max_hosts=%d: %#v", len(probedHosts), authorized.Policy.MaxHosts, dialer.addresses)
+	}
+}
+
+type countingFailedDialer struct{ calls *int }
+
+func (dialer countingFailedDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	*dialer.calls++
+	return nil, errors.New("test dial unavailable")
+}
+
+type delayedContextPacer struct{ delay time.Duration }
+
+func (pacer delayedContextPacer) Wait(ctx context.Context) error {
+	timer := time.NewTimer(pacer.delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
 func TestEngineRecommendsOnlyRegisteredProfiles(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Server", "nginx/1.25.2")

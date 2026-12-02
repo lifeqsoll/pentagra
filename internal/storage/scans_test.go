@@ -73,6 +73,25 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 	if err != nil || storedScan.ScopeYAML != scan.ScopeYAML || string(storedScan.PlanJSON) != string(scan.PlanJSON) {
 		t.Fatalf("GetScan() scope/plan not preserved: %#v, %v", storedScan, err)
 	}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, report.Report{ID: "run-1", Title: "latest empty snapshot", GeneratedAt: started.Add(time.Minute)}); err != nil {
+		t.Fatalf("PersistScanReport(empty snapshot): %v", err)
+	}
+	for _, query := range []struct {
+		sql string
+		n   *int
+	}{
+		{`SELECT COUNT(*) FROM graph_nodes WHERE scan_id=?`, &nodes},
+		{`SELECT COUNT(*) FROM graph_edges e JOIN graph_nodes n ON n.id=e.source_id WHERE n.scan_id=?`, &edges},
+		{`SELECT COUNT(*) FROM evidence WHERE scan_id=?`, &evidence},
+		{`SELECT COUNT(*) FROM findings WHERE scan_id=?`, &findings},
+	} {
+		if err := store.db.QueryRowContext(ctx, query.sql, scan.ID).Scan(query.n); err != nil {
+			t.Fatalf("count replaced snapshot rows: %v", err)
+		}
+	}
+	if nodes != 0 || edges != 0 || evidence != 0 || findings != 0 {
+		t.Fatalf("empty replacement snapshot retained graph state nodes/edges/evidence/findings = %d/%d/%d/%d", nodes, edges, evidence, findings)
+	}
 }
 
 func TestUpdateScanStatusAcceptsPartialOutcome(t *testing.T) {

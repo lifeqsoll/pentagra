@@ -112,6 +112,11 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 		}
 	}
 	now := e.now()
+	if deadline, bounded := authorized.ExecutionDeadline(now); bounded {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+	}
 	pacer := e.Pacer
 	if pacer == nil {
 		interval := e.Interval
@@ -146,12 +151,13 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 	}
 	var collectedEvidence []Evidence
 	var fingerprints []Fingerprint
+	resolvedHostsUsed := 0
 	limitations := []string{
 		"Only DNS record metadata, TLS certificate metadata, and allowlisted HTTP HEAD response headers are collected; response bodies are never read.",
 		"DNS aliases and HTTP redirects are recorded but not followed; CIDR targets are not expanded.",
 		"Self-reported server headers and provider-related DNS aliases are indicators, not verified product identity.",
 	}
-	for _, endpoint := range targets {
+	for targetIndex, endpoint := range targets {
 		if err := ctx.Err(); err != nil {
 			return DetectionResult{}, fmt.Errorf("detection canceled: %w", err)
 		}
@@ -188,6 +194,16 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 				item.Limitations = append(item.Limitations, fmt.Sprintf("service probes limited to %d of %d resolved addresses", maxAddresses, len(addresses)))
 				addresses = addresses[:maxAddresses]
 			}
+			remainingHosts := max(0, authorized.Policy.MaxHosts-resolvedHostsUsed)
+			futureTargets := len(targets) - targetIndex - 1
+			scopeAddressLimit := max(0, remainingHosts-futureTargets)
+			addressLimit := min(maxAddresses, scopeAddressLimit)
+			if len(addresses) > addressLimit {
+				limitation := fmt.Sprintf("scope max_hosts limited service probes to %d of %d resolved addresses", addressLimit, len(addresses))
+				item.Limitations = append(item.Limitations, limitation)
+				addresses = addresses[:addressLimit]
+			}
+			resolvedHostsUsed += len(addresses)
 			for _, address := range addresses {
 				for _, scheme := range probeSchemes(endpoint) {
 					port := endpoint.Port

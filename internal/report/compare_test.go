@@ -108,6 +108,26 @@ func TestCompareReportsDerivesStableLegacyIDsAndIgnoresOrderOnlyChanges(t *testi
 	}
 }
 
+func TestCompareReportsIgnoresObservationCollectionTimestamps(t *testing.T) {
+	base := Report{
+		ID: "scan-base", GeneratedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+		Findings: []Finding{{ID: "finding-1", Title: "Observed condition", Description: "A fixture observation.", Severity: "low", EvidenceID: "evidence-1", FirstSeen: "2026-01-01T00:00:00Z", LastSeen: "2026-01-01T00:00:00Z"}},
+		Evidence: []Evidence{{ID: "evidence-1", Kind: "http", Summary: "HEAD response observed", Content: `{"status":200,"collected_at":"2026-01-01T00:00:00Z"}`, SHA256: "digest-at-base", CollectedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
+	}
+	current := Report{
+		ID: "scan-current", GeneratedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC),
+		Findings: []Finding{{ID: "finding-1", Title: "Observed condition", Description: "A fixture observation.", EvidenceID: "evidence-1", Severity: "low", FirstSeen: "2026-01-02T00:00:00Z", LastSeen: "2026-01-02T00:00:00Z"}},
+		Evidence: []Evidence{{ID: "evidence-1", Kind: "http", Summary: "HEAD response observed", Content: `{"status":200,"collected_at":"2026-01-02T00:00:00Z"}`, SHA256: "digest-at-current", CollectedAt: time.Date(2026, 1, 2, 0, 0, 0, 0, time.UTC)}},
+	}
+	comparison, err := CompareReports("scan-base", "scan-current", base, current)
+	if err != nil {
+		t.Fatalf("CompareReports(): %v", err)
+	}
+	if len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed) != 0 {
+		t.Fatalf("collection timestamps created a change for identical observations: %#v", comparison)
+	}
+}
+
 func assertComparisonChange(t *testing.T, items []ComparisonChange, kind, id string) {
 	t.Helper()
 	if change := findComparisonChange(items, kind, id); change == nil {

@@ -140,7 +140,7 @@ func normalizeScope(s *Scope) error {
 		if !start.Before(end) {
 			return fmt.Errorf("policy.time_windows[%d] end must be after start", i)
 		}
-		s.Policy.TimeWindows[i] = TimeWindow{Start: start.Format(time.RFC3339), End: end.Format(time.RFC3339)}
+		s.Policy.TimeWindows[i] = TimeWindow{Start: start.Format(time.RFC3339Nano), End: end.Format(time.RFC3339Nano)}
 	}
 	return nil
 }

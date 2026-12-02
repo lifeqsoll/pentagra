@@ -408,8 +408,9 @@ func estimatedHostCount(endpoint target.Target) (int, error) {
 		return 0, fmt.Errorf("invalid CIDR target %q", endpoint.Host)
 	}
 	count := new(big.Int).Lsh(big.NewInt(1), uint(prefix.Addr().BitLen()-prefix.Bits()))
-	if !count.IsInt64() {
-		return int(^uint(0) >> 1), nil
+	maxInt := int(^uint(0) >> 1)
+	if !count.IsInt64() || count.Int64() > int64(maxInt) {
+		return maxInt, nil
 	}
 	return int(count.Int64()), nil
 }
@@ -540,7 +541,7 @@ func authorizeTask(authorized scope.Scope, task Task) error {
 }
 
 func taskID(moduleID string, endpoint target.Target, port int) string {
-	key := fmt.Sprintf("%s|%s|%s|%s|%d", moduleID, endpoint.Kind, endpoint.Host, endpoint.Scheme, port)
+	key := fmt.Sprintf("%s|%s|%s|%s|%d|%d", moduleID, endpoint.Kind, endpoint.Host, endpoint.Scheme, endpoint.Port, port)
 	digest := sha256.Sum256([]byte(key))
 	return moduleID + "-" + hex.EncodeToString(digest[:6])
 }

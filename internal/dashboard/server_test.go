@@ -38,7 +38,7 @@ func apiRequest(server *Server, method, path, host, origin string, body []byte, 
 		request.Header.Set("Content-Type", "application/json")
 	}
 	if cookie != nil {
-		request.AddCookie(cookie)
+		request.Header.Set("Authorization", "Bearer "+cookie.Value)
 	}
 	if csrf != "" {
 		request.Header.Set("X-CSRF-Token", csrf)
@@ -62,12 +62,13 @@ func TestDashboardAttachmentAPIUploadsRedactedTextAndDeletesWithConfirmation(t *
 		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
 	}
 	var session struct {
-		CSRF string `json:"csrf"`
+		Session string `json:"session"`
+		CSRF    string `json:"csrf"`
 	}
-	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.CSRF == "" {
-		t.Fatalf("bootstrap returned no CSRF token: %s (%v)", bootstrap.Body.String(), err)
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.Session == "" || session.CSRF == "" {
+		t.Fatalf("bootstrap returned no session credential or CSRF token: %s (%v)", bootstrap.Body.String(), err)
 	}
-	cookie := bootstrap.Result().Cookies()[0]
+	cookie := &http.Cookie{Value: session.Session}
 	created := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"Attachment API"}`), cookie, session.CSRF)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("note creation status = %d: %s", created.Code, created.Body.String())
@@ -132,29 +133,39 @@ func TestDashboardCapabilityBootstrapSessionAndCSRF(t *testing.T) {
 	if bootstrap.Code != http.StatusOK {
 		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
 	}
-	cookies := bootstrap.Result().Cookies()
-	if len(cookies) != 1 || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode {
-		t.Fatalf("session cookie flags are insufficient: %#v", cookies)
+	if cookies := bootstrap.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("bootstrap must not issue a host-wide cookie: %#v", cookies)
 	}
 	var session struct {
-		CSRF string `json:"csrf"`
+		Session string `json:"session"`
+		CSRF    string `json:"csrf"`
 	}
-	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.CSRF == "" {
-		t.Fatalf("bootstrap returned no CSRF token: %s (%v)", bootstrap.Body.String(), err)
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.Session == "" || session.CSRF == "" {
+		t.Fatalf("bootstrap returned no session credential or CSRF token: %s (%v)", bootstrap.Body.String(), err)
+	}
+	credential := &http.Cookie{Value: session.Session}
+	cookieOnlyRequest := httptest.NewRequest(http.MethodGet, "/api/session", nil)
+	cookieOnlyRequest.Host = dashboardTestHost
+	cookieOnlyRequest.Header.Set("Origin", origin)
+	cookieOnlyRequest.AddCookie(&http.Cookie{Name: "penta_session", Value: session.Session})
+	cookieOnlyResponse := httptest.NewRecorder()
+	server.Handler().ServeHTTP(cookieOnlyResponse, cookieOnlyRequest)
+	if cookieOnlyResponse.Code != http.StatusUnauthorized {
+		t.Fatalf("cookie-only session status = %d, want 401", cookieOnlyResponse.Code)
 	}
 	reused := apiRequest(server, http.MethodPost, "/api/session", dashboardTestHost, origin, bootstrapBody, nil, "")
 	if reused.Code != http.StatusUnauthorized {
 		t.Fatalf("reused bootstrap token status = %d, want 401", reused.Code)
 	}
-	noCSRF := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"No CSRF"}`), cookies[0], "")
+	noCSRF := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"No CSRF"}`), credential, "")
 	if noCSRF.Code != http.StatusForbidden {
 		t.Fatalf("note save without CSRF status = %d, want 403", noCSRF.Code)
 	}
-	badOrigin := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, "http://attacker.example", []byte(`{"title":"Bad origin"}`), cookies[0], session.CSRF)
+	badOrigin := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, "http://attacker.example", []byte(`{"title":"Bad origin"}`), credential, session.CSRF)
 	if badOrigin.Code != http.StatusForbidden {
 		t.Fatalf("note save with bad Origin status = %d, want 403", badOrigin.Code)
 	}
-	saved := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"Authorized note","content":"Local note","tags":["test"]}`), cookies[0], session.CSRF)
+	saved := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"Authorized note","content":"Local note","tags":["test"]}`), credential, session.CSRF)
 	if saved.Code != http.StatusCreated {
 		t.Fatalf("note save status = %d: %s", saved.Code, saved.Body.String())
 	}
@@ -165,6 +176,23 @@ func TestDashboardCapabilityBootstrapSessionAndCSRF(t *testing.T) {
 	stored, err := store.GetDashboardNote(t.Context(), note.ID)
 	if err != nil || stored.Title != "Authorized note" {
 		t.Fatalf("stored note = %+v, %v", stored, err)
+	}
+}
+
+func TestDashboardBootstrapDoesNotIssueHostWideSessionCookie(t *testing.T) {
+	server, _ := newTestServer(t)
+	origin := "http://" + dashboardTestHost
+	body, _ := json.Marshal(map[string]string{"token": server.BootstrapToken()})
+	response := apiRequest(server, http.MethodPost, "/api/session", dashboardTestHost, origin, body, nil, "")
+	if response.Code != http.StatusOK {
+		t.Fatalf("session bootstrap status = %d: %s", response.Code, response.Body.String())
+	}
+	if cookies := response.Result().Cookies(); len(cookies) != 0 {
+		t.Fatalf("bootstrap issued ambient cookies shared across loopback ports: %#v", cookies)
+	}
+	var session map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &session); err != nil || session["session"] == "" || session["csrf"] == "" {
+		t.Fatalf("bootstrap did not return an origin-bound session credential and CSRF token: %s (%v)", response.Body.String(), err)
 	}
 }
 
@@ -198,12 +226,13 @@ func TestDashboardNoteUpdateRoutePersistsExistingNote(t *testing.T) {
 		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
 	}
 	var session struct {
-		CSRF string `json:"csrf"`
+		Session string `json:"session"`
+		CSRF    string `json:"csrf"`
 	}
-	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.CSRF == "" {
-		t.Fatalf("bootstrap returned no CSRF token: %s (%v)", bootstrap.Body.String(), err)
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.Session == "" || session.CSRF == "" {
+		t.Fatalf("bootstrap returned no session credential or CSRF token: %s (%v)", bootstrap.Body.String(), err)
 	}
-	cookie := bootstrap.Result().Cookies()[0]
+	cookie := &http.Cookie{Value: session.Session}
 	created := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"Original","content":"Before"}`), cookie, session.CSRF)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("note creation status = %d: %s", created.Code, created.Body.String())
@@ -231,12 +260,13 @@ func TestDashboardNoteDeleteRequiresConfirmation(t *testing.T) {
 		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
 	}
 	var session struct {
-		CSRF string `json:"csrf"`
+		Session string `json:"session"`
+		CSRF    string `json:"csrf"`
 	}
-	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.CSRF == "" {
-		t.Fatalf("bootstrap returned no CSRF token: %s (%v)", bootstrap.Body.String(), err)
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.Session == "" || session.CSRF == "" {
+		t.Fatalf("bootstrap returned no session credential or CSRF token: %s (%v)", bootstrap.Body.String(), err)
 	}
-	cookie := bootstrap.Result().Cookies()[0]
+	cookie := &http.Cookie{Value: session.Session}
 	created := apiRequest(server, http.MethodPost, "/api/notes", dashboardTestHost, origin, []byte(`{"title":"Delete me"}`), cookie, session.CSRF)
 	if created.Code != http.StatusCreated {
 		t.Fatalf("note creation status = %d: %s", created.Code, created.Body.String())
@@ -268,7 +298,11 @@ func TestNotesExportReportsDatabaseFailureAsServerError(t *testing.T) {
 	if bootstrap.Code != http.StatusOK {
 		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
 	}
-	cookie := bootstrap.Result().Cookies()[0]
+	var session map[string]string
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session["session"] == "" {
+		t.Fatalf("bootstrap returned no session credential: %s (%v)", bootstrap.Body.String(), err)
+	}
+	cookie := &http.Cookie{Value: session["session"]}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close storage: %v", err)
 	}

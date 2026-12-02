@@ -2,7 +2,7 @@ id: http-analysis
 version: 0.1.0
 description: Inspect scoped HTTP security headers and fixed diagnostic endpoints using HEAD requests and JSON output.
 status: implemented
-dependencies: [tls-audit]
+dependencies: []
 applicable_profiles: [https-landing, web-application, rest-api, proxy-vpn]
 required_tools: [httpx]
 permissions: [network:connect, scope:explicit]

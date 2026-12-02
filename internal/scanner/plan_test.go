@@ -83,6 +83,44 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	}
 }
 
+func TestBuiltinNetworkAuditsDoNotCreateUnnecessaryDependencies(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, moduleID := range []string{"tls-audit", "http-analysis", "web-template-audit", "postgres-inventory", "panel-fingerprint"} {
+		module, ok := registry.Get(moduleID)
+		if !ok {
+			t.Fatalf("module %q is missing", moduleID)
+		}
+		if len(module.Dependencies) != 0 {
+			t.Errorf("module %q dependencies = %v, want none because its adapter collects its own required inputs", moduleID, module.Dependencies)
+		}
+	}
+
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "direct IP web audit", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"192.0.2.10"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 4, MaxConcurrency: 3, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE", "NUCLEI_HTTP_SAFE"},
+			AllowedCategories: []string{"http", "tls", "vulnerability"},
+		},
+	}
+	plan, err := BuildPlanWithPorts("https-landing", []string{"tls-audit", "http-analysis", "web-template-audit"}, nil, "standard", parsedTargets(t, "192.0.2.10"), authorized, registry, []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	if len(plan.Tasks) != 3 {
+		t.Fatalf("direct-IP HTTPS plan has %d tasks, want 3: %#v", len(plan.Tasks), plan.Tasks)
+	}
+	for _, task := range plan.Tasks {
+		if len(task.Dependencies) != 0 {
+			t.Errorf("direct-IP task %q is gated by unrelated task IDs %v", task.ModuleID, task.Dependencies)
+		}
+	}
+}
+
 func TestBuildPlanIncludesProfileIDInEveryTask(t *testing.T) {
 	plan, err := BuildPlan("web", []string{"http-analysis"}, nil, "standard", parsedTargets(t, "https://example.org"), plannerScope(), plannerRegistry(t))
 	if err != nil {
@@ -203,6 +241,20 @@ func TestBuildPlanWithPortsRestrictsTasksAndStillAppliesScope(t *testing.T) {
 	}
 	if active == 0 {
 		t.Fatal("port selection did not create active tasks")
+	}
+}
+
+func TestBuildPlanWithPortsKeepsTaskIDsDistinctForSameHostEndpoints(t *testing.T) {
+	plan, err := BuildPlanWithPorts("web", []string{"independent-probe"}, nil, "standard",
+		parsedTargets(t, "192.0.2.10:80", "192.0.2.10:81"), plannerScope(), plannerRegistry(t), []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	if len(plan.Tasks) != 2 {
+		t.Fatalf("plan task count = %d, want 2", len(plan.Tasks))
+	}
+	if plan.Tasks[0].ID == plan.Tasks[1].ID {
+		t.Fatalf("distinct endpoints share task ID %q: %#v", plan.Tasks[0].ID, plan.Tasks)
 	}
 }
 
@@ -530,7 +582,7 @@ func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	for _, task := range plan.Tasks {
 		got = append(got, task.ModuleID)
 	}
-	if !reflect.DeepEqual(got, []string{"dns-inventory", "tls-audit", "http-analysis", "web-template-audit"}) {
+	if !reflect.DeepEqual(got, []string{"dns-inventory", "http-analysis", "tls-audit", "web-template-audit"}) {
 		t.Fatalf("built-in web plan = %v", got)
 	}
 }
@@ -692,6 +744,19 @@ func TestBuildPlanRecordsScopeDenialAndEnforcesHostCount(t *testing.T) {
 			t.Fatal("BuildPlan accepted a target whose kind does not match its address")
 		}
 	})
+}
+
+func TestBuildPlanRejectsIPv4ZeroRouteOnNarrowIntArchitectures(t *testing.T) {
+	authorized := plannerScope()
+	authorized.Targets = scope.Targets{CIDRs: []string{"0.0.0.0/0"}}
+	authorized.Policy.MaxHosts = 8
+	targets := []string{"0.0.0.0/0"}
+	for _, host := range []string{"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5", "192.0.2.6", "192.0.2.7", "192.0.2.8"} {
+		targets = append(targets, host)
+	}
+	if _, err := BuildPlan("web", []string{"dns-inventory"}, nil, "standard", parsedTargets(t, targets...), authorized, plannerRegistry(t)); err == nil {
+		t.Fatal("BuildPlan accepted a /0 route after its host count overflowed the platform int")
+	}
 }
 
 func TestLinuxVPSLocalPlanIncludesContainerAuditModule(t *testing.T) {

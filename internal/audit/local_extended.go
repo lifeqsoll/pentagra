@@ -256,6 +256,10 @@ func redactProcessArguments(args []string) []string {
 			redactNext = false
 			continue
 		}
+		if redactedArg, ok := redactAttachedProcessSecret(arg); ok {
+			result = append(result, redactedArg)
+			continue
+		}
 		if key, _, found := strings.Cut(arg, "="); found {
 			if localSensitiveArg(key) {
 				result = append(result, key+"=[REDACTED]")
@@ -270,10 +274,17 @@ func redactProcessArguments(args []string) []string {
 	return result
 }
 
+func redactAttachedProcessSecret(arg string) (string, bool) {
+	if len(arg) > 2 && strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && (arg[1] == 'p' || arg[1] == 'P' || arg[1] == 'a') {
+		return arg[:2] + "[REDACTED]", true
+	}
+	return "", false
+}
+
 func localSensitiveArg(value string) bool {
 	value = strings.ToLower(strings.TrimLeft(strings.TrimSpace(value), "-"))
 	value = strings.NewReplacer("_", "", "-", "").Replace(value)
-	if value == "p" || value == "w" || value == "k" || value == "pass" || value == "pwd" {
+	if value == "p" || value == "a" || value == "w" || value == "k" || value == "pass" || value == "pwd" {
 		return true
 	}
 	for _, marker := range []string{"password", "passwd", "passphrase", "secret", "token", "apikey", "privatekey", "uuid", "credential", "subscription", "authorization", "auth"} {

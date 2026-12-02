@@ -24,6 +24,19 @@ func TestRedactCredentialFields(t *testing.T) {
 	}
 }
 
+func TestRedactCredentialFieldsWithEscapedQuotes(t *testing.T) {
+	input := "{\"password\":\"prefix\\\"suffix-secret\",\"status\":\"ok\"}"
+	got := Redact(input)
+	for _, secret := range []string{"prefix", "suffix-secret"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("Redact() left escaped quoted secret %q in %q", secret, got)
+		}
+	}
+	if !strings.Contains(got, "\"status\":\"ok\"") {
+		t.Fatalf("Redact() changed adjacent non-secret field: %q", got)
+	}
+}
+
 func TestRedactPrivateKeyBlock(t *testing.T) {
 	input := "before\n-----BEGIN RSA PRIVATE KEY-----\nprivate-material\n-----END RSA PRIVATE KEY-----\nafter"
 	got := Redact(input)

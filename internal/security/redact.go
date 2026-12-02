@@ -11,7 +11,7 @@ const redacted = "[REDACTED]"
 var (
 	privateKeyBlockRE  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	urlRE              = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>]+`)
-	credentialRE       = regexp.MustCompile(`(?i)(["']?(?:password|passwd|passphrase|secret|token|api_token|access_token|refresh_token|api_key|apikey|client_id|clientid|client_secret|private_key|privatekey|uuid|credentials|credential|subscription_url|subscription|authorization|auth_token)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^,;\s}&]+)`)
+	credentialRE       = regexp.MustCompile(`(?i)(["']?(?:password|passwd|passphrase|secret|token|api_token|access_token|refresh_token|api_key|apikey|client_id|clientid|client_secret|private_key|privatekey|uuid|credentials|credential|subscription_url|subscription|authorization|auth_token)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;\s}&]+)`)
 	bearerRE           = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
 	jwtRE              = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b`)
 	uuidRE             = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b`)

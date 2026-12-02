@@ -389,14 +389,16 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 			}
 		}
 		if current, ok := currentByKey[taskKey(basePlan.Tasks[i])]; ok {
-			if current.InitialStatus == report.ExecutionDeniedScope {
-				basePlan.Tasks[i].InitialStatus = current.InitialStatus
-				basePlan.Tasks[i].InitialReason = current.InitialReason
-			} else {
+			basePlan.Tasks[i].InitialStatus = current.InitialStatus
+			basePlan.Tasks[i].InitialReason = current.InitialReason
+			if current.InitialStatus != report.ExecutionDeniedScope {
 				basePlan.Tasks[i].AuthorizedScope = currentScope
 			}
 			basePlan.Tasks[i].Rate = minPositive(basePlan.Tasks[i].Rate, current.Rate)
 			basePlan.Tasks[i].Concurrency = minPositive(basePlan.Tasks[i].Concurrency, current.Concurrency)
+		} else {
+			basePlan.Tasks[i].InitialStatus = report.ExecutionDeniedScope
+			basePlan.Tasks[i].InitialReason = "task is no longer included in the current authorization scope"
 		}
 		if task := &basePlan.Tasks[i]; task.ModuleID == "dns-zone-transfer" && task.AXFRZone != "" {
 			if err := currentScope.Authorize(scope.Request{Host: task.AXFRZone, Port: 53, Action: scope.ActionActive, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
