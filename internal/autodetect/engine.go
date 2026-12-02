@@ -142,6 +142,7 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 	unknown := map[string]struct{}{
 		"database": {}, "vpn": {}, "operating_system": {}, "identity": {}, "cloud": {},
 		"internal_network": {}, "management_panel": {}, "web_endpoint": {}, "tls_endpoint": {},
+		"cms": {}, "api_protocol": {}, "graphql": {}, "soap": {}, "oauth_oidc_saml": {}, "websocket": {},
 	}
 	var collectedEvidence []Evidence
 	var fingerprints []Fingerprint
@@ -157,7 +158,7 @@ func (e Engine) Detect(ctx context.Context, targets []target.Target, authorized 
 		item := TargetDetection{Target: endpoint, Status: "unknown"}
 		switch endpoint.Kind {
 		case target.KindLocal:
-			item.Limitations = append(item.Limitations, "local inventory is deferred to a later implementation phase")
+			item.Limitations = append(item.Limitations, "auto-detect does not collect local inventory; use an orchestrated local inventory profile")
 			limitations = append(limitations, item.Limitations...)
 		case target.KindNetwork:
 			if err := authorized.Authorize(scope.Request{Host: endpoint.Host, Action: scope.ActionPassive, Category: "dns", HostsRequested: 1}); err != nil {

@@ -211,30 +211,60 @@ func recommendProfiles(registry *profiles.Registry, fingerprints []Fingerprint) 
 	if registry == nil {
 		return nil
 	}
+	type observedEvidence struct {
+		ids        []string
+		confidence float64
+	}
+	webEvidence := make(map[string]observedEvidence)
+	tlsEvidence := make(map[string]observedEvidence)
+	for _, fingerprint := range fingerprints {
+		var observed observedEvidence
+		var destination map[string]observedEvidence
+		switch fingerprint.Category {
+		case "web_endpoint":
+			destination = webEvidence
+		case "tls_endpoint":
+			destination = tlsEvidence
+		default:
+			continue
+		}
+		observed = destination[fingerprint.Target]
+		observed.ids = uniqueSorted(append(observed.ids, fingerprint.EvidenceIDs...))
+		if fingerprint.Confidence > observed.confidence {
+			observed.confidence = fingerprint.Confidence
+		}
+		destination[fingerprint.Target] = observed
+	}
 	type candidate struct {
 		profile     profiles.Profile
 		confidence  float64
 		evidenceIDs []string
+		reason      string
 	}
 	byID := make(map[string]*candidate)
-	for _, fingerprint := range fingerprints {
-		if fingerprint.Category != "web_endpoint" {
+	for _, profile := range registry.List() {
+		var evidenceIDs []string
+		var reason string
+		confidence := float64(0)
+		switch profile.ID {
+		case "web-application":
+			for _, observed := range webEvidence {
+				evidenceIDs = append(evidenceIDs, observed.ids...)
+				confidence = max(confidence, observed.confidence)
+			}
+			reason = "An authorized HTTP HEAD response confirmed a web endpoint; this profile checks general web perimeter metadata."
+		case "https-landing":
+			for _, observed := range tlsEvidence {
+				evidenceIDs = append(evidenceIDs, observed.ids...)
+				confidence = max(confidence, observed.confidence)
+			}
+			reason = "An authorized TLS handshake observed this endpoint; this profile checks TLS and web perimeter metadata."
+		}
+		evidenceIDs = uniqueSorted(evidenceIDs)
+		if len(evidenceIDs) == 0 {
 			continue
 		}
-		for _, profile := range registry.List() {
-			if !strings.EqualFold(profile.Category, "web") {
-				continue
-			}
-			entry, ok := byID[profile.ID]
-			if !ok {
-				entry = &candidate{profile: profile}
-				byID[profile.ID] = entry
-			}
-			if fingerprint.Confidence > entry.confidence {
-				entry.confidence = fingerprint.Confidence
-			}
-			entry.evidenceIDs = append(entry.evidenceIDs, fingerprint.EvidenceIDs...)
-		}
+		byID[profile.ID] = &candidate{profile: profile, confidence: confidence, evidenceIDs: evidenceIDs, reason: reason}
 	}
 	result := make([]ProfileRecommendation, 0, len(byID))
 	for _, entry := range byID {
@@ -242,7 +272,7 @@ func recommendProfiles(registry *profiles.Registry, fingerprints []Fingerprint) 
 		result = append(result, ProfileRecommendation{
 			ProfileID: entry.profile.ID, Name: entry.profile.Name, Status: status,
 			Confidence:  entry.confidence,
-			Reason:      "An authorized HTTP response matched the profile category; review the profile's status before use.",
+			Reason:      entry.reason,
 			EvidenceIDs: uniqueSorted(entry.evidenceIDs), Ready: status == string(profiles.StatusImplemented),
 		})
 	}

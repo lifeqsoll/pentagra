@@ -1,6 +1,6 @@
 id: rest-api
 name: REST API
-description: DNS, verified TLS certificate metadata, HTTP security headers, fixed diagnostic HEAD checks, and local read-only templates; no route discovery, request body, or authentication.
+description: Generic DNS/TLS/HTTP perimeter checks for an API host; no REST route or schema discovery, request-body testing, or authentication-flow audit.
 category: api
 status: implemented
 modules: [dns-inventory, tls-audit, http-analysis, web-template-audit]

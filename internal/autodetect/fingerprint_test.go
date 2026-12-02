@@ -82,8 +82,8 @@ func TestDuplicateObservationsDoNotInflateConfidence(t *testing.T) {
 	secondTarget := duplicate
 	secondTarget.Target = "other.example"
 	recommendations := recommendProfiles(registry, []Fingerprint{duplicate, secondTarget})
-	if len(recommendations) != 2 {
-		t.Fatalf("multiple endpoints should not make profile confidence exceed strongest evidence: %#v", recommendations)
+	if len(recommendations) != 1 || recommendations[0].ProfileID != "web-application" {
+		t.Fatalf("generic HTTP evidence should recommend only the matching profile: %#v", recommendations)
 	}
 	for _, recommendation := range recommendations {
 		if recommendation.Confidence != 98 {
@@ -139,7 +139,7 @@ func TestEnginePreservesUnknownInfrastructure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, unknown := range []string{"database", "vpn", "operating_system", "identity", "cloud"} {
+	for _, unknown := range []string{"database", "vpn", "operating_system", "identity", "cloud", "cms", "api_protocol", "graphql", "soap", "oauth_oidc_saml", "websocket"} {
 		if !containsString(result.Unknown, unknown) {
 			t.Errorf("unknown category %q was dropped: %#v", unknown, result.Unknown)
 		}
@@ -173,7 +173,7 @@ func TestEngineRecommendsOnlyRegisteredProfiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Recommendations) != 2 || result.Recommendations[0].ProfileID != "https-landing" || result.Recommendations[1].ProfileID != "web-application" {
+	if len(result.Recommendations) != 1 || result.Recommendations[0].ProfileID != "web-application" {
 		t.Fatalf("recommendations = %#v", result.Recommendations)
 	}
 	for _, recommendation := range result.Recommendations {
@@ -204,6 +204,33 @@ func TestEngineRecommendsOnlyRegisteredProfiles(t *testing.T) {
 				t.Errorf("recommendation references missing evidence %q: %#v", id, recommendation)
 			}
 		}
+	}
+}
+
+func TestProfileRecommendationsRequireMatchingObservedCategory(t *testing.T) {
+	registry, err := profiles.LoadFS(builtinprofiles.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	webOnly := recommendProfiles(registry, []Fingerprint{{
+		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", Confidence: 98,
+		EvidenceIDs: []string{"http-1"},
+	}})
+	if len(webOnly) != 1 || webOnly[0].ProfileID != "web-application" || strings.Contains(webOnly[0].Reason, "TLS") {
+		t.Fatalf("HTTP-only observation produced unsupported recommendation(s): %#v", webOnly)
+	}
+	tlsOnly := recommendProfiles(registry, []Fingerprint{{
+		Name: "TLS endpoint", Target: "api.example.test", Category: "tls_endpoint", Confidence: 98,
+		EvidenceIDs: []string{"tls-1"},
+	}})
+	if len(tlsOnly) != 1 || tlsOnly[0].ProfileID != "https-landing" || len(tlsOnly[0].EvidenceIDs) != 1 || tlsOnly[0].EvidenceIDs[0] != "tls-1" {
+		t.Fatalf("TLS-only observation produced unsupported recommendation(s): %#v", tlsOnly)
+	}
+	if got := recommendProfiles(registry, []Fingerprint{{
+		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", Confidence: 98,
+		EvidenceIDs: []string{"http-1"},
+	}}); len(got) > 0 && got[0].ProfileID == "rest-api" {
+		t.Fatalf("generic HTTP observation must not classify a REST API: %#v", got)
 	}
 }
 
