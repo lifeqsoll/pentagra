@@ -374,7 +374,7 @@ func TestRunnerDoesNotInheritProcessEnvironment(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("PENTA_STATUS_SECRET", "must-not-reach-child")
-	runner := &ExecRunner{Timeout: time.Second}
+	runner := &ExecRunner{Timeout: 5 * time.Second}
 	output, err := runner.Run(context.Background(), executable, []string{"-test.run=TestRunnerProcessHelper"}, []string{"PENTA_STATUS_HELPER=secret"}, t.TempDir())
 	if err != nil {
 		t.Fatal(err)

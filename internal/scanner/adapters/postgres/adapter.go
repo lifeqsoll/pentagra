@@ -487,22 +487,21 @@ func addProtocolGraph(result *scanner.ModuleResult, task scanner.Task, observati
 	const source = "PENTAGRA PostgreSQL protocol audit"
 	hostID := stableID("postgres-host", observation.Address)
 	serviceID := postgresServiceID(observation.Address, observation.Port)
-	confidence := 0.55
 	state := "unknown"
 	if observation.Status == "complete" {
-		confidence, state = 0.95, "open"
+		state = "open"
 	}
-	appendAsset(result, report.Asset{ID: hostID, Type: "host", Name: observation.Target, Address: observation.Address, Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
-	service := report.Service{ID: serviceID, Port: observation.Port, Protocol: "tcp", State: state, Name: "postgresql", Source: source, Confidence: confidence, EvidenceIDs: []string{evidenceID}}
+	appendAsset(result, report.Asset{ID: hostID, Type: "host", Name: observation.Target, Address: observation.Address, Source: source, EvidenceIDs: []string{evidenceID}})
+	service := report.Service{ID: serviceID, Port: observation.Port, Protocol: "tcp", State: state, Name: "postgresql", Source: source, EvidenceIDs: []string{evidenceID}}
 	appendService(result, hostID, service)
 	if observation.Status == "complete" {
-		appendRelation(result, relation(hostID, serviceID, report.RelationExposes, source, confidence, evidenceID))
-		appendRelation(result, relation(hostID, serviceID, report.RelationRuns, source, confidence, evidenceID))
+		appendRelation(result, relation(hostID, serviceID, report.RelationExposes, source, evidenceID))
+		appendRelation(result, relation(hostID, serviceID, report.RelationRuns, source, evidenceID))
 	}
 	if task.Target.Kind == target.KindDomain {
 		domainID := stableID("postgres-domain", task.Target.Host)
-		appendAsset(result, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
-		appendRelation(result, relation(domainID, hostID, report.RelationResolvesTo, source, confidence, evidenceID))
+		appendAsset(result, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: source, EvidenceIDs: []string{evidenceID}})
+		appendRelation(result, relation(domainID, hostID, report.RelationResolvesTo, source, evidenceID))
 	}
 	if observation.TLS != nil && observation.TLS.Status == "complete" {
 		certificateID := stableID("postgres-certificate", observation.Address, strconv.Itoa(observation.Port), observation.TLS.Subject, observation.TLS.Issuer, observation.TLS.NotAfter.UTC().Format(time.RFC3339))
@@ -511,25 +510,25 @@ func addProtocolGraph(result *scanner.ModuleResult, task scanner.Task, observati
 			name = observation.TLS.DNSNames[0]
 		}
 		appendAsset(result, report.Asset{
-			ID: certificateID, Type: "tls_certificate", Name: name, Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			ID: certificateID, Type: "tls_certificate", Name: name, Source: source, EvidenceIDs: []string{evidenceID},
 			Metadata: map[string]any{"version": observation.TLS.Version, "cipher_suite": observation.TLS.CipherSuite, "issuer": observation.TLS.Issuer, "dns_names": observation.TLS.DNSNames, "ip_addresses": observation.TLS.IPAddresses, "not_before": observation.TLS.NotBefore, "not_after": observation.TLS.NotAfter, "valid": observation.TLS.CertificateValid},
 		})
-		appendRelation(result, relation(serviceID, certificateID, report.RelationTerminatesTLS, source, 0.99, evidenceID))
+		appendRelation(result, relation(serviceID, certificateID, report.RelationTerminatesTLS, source, evidenceID))
 	}
 }
 
 func addCatalogGraph(result *scanner.ModuleResult, endpoint target.Target, catalog audit.PostgresCatalogResult, address netip.Addr, serviceID string, evidenceIDs []string, relationEvidenceID string) {
 	const source = "PENTAGRA PostgreSQL catalog audit"
 	hostID := stableID("postgres-host", address.String())
-	service := report.Service{ID: serviceID, Port: catalog.Port, Protocol: "tcp", State: "open", Name: "postgresql", Version: catalog.Version, Source: source, Confidence: 0.99, EvidenceIDs: uniqueStrings(evidenceIDs)}
-	appendAsset(result, report.Asset{ID: hostID, Type: "host", Name: endpoint.Host, Address: address.String(), Source: source, Confidence: 0.99, EvidenceIDs: uniqueStrings(evidenceIDs)})
+	service := report.Service{ID: serviceID, Port: catalog.Port, Protocol: "tcp", State: "open", Name: "postgresql", Version: catalog.Version, Source: source, EvidenceIDs: uniqueStrings(evidenceIDs)}
+	appendAsset(result, report.Asset{ID: hostID, Type: "host", Name: endpoint.Host, Address: address.String(), Source: source, EvidenceIDs: uniqueStrings(evidenceIDs)})
 	appendService(result, hostID, service)
-	appendRelation(result, relation(hostID, serviceID, report.RelationExposes, source, 0.99, relationEvidenceID))
-	appendRelation(result, relation(hostID, serviceID, report.RelationRuns, source, 0.99, relationEvidenceID))
+	appendRelation(result, relation(hostID, serviceID, report.RelationExposes, source, relationEvidenceID))
+	appendRelation(result, relation(hostID, serviceID, report.RelationRuns, source, relationEvidenceID))
 	if endpoint.Kind == target.KindDomain {
 		domainID := stableID("postgres-domain", endpoint.Host)
-		appendAsset(result, report.Asset{ID: domainID, Type: "domain", Name: endpoint.Host, Address: endpoint.Host, Source: source, Confidence: 0.99, EvidenceIDs: []string{relationEvidenceID}})
-		appendRelation(result, relation(domainID, hostID, report.RelationResolvesTo, source, 0.99, relationEvidenceID))
+		appendAsset(result, report.Asset{ID: domainID, Type: "domain", Name: endpoint.Host, Address: endpoint.Host, Source: source, EvidenceIDs: []string{relationEvidenceID}})
+		appendRelation(result, relation(domainID, hostID, report.RelationResolvesTo, source, relationEvidenceID))
 	}
 }
 
@@ -571,10 +570,10 @@ func appendRelation(result *scanner.ModuleResult, value report.Relation) {
 	result.Relations = append(result.Relations, value)
 }
 
-func relation(fromID, toID string, relationType report.RelationType, source string, confidence float64, evidenceID string) report.Relation {
+func relation(fromID, toID string, relationType report.RelationType, source, evidenceID string) report.Relation {
 	return report.Relation{
 		ID:     stableID("postgres-relation", fromID, toID, string(relationType), evidenceID),
-		FromID: fromID, ToID: toID, Type: relationType, Source: source, Confidence: confidence, EvidenceIDs: []string{evidenceID},
+		FromID: fromID, ToID: toID, Type: relationType, Source: source, EvidenceIDs: []string{evidenceID},
 	}
 }
 

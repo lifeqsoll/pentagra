@@ -75,6 +75,14 @@ func TestProbeFTPAuthTLSUsesOnlyUnauthenticatedCommand(t *testing.T) {
 				if strings.Contains(evidence.Content, test.response) || strings.Contains(evidence.Content, "fixture ready") {
 					t.Fatalf("raw FTP response was retained in evidence: %#v", evidence)
 				}
+				if got == ftpTLSUnavailable && (evidence.CollectorID != "penta-ftp-probe" || evidence.SourceType != "verification" || evidence.ConfidenceClass != report.ConfidenceVerified || evidence.VerificationStatus != report.VerificationVerified) {
+					t.Errorf("explicit AUTH TLS refusal lacks verified provenance: %#v", evidence)
+				}
+			}
+			for _, finding := range result.Findings {
+				if finding.Confidence != 0 || finding.ConfidenceClass != report.ConfidenceVerified || finding.VerificationStatus != report.VerificationVerified {
+					t.Errorf("FTP finding has an uncalibrated score or missing verification state: %#v", finding)
+				}
 			}
 		})
 	}

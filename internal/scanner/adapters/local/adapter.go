@@ -140,11 +140,12 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	addSnapshotGraph(&result, snapshot, task.ModuleID, source, evidenceID)
 	if task.ModuleID == "core-inventory" {
-		statusEvidence, statusReason := adapter.coreToolEvidence(ctx, now)
+		statusEvidence, statusReason, toolSnapshots := adapter.coreToolEvidence(ctx, now)
 		if ctx.Err() != nil {
 			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "local inventory collection was cancelled during Tool Manager status lookup"}
 		}
 		result.Evidence = append(result.Evidence, statusEvidence)
+		result.ToolSnapshots = append(result.ToolSnapshots, toolSnapshots...)
 		if statusReason != "" {
 			result.Reason = joinReason(result.Reason, statusReason)
 		}
@@ -204,7 +205,7 @@ func sourceDegradationReason(sources []audit.LocalSourceStatus) string {
 	return fmt.Sprintf("%d local source(s) were skipped, partial, or unavailable; review source_statuses in evidence", failed)
 }
 
-func (adapter Adapter) coreToolEvidence(ctx context.Context, collectedAt time.Time) (report.Evidence, string) {
+func (adapter Adapter) coreToolEvidence(ctx context.Context, collectedAt time.Time) (report.Evidence, string, []report.ToolSnapshot) {
 	statuses := make(map[string]tools.ToolStatus, len(proxyvpn.CoreToolIDs()))
 	failed := adapter.ToolStatus == nil
 	if adapter.ToolStatus != nil {
@@ -220,11 +221,17 @@ func (adapter Adapter) coreToolEvidence(ctx context.Context, collectedAt time.Ti
 		}
 	}
 	core := make([]proxyvpn.CoreBinaryStatus, 0, len(proxyvpn.CoreToolIDs()))
+	toolSnapshots := make([]report.ToolSnapshot, 0, len(proxyvpn.CoreToolIDs()))
 	missing := false
 	for _, id := range proxyvpn.CoreToolIDs() {
 		item, ok := statuses[id]
 		if failed || !ok {
 			core = append(core, proxyvpn.CoreBinaryStatus{ToolID: id, Status: "unknown"})
+			toolSnapshots = append(toolSnapshots, report.ToolSnapshot{
+				ToolID: id, DisplayName: id, DetectedVersion: "unknown",
+				VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnknown,
+				DetectionError: "tool status could not be detected", UsageStatus: report.ToolUsageNotUsed,
+			})
 			missing = true
 			continue
 		}
@@ -233,6 +240,35 @@ func (adapter Adapter) coreToolEvidence(ctx context.Context, collectedAt time.Ti
 			version = version[:64]
 		}
 		core = append(core, proxyvpn.CoreBinaryStatus{ToolID: id, Status: string(item.Status), Version: version})
+		snapshot := report.ToolSnapshot{
+			ToolID: id, DisplayName: firstToolName(item.Name, id), DetectedVersion: version,
+			VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnknown,
+			UsageStatus: report.ToolUsageNotUsed,
+		}
+		switch item.Status {
+		case tools.StatusInstalled:
+			snapshot.Availability = report.ToolAvailabilityAvailable
+			if version != "" {
+				snapshot.VersionDetectionStatus = report.VersionDetectionDetected
+			} else {
+				snapshot.DetectedVersion = "unknown"
+				snapshot.VersionDetectionStatus = report.VersionDetectionFailed
+				snapshot.DetectionError = "tool version could not be detected"
+			}
+		case tools.StatusMissing, tools.StatusUnsupported, tools.StatusIncompatible, tools.StatusFailed:
+			snapshot.Availability = report.ToolAvailabilityUnavailable
+			snapshot.DetectedVersion = "unknown"
+			if item.Status == tools.StatusMissing || item.Status == tools.StatusUnsupported {
+				snapshot.VersionDetectionStatus = report.VersionDetectionUnknown
+			} else {
+				snapshot.VersionDetectionStatus = report.VersionDetectionFailed
+			}
+			snapshot.DetectionError = "tool is unavailable or its version could not be verified"
+		default:
+			snapshot.DetectedVersion = "unknown"
+			snapshot.DetectionError = "tool status is unknown"
+		}
+		toolSnapshots = append(toolSnapshots, snapshot)
 	}
 	encoded, _ := json.Marshal(core)
 	encoded, _ = redactJSON(encoded)
@@ -242,19 +278,26 @@ func (adapter Adapter) coreToolEvidence(ctx context.Context, collectedAt time.Ti
 		Content: string(encoded), CollectedAt: collectedAt, SHA256: digest(string(encoded)),
 	}
 	if failed || missing {
-		return evidence, "Proxy/VPN Tool Manager status was unavailable for one or more binaries; unknown status is recorded explicitly"
+		return evidence, "Proxy/VPN Tool Manager status was unavailable for one or more binaries; unknown status is recorded explicitly", toolSnapshots
 	}
-	return evidence, ""
+	return evidence, "", toolSnapshots
+}
+
+func firstToolName(name, fallback string) string {
+	if strings.TrimSpace(name) == "" {
+		return fallback
+	}
+	return security.Redact(strings.TrimSpace(name))
 }
 
 func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot, moduleID, source, evidenceID string) {
 	const hostID = "local-host"
-	host := report.Asset{ID: hostID, Type: "host", Name: "local", Description: "local read-only inventory", Source: source, Confidence: 1, EvidenceIDs: []string{evidenceID}}
+	host := report.Asset{ID: hostID, Type: "host", Name: "local", Description: "local read-only inventory", Source: source, EvidenceIDs: []string{evidenceID}}
 	for _, iface := range snapshot.Interfaces {
 		for _, address := range iface.Addresses {
 			interfaceID := stableID("local-interface", iface.Name, address)
-			result.Assets = append(result.Assets, report.Asset{ID: interfaceID, Type: "network_interface", Name: security.Redact(iface.Name), Address: security.Redact(address), Description: "local interface address", Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
-			result.Relations = append(result.Relations, localRelation(hostID, interfaceID, report.RelationConnectsTo, source, evidenceID, 0.99))
+			result.Assets = append(result.Assets, report.Asset{ID: interfaceID, Type: "network_interface", Name: security.Redact(iface.Name), Address: security.Redact(address), Description: "local interface address", Source: source, EvidenceIDs: []string{evidenceID}})
+			result.Relations = append(result.Relations, localRelation(hostID, interfaceID, report.RelationConnectsTo, source, evidenceID))
 		}
 	}
 	for _, route := range snapshot.Routes {
@@ -265,34 +308,34 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 		}
 		result.Assets = append(result.Assets, report.Asset{
 			ID: routeID, Type: "network_route", Name: security.Redact(route.Destination), Description: description,
-			Source: source, Confidence: 0.95, EvidenceIDs: []string{evidenceID},
+			Source: source, EvidenceIDs: []string{evidenceID},
 			Metadata: map[string]any{
 				"family": route.Family, "destination": security.Redact(route.Destination), "gateway": security.Redact(route.Gateway),
 				"source_prefix": security.Redact(route.SourcePrefix), "interface": security.Redact(route.Interface), "metric": route.Metric,
 			},
 		})
-		result.Relations = append(result.Relations, localRelation(hostID, routeID, report.RelationRoutesTo, source, evidenceID, 0.95))
+		result.Relations = append(result.Relations, localRelation(hostID, routeID, report.RelationRoutesTo, source, evidenceID))
 	}
 	for _, listener := range snapshot.Listeners {
 		serviceID := stableID("local-listener", listener.Protocol, strconv.Itoa(listener.Port))
 		host.Services = append(host.Services, report.Service{
 			ID: serviceID, Port: listener.Port, Protocol: listener.Protocol, State: "listening", Name: "local listener",
-			Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			Source: source, EvidenceIDs: []string{evidenceID},
 		})
-		result.Relations = append(result.Relations, localRelation(hostID, serviceID, report.RelationExposes, source, evidenceID, 0.99))
+		result.Relations = append(result.Relations, localRelation(hostID, serviceID, report.RelationExposes, source, evidenceID))
 	}
 	for _, process := range snapshot.Processes {
 		processID := stableID("local-process", strconv.Itoa(process.PID), process.Name, process.Binary)
-		result.Assets = append(result.Assets, report.Asset{ID: processID, Type: "process", Name: security.Redact(process.Name), Description: "PID " + strconv.Itoa(process.PID), Source: source, Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"binary": security.Redact(process.Binary), "arguments": redactStrings(process.Arguments)}})
-		result.Relations = append(result.Relations, localRelation(hostID, processID, report.RelationRuns, source, evidenceID, 0.95))
+		result.Assets = append(result.Assets, report.Asset{ID: processID, Type: "process", Name: security.Redact(process.Name), Description: "PID " + strconv.Itoa(process.PID), Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"binary": security.Redact(process.Binary), "arguments": redactStrings(process.Arguments)}})
+		result.Relations = append(result.Relations, localRelation(hostID, processID, report.RelationRuns, source, evidenceID))
 	}
 	for _, service := range snapshot.Services {
 		serviceID := stableID("local-systemd", service.Name)
-		result.Assets = append(result.Assets, report.Asset{ID: serviceID, Type: "service", Name: security.Redact(service.Name), Description: security.Redact(service.Active + "/" + service.State), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
-		result.Relations = append(result.Relations, localRelation(hostID, serviceID, report.RelationRuns, source, evidenceID, 0.99))
+		result.Assets = append(result.Assets, report.Asset{ID: serviceID, Type: "service", Name: security.Redact(service.Name), Description: security.Redact(service.Active + "/" + service.State), Source: source, EvidenceIDs: []string{evidenceID}})
+		result.Relations = append(result.Relations, localRelation(hostID, serviceID, report.RelationRuns, source, evidenceID))
 	}
 	for _, firewall := range snapshot.Firewalls {
-		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-firewall", firewall.Source), Type: "firewall", Name: security.Redact(firewall.Source), Description: security.Redact(firewall.Summary), Source: source, Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"active": firewall.Active, "rule_count": firewall.Rules}})
+		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-firewall", firewall.Source), Type: "firewall", Name: security.Redact(firewall.Source), Description: security.Redact(firewall.Summary), Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"active": firewall.Active, "rule_count": firewall.Rules}})
 	}
 	for _, container := range snapshot.Containers {
 		containerID := stableID("local-container", container.Runtime, container.ID, container.Name)
@@ -300,7 +343,7 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 		mounts, _ = redactJSON(mounts)
 		var safeMounts any
 		_ = json.Unmarshal(mounts, &safeMounts)
-		result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "container", Name: security.Redact(container.Name), Description: security.Redact(container.Runtime + " container " + container.State), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+		result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "container", Name: security.Redact(container.Name), Description: security.Redact(container.Runtime + " container " + container.State), Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
 			"image": security.Redact(container.Image), "ports": security.Redact(container.Ports), "mounts": safeMounts,
 			"inspected": container.Inspected, "privileged": container.Privileged,
 			"host_pid": container.HostPID, "host_network": container.HostNetwork,
@@ -309,14 +352,14 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 			"dangerous_capabilities":      container.DangerousCapabilities,
 			"published_on_all_interfaces": container.PublishedOnAllInterfaces,
 		}})
-		result.Relations = append(result.Relations, localRelation(hostID, containerID, report.RelationRuns, source, evidenceID, 0.99))
+		result.Relations = append(result.Relations, localRelation(hostID, containerID, report.RelationRuns, source, evidenceID))
 		if moduleID == "container-inventory" && container.Inspected {
 			addContainerFindings(result, container, containerID, evidenceID, moduleID, source)
 		}
 	}
 	for _, config := range snapshot.Configs {
 		configID := stableID("local-config", config.Path)
-		result.Assets = append(result.Assets, report.Asset{ID: configID, Type: "configuration", Name: security.Redact(config.Path), Description: "allowlisted service configuration metadata; values are not retained", Source: source, Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"mode": security.Redact(config.Mode), "size": config.Size}})
+		result.Assets = append(result.Assets, report.Asset{ID: configID, Type: "configuration", Name: security.Redact(config.Path), Description: "allowlisted service configuration metadata; values are not retained", Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"mode": security.Redact(config.Mode), "size": config.Size}})
 		for _, issue := range config.Issues {
 			result.Findings = append(result.Findings, localFinding(config.Path, issue, hostID, evidenceID, moduleID, source))
 		}
@@ -327,27 +370,27 @@ func addSnapshotGraph(result *scanner.ModuleResult, snapshot audit.LocalSnapshot
 		}
 	}
 	if snapshot.Kubernetes {
-		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-orchestrator", "kubernetes"), Type: "orchestrator", Name: "Kubernetes", Description: "local Kubernetes configuration marker present", Source: source, Confidence: 0.8, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: stableID("local-orchestrator", "kubernetes"), Type: "orchestrator", Name: "Kubernetes", Description: "local Kubernetes configuration marker present", Source: source, EvidenceIDs: []string{evidenceID}})
 	}
 	for _, workload := range snapshot.KubernetesWorkloads {
 		workloadID := stableID("local-kubernetes-workload", workload.Kind, workload.Namespace, workload.Name)
 		workloadName := security.Redact(workload.Namespace + "/" + workload.Name)
-		result.Assets = append(result.Assets, report.Asset{ID: workloadID, Type: "kubernetes_workload", Name: workloadName, Description: security.Redact(workload.Kind + " from local static manifests"), Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+		result.Assets = append(result.Assets, report.Asset{ID: workloadID, Type: "kubernetes_workload", Name: workloadName, Description: security.Redact(workload.Kind + " from local static manifests"), Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
 			"host_pid": workload.HostPID, "host_network": workload.HostNetwork, "host_ipc": workload.HostIPC,
 		}})
-		result.Relations = append(result.Relations, localRelation(hostID, workloadID, report.RelationRuns, source, evidenceID, 0.99))
+		result.Relations = append(result.Relations, localRelation(hostID, workloadID, report.RelationRuns, source, evidenceID))
 		if moduleID == "kubernetes-inventory" {
 			addKubernetesWorkloadFindings(result, workload, workloadID, evidenceID, source)
 		}
 		for _, container := range workload.Containers {
 			containerID := stableID("local-kubernetes-container", workload.Kind, workload.Namespace, workload.Name, container.Name)
-			result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "kubernetes_container", Name: security.Redact(container.Name), Description: "container in " + workloadName, Source: source, Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
+			result.Assets = append(result.Assets, report.Asset{ID: containerID, Type: "kubernetes_container", Name: security.Redact(container.Name), Description: "container in " + workloadName, Source: source, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{
 				"image": security.Redact(container.Image), "privileged": container.Privileged,
 				"runs_as_root": container.RunsAsRoot, "allow_privilege_escalation": container.AllowPrivilegeEscalation,
 				"writable_rootfs": container.WritableRootFS, "unconfined_security_profile": container.UnconfinedSecurityProfile,
 				"dangerous_capabilities": container.DangerousCapabilities, "host_ports": container.HostPorts, "mounts": container.Mounts,
 			}})
-			result.Relations = append(result.Relations, localRelation(workloadID, containerID, report.RelationRuns, source, evidenceID, 0.99))
+			result.Relations = append(result.Relations, localRelation(workloadID, containerID, report.RelationRuns, source, evidenceID))
 			if moduleID == "kubernetes-inventory" {
 				addKubernetesContainerFindings(result, workload, container, containerID, evidenceID, source)
 			}
@@ -362,8 +405,7 @@ func addKubernetesWorkloadFindings(result *scanner.ModuleResult, workload audit.
 		result.Findings = append(result.Findings, report.Finding{
 			ID:    stableID("kubernetes-finding", workload.Kind, workload.Namespace, workload.Name, rule),
 			Title: title, Description: detail, Rationale: detail, Category: "kubernetes_configuration", Severity: severity,
-			Asset: workloadID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
-			Confidence: 0.98, Remediation: remediation,
+			Asset: workloadID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source, Remediation: remediation,
 		})
 	}
 	if workload.HostPID {
@@ -383,8 +425,7 @@ func addKubernetesContainerFindings(result *scanner.ModuleResult, workload audit
 		result.Findings = append(result.Findings, report.Finding{
 			ID:    stableID("kubernetes-finding", workload.Kind, workload.Namespace, workload.Name, container.Name, rule),
 			Title: title, Description: detail, Rationale: detail, Category: "kubernetes_configuration", Severity: severity,
-			Asset: containerID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
-			Confidence: 0.98, Remediation: remediation,
+			Asset: containerID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source, Remediation: remediation,
 		})
 	}
 	if container.Privileged {
@@ -432,8 +473,7 @@ func addContainerFindings(result *scanner.ModuleResult, container audit.LocalCon
 			ID:    stableID("container-finding", moduleID, container.Runtime, container.ID, rule),
 			Title: title, Description: observation, Rationale: observation,
 			Category: "container_configuration", Severity: severity, Asset: containerID,
-			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
-			Confidence: 0.95, Remediation: remediation,
+			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source, Remediation: remediation,
 		})
 	}
 	name := security.Redact(container.Name)
@@ -493,7 +533,7 @@ func localFinding(path string, issue audit.LocalConfigIssue, hostID, evidenceID,
 		ID: stableID("local-finding", moduleID, path, issue.ID), Title: security.Redact(issue.Title),
 		Description: security.Redact(description), Rationale: security.Redact(description), Category: "local_configuration",
 		Severity: issue.Severity, Asset: hostID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID},
-		SourceTool: source, Confidence: 0.9, Remediation: security.Redact(issue.Remediation),
+		SourceTool: source, Remediation: security.Redact(issue.Remediation),
 	}
 }
 
@@ -529,13 +569,13 @@ func postgresFinding(check audit.LocalPostgresCheck, hostID, evidenceID, moduleI
 	return report.Finding{
 		ID: stableID("local-finding", moduleID, check.Path, check.Status), Title: title, Description: description,
 		Rationale: description, Category: "local_configuration", Severity: severity, Asset: hostID,
-		EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source, Confidence: 0.9,
+		EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: source,
 		Remediation: remediation,
 	}, true
 }
 
-func localRelation(from, to string, kind report.RelationType, source, evidenceID string, confidence float64) report.Relation {
-	return report.Relation{ID: stableID("local-relation", from, to, string(kind), evidenceID), FromID: from, ToID: to, Type: kind, Source: source, Confidence: confidence, EvidenceIDs: []string{evidenceID}}
+func localRelation(from, to string, kind report.RelationType, source, evidenceID string) report.Relation {
+	return report.Relation{ID: stableID("local-relation", from, to, string(kind), evidenceID), FromID: from, ToID: to, Type: kind, Source: source, EvidenceIDs: []string{evidenceID}}
 }
 
 func redactStrings(values []string) []string {

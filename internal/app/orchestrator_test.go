@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	"penta/internal/audit"
 	"penta/internal/modules"
@@ -35,6 +37,142 @@ func TestScanStatusReflectsPartialModuleOutcomes(t *testing.T) {
 	})
 	if got != "partial" {
 		t.Fatalf("scanStatus() = %q, want partial", got)
+	}
+}
+
+func TestBuildScanReportPreservesTypedTaskFailure(t *testing.T) {
+	failure := report.NewExecutionFailure(report.ErrorDeadlineExceeded, "http-analysis", "task timed out", true, context.DeadlineExceeded)
+	result := buildScanReport("typed-error-scan", "web", scanner.Plan{
+		Tasks: []scanner.Task{{ID: "http-task", ModuleID: "http-analysis"}},
+	}, map[string]scanner.TaskResult{
+		"http-task": {
+			TaskID: "http-task", ModuleID: "http-analysis", Status: report.ExecutionFailedTimeout,
+			Reason: "task timed out", Failure: failure,
+		},
+	})
+	if len(result.ModuleExecutions) != 1 || result.ModuleExecutions[0].Failure == nil || result.ModuleExecutions[0].Failure.Code != report.ErrorDeadlineExceeded || !result.ModuleExecutions[0].Failure.Retryable {
+		t.Fatalf("scan report lost typed task failure: %#v", result.ModuleExecutions)
+	}
+}
+
+func TestBuildScanReportMergesSemanticDuplicateFindingsAndRelations(t *testing.T) {
+	plan := scanner.Plan{Tasks: []scanner.Task{
+		{ID: "task-a", ModuleID: "http-analysis"},
+		{ID: "task-b", ModuleID: "web-template-audit"},
+	}}
+	results := map[string]scanner.TaskResult{
+		"task-a": {
+			TaskID: "task-a", ModuleID: "http-analysis", Status: report.ExecutionCompleted,
+			Evidence:  []report.Evidence{{ID: "evidence-a", Kind: "http", Summary: "fixture response A"}},
+			Assets:    []report.Asset{{ID: "asset-web", Type: "service", Name: "fixture.local"}},
+			Findings:  []report.Finding{{ID: "finding-a", Title: "Weak TLS Policy", Category: "web", Severity: "medium", Asset: "asset-web", EvidenceID: "evidence-a", FirstSeen: "2026-01-01T00:00:00Z"}},
+			Relations: []report.Relation{{ID: "relation-a", FromID: "asset-web", ToID: "finding-a", Type: report.RelationFoundBy, Source: "http-analysis", EvidenceIDs: []string{"evidence-a"}}},
+		},
+		"task-b": {
+			TaskID: "task-b", ModuleID: "web-template-audit", Status: report.ExecutionCompleted,
+			Evidence:  []report.Evidence{{ID: "evidence-b", Kind: "http", Summary: "fixture response B"}},
+			Assets:    []report.Asset{{ID: "asset-web", Type: "service", Name: "fixture.local"}},
+			Findings:  []report.Finding{{ID: "finding-b", Title: " weak TLS   policy ", Category: "WEB", Severity: "high", Asset: "asset-web", EvidenceID: "evidence-b", LastSeen: "2026-01-02T00:00:00Z"}},
+			Relations: []report.Relation{{ID: "relation-b", FromID: "asset-web", ToID: "finding-b", Type: report.RelationFoundBy, Source: "web-template-audit", EvidenceIDs: []string{"evidence-b"}}},
+		},
+	}
+
+	got := buildScanReport("scan-semantic-finding", "web", plan, results)
+	if len(got.Findings) != 1 {
+		t.Fatalf("semantically duplicate findings were not merged: %#v", got.Findings)
+	}
+	if got.Findings[0].ID != "finding-a" || got.Findings[0].FirstSeen != "2026-01-01T00:00:00Z" || got.Findings[0].LastSeen != "2026-01-02T00:00:00Z" || len(got.Findings[0].EvidenceIDs) != 2 {
+		t.Fatalf("merged finding lost stable identity, timestamps, or evidence: %#v", got.Findings[0])
+	}
+	if len(got.Relations) != 1 || got.Relations[0].ToID != "finding-a" || len(got.Relations[0].EvidenceIDs) != 2 {
+		t.Fatalf("relations did not point to the canonical finding and merge evidence: %#v", got.Relations)
+	}
+}
+
+func TestScanExecutionOutcomeSeparatesProgressCancellationAndCompletion(t *testing.T) {
+	completed := scanner.TaskResult{Status: report.ExecutionCompleted}
+	if got := scanExecutionOutcome(2, []scanner.TaskResult{completed}); got != report.ExecutionRunning {
+		t.Fatalf("one of two results produced execution status %q, want running", got)
+	}
+	cancelled := scanner.TaskResult{Status: report.ExecutionCancelled}
+	if got := scanExecutionOutcome(1, []scanner.TaskResult{cancelled}); got != report.ExecutionCancelled {
+		t.Fatalf("cancelled result produced execution status %q", got)
+	}
+	if got := scanExecutionOutcome(1, []scanner.TaskResult{completed}); got != report.ExecutionCompleted {
+		t.Fatalf("completed result produced execution status %q", got)
+	}
+}
+
+func TestLocalFinalizationContextIsBoundedAfterCancellation(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	budget := newScanFinalizationBudget(parent)
+	defer budget.Close()
+	finalize, cancelFinalization := budget.Context()
+	defer cancelFinalization()
+	if err := finalize.Err(); err != nil {
+		t.Fatalf("local finalization context inherited cancellation: %v", err)
+	}
+	deadline, ok := finalize.Deadline()
+	if !ok || time.Until(deadline) <= 0 || time.Until(deadline) > localFinalizationTimeout {
+		t.Fatalf("finalization deadline=%v, present=%t, budget=%s", deadline, ok, localFinalizationTimeout)
+	}
+	second, cancelSecond := budget.Context()
+	defer cancelSecond()
+	secondDeadline, secondHasDeadline := second.Deadline()
+	if !secondHasDeadline || !secondDeadline.Equal(deadline) {
+		t.Fatalf("cancellation finalization did not share one deadline: first=%v second=%v", deadline, secondDeadline)
+	}
+}
+
+type scanPersistenceProbe struct {
+	reportErr    error
+	statusErr    error
+	reportCalls  int
+	statusCalls  int
+	writeContext bool
+}
+
+func (probe *scanPersistenceProbe) UpsertTask(context.Context, string, storage.TaskRecord) error {
+	return nil
+}
+
+func (probe *scanPersistenceProbe) UpsertTaskForAttempt(context.Context, string, int, storage.TaskRecord, storage.TaskRecord) error {
+	return nil
+}
+
+func (probe *scanPersistenceProbe) PersistScanReport(ctx context.Context, _, _ string, _ report.Report) error {
+	probe.reportCalls++
+	_, hasDeadline := ctx.Deadline()
+	probe.writeContext = probe.writeContext || hasDeadline && ctx.Err() == nil
+	return probe.reportErr
+}
+
+func (probe *scanPersistenceProbe) UpdateScanStatus(ctx context.Context, _, _ string, _ time.Time, _ []byte) error {
+	probe.statusCalls++
+	_, hasDeadline := ctx.Deadline()
+	probe.writeContext = probe.writeContext || hasDeadline && ctx.Err() == nil
+	return probe.statusErr
+}
+
+func TestFinalizationAttemptsBothWritesAfterFailureAndCanRepeat(t *testing.T) {
+	parent, cancelParent := context.WithCancel(context.Background())
+	cancelParent()
+	reportFailure := errors.New("report write failed")
+	statusFailure := errors.New("status write failed")
+	store := &scanPersistenceProbe{reportErr: reportFailure, statusErr: statusFailure}
+	budget := newScanFinalizationBudget(parent)
+	defer budget.Close()
+	err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", []byte(`{"status":"partial"}`), report.Report{})
+	if !errors.Is(err, reportFailure) || !errors.Is(err, statusFailure) || store.reportCalls != 1 || store.statusCalls != 1 || !store.writeContext {
+		t.Fatalf("finalization skipped a write or lost its bounded context: err=%v probe=%#v", err, store)
+	}
+	store.reportErr, store.statusErr = nil, nil
+	if err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", []byte(`{"status":"partial"}`), report.Report{}); err != nil {
+		t.Fatalf("repeat finalization: %v", err)
+	}
+	if store.reportCalls != 2 || store.statusCalls != 2 {
+		t.Fatalf("repeat finalization did not attempt both idempotent writes: %#v", store)
 	}
 }
 

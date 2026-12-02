@@ -56,7 +56,7 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 	for _, asset := range result.Assets {
 		if strings.HasPrefix(asset.ID, processID) {
 			gotProcessID = asset.ID
-			if len(asset.EvidenceIDs) != 1 || asset.Source == "" || asset.Confidence <= 0 {
+			if len(asset.EvidenceIDs) != 1 || asset.Source == "" || asset.Confidence != 0 {
 				t.Errorf("process asset provenance = %#v", asset)
 			}
 		}
@@ -68,7 +68,7 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 	for _, asset := range result.Assets {
 		if asset.Type == "network_route" {
 			routeID = asset.ID
-			if asset.Source == "" || asset.Confidence <= 0 || asset.Metadata["destination"] != "0.0.0.0/0" {
+			if asset.Source == "" || asset.Confidence != 0 || asset.Metadata["destination"] != "0.0.0.0/0" {
 				t.Errorf("route asset provenance/metadata = %#v", asset)
 			}
 		}
@@ -81,13 +81,13 @@ func TestAdapterNormalizesModuleEvidenceAndGraphRelations(t *testing.T) {
 	for _, relation := range result.Relations {
 		if relation.ToID == gotProcessID && relation.Type == report.RelationRuns {
 			foundRunRelation = true
-			if len(relation.EvidenceIDs) != 1 || relation.Source == "" || relation.Confidence <= 0 {
+			if len(relation.EvidenceIDs) != 1 || relation.Source == "" || relation.Confidence != 0 {
 				t.Errorf("RUNS relation provenance = %#v", relation)
 			}
 		}
 		if relation.ToID == routeID && relation.Type == report.RelationRoutesTo {
 			foundRouteRelation = true
-			if len(relation.EvidenceIDs) != 1 || relation.Source == "" || relation.Confidence <= 0 {
+			if len(relation.EvidenceIDs) != 1 || relation.Source == "" || relation.Confidence != 0 {
 				t.Errorf("ROUTES_TO relation provenance = %#v", relation)
 			}
 		}
@@ -122,6 +122,14 @@ func TestCoreAdapterRecordsSanitizedToolStatusAndPartialFailure(t *testing.T) {
 	}
 	if len(result.Evidence) < 2 {
 		t.Fatalf("evidence = %#v, want local and tool source statuses", result.Evidence)
+	}
+	if len(result.ToolSnapshots) != len(proxyvpn.CoreToolIDs()) {
+		t.Fatalf("tool snapshots = %#v, want one unknown/unused record per catalog ID", result.ToolSnapshots)
+	}
+	for _, snapshot := range result.ToolSnapshots {
+		if snapshot.DetectedVersion != "unknown" || snapshot.VersionDetectionStatus != report.VersionDetectionUnknown || snapshot.UsageStatus != report.ToolUsageNotUsed {
+			t.Errorf("tool status lookup failure was not represented as unknown and unused: %#v", snapshot)
+		}
 	}
 	encoded := result.Evidence[len(result.Evidence)-1].Content + result.Reason
 	for _, secret := range []string{"/opt/private/xray", "raw output secret"} {

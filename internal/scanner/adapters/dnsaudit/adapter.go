@@ -114,7 +114,7 @@ func (adapter DNSSECAdapter) Run(ctx context.Context, task scanner.Task) scanner
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
 	domainID := stableID("domain", host)
-	result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "penta-dnssec", Confidence: 1})
+	result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "penta-dnssec"})
 	var successes, failures int
 	var failedTypes []string
 	for _, rrType := range dnssecTypes {
@@ -330,14 +330,14 @@ func normalizeAXFR(task scanner.Task, zone, serverIP string, summary TransferSum
 	result := scanner.ModuleResult{
 		Status: report.ExecutionCompleted,
 		Assets: []report.Asset{
-			{ID: zoneID, Type: "domain", Name: zone, Address: zone, Source: "penta-dns-axfr", Confidence: 1, EvidenceIDs: []string{evidenceID}},
-			{ID: serverID, Type: "host", Name: security.Redact(task.Target.Host), Address: serverIP, Source: "penta-dns-axfr", Confidence: 1, EvidenceIDs: []string{evidenceID}, Services: []report.Service{{ID: serviceID, Port: 53, Protocol: "tcp", State: "open", Name: "dns", Source: "penta-dns-axfr", Confidence: 1, EvidenceIDs: []string{evidenceID}}}},
+			{ID: zoneID, Type: "domain", Name: zone, Address: zone, Source: "penta-dns-axfr", EvidenceIDs: []string{evidenceID}},
+			{ID: serverID, Type: "host", Name: security.Redact(task.Target.Host), Address: serverIP, Source: "penta-dns-axfr", EvidenceIDs: []string{evidenceID}, Services: []report.Service{{ID: serviceID, Port: 53, Protocol: "tcp", State: "open", Name: "dns", Source: "penta-dns-axfr", EvidenceIDs: []string{evidenceID}}}},
 		},
 		Evidence: []report.Evidence{{ID: evidenceID, Kind: "dns_axfr_summary", SourceTool: "penta-dns-axfr", Summary: evidenceSummary, Content: security.Redact(string(content)), CollectedAt: time.Now().UTC()}},
-		Findings: []report.Finding{{ID: findingID, Title: title, Description: rationale, Rationale: rationale, Category: "dns-exposure", Severity: severity, Asset: serverID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-dns-axfr", Confidence: 1, Impact: impact, Remediation: "Restrict AXFR to designated secondary nameservers using the DNS server's transfer ACL and authenticate transfers with TSIG where supported."}},
+		Findings: []report.Finding{{ID: findingID, Title: title, Description: rationale, Rationale: rationale, Category: "dns-exposure", Severity: severity, Asset: serverID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-dns-axfr", Impact: impact, Remediation: "Restrict AXFR to designated secondary nameservers using the DNS server's transfer ACL and authenticate transfers with TSIG where supported."}},
 		Relations: []report.Relation{
-			{ID: stableID("relation", zoneID+"|"+serverID+"|CONNECTS_TO"), FromID: zoneID, ToID: serverID, Type: report.RelationConnectsTo, Source: "penta-dns-axfr", Confidence: 1, EvidenceIDs: []string{evidenceID}},
-			{ID: stableID("relation", serverID+"|"+findingID+"|EXPOSES"), FromID: serverID, ToID: findingID, Type: report.RelationExposes, Source: "penta-dns-axfr", Confidence: 1, EvidenceIDs: []string{evidenceID}},
+			{ID: stableID("relation", zoneID+"|"+serverID+"|CONNECTS_TO"), FromID: zoneID, ToID: serverID, Type: report.RelationConnectsTo, Source: "penta-dns-axfr", EvidenceIDs: []string{evidenceID}},
+			{ID: stableID("relation", serverID+"|"+findingID+"|EXPOSES"), FromID: serverID, ToID: findingID, Type: report.RelationExposes, Source: "penta-dns-axfr", EvidenceIDs: []string{evidenceID}},
 		},
 	}
 	return result

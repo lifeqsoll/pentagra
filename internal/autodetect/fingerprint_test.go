@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"penta/internal/profiles"
+	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/target"
 	builtinprofiles "penta/profiles"
@@ -55,24 +56,32 @@ func TestFingerprintRecordsLimitations(t *testing.T) {
 	t.Fatalf("no Nginx fingerprint: %#v", fingerprints)
 }
 
-func TestConfidenceIsBoundedAndDeterministic(t *testing.T) {
-	first := combineConfidence(0.8, 0.6)
-	second := combineConfidence(0.6, 0.8)
-	if first != second || first < 0 || first > 100 || first != 92 {
-		t.Fatalf("confidence = %v and %v; want deterministic 92", first, second)
-	}
-	if got := combineConfidence(-1, 0, 4); got != 100 {
-		t.Fatalf("out-of-range evidence strengths should be bounded, got %v", got)
+func TestFingerprintUsesQualitativeConfidence(t *testing.T) {
+	fingerprints := fingerprintHTTP(HTTPObservation{
+		Target: "example.org", Status: ProbeStatusComplete, StatusCode: http.StatusOK,
+		Headers: map[string]string{"Server": "nginx/1.25"},
+	}, "ev-http-1", map[string]string{"Server": "ev-server-1"})
+	for _, fingerprint := range fingerprints {
+		if fingerprint.Confidence != 0 {
+			t.Errorf("fingerprint retained an uncalibrated numeric score: %#v", fingerprint)
+		}
+		if fingerprint.Category == "web_server" && (fingerprint.ConfidenceClass != report.ConfidenceSelfReported || fingerprint.VerificationStatus != report.VerificationUnverified) {
+			t.Errorf("self-reported server banner assessment = %#v", fingerprint)
+		}
+		if fingerprint.Category == "web_endpoint" && (fingerprint.ConfidenceClass != report.ConfidenceVerified || fingerprint.VerificationStatus != report.VerificationVerified) {
+			t.Errorf("direct HTTP response assessment = %#v", fingerprint)
+		}
 	}
 }
 
 func TestDuplicateObservationsDoNotInflateConfidence(t *testing.T) {
 	duplicate := Fingerprint{
-		Name: "HTTP endpoint", Target: "example.org", Category: "web_endpoint", Confidence: 98,
-		EvidenceIDs: []string{"ev-0001"}, Source: "HTTP HEAD response",
+		Name: "HTTP endpoint", Target: "example.org", Category: "web_endpoint", ConfidenceClass: report.ConfidenceVerified,
+		VerificationStatus: report.VerificationVerified,
+		EvidenceIDs:        []string{"ev-0001"}, Source: "HTTP HEAD response",
 	}
 	merged := mergeFingerprints([]Fingerprint{duplicate, duplicate})
-	if len(merged) != 1 || merged[0].Confidence != 98 || len(merged[0].EvidenceIDs) != 1 {
+	if len(merged) != 1 || merged[0].Confidence != 0 || merged[0].ConfidenceClass != report.ConfidenceVerified || len(merged[0].EvidenceIDs) != 1 {
 		t.Fatalf("duplicate fingerprint changed confidence or evidence: %#v", merged)
 	}
 	registry, err := profiles.LoadFS(builtinprofiles.Builtins)
@@ -86,8 +95,8 @@ func TestDuplicateObservationsDoNotInflateConfidence(t *testing.T) {
 		t.Fatalf("generic HTTP evidence should recommend only the matching profile: %#v", recommendations)
 	}
 	for _, recommendation := range recommendations {
-		if recommendation.Confidence != 98 {
-			t.Errorf("duplicate endpoints inflated confidence for %s: %v", recommendation.ProfileID, recommendation.Confidence)
+		if recommendation.Confidence != 0 || recommendation.ConfidenceClass != report.ConfidenceVerified {
+			t.Errorf("duplicate endpoints changed qualitative assessment for %s: %#v", recommendation.ProfileID, recommendation)
 		}
 	}
 }
@@ -283,21 +292,21 @@ func TestProfileRecommendationsRequireMatchingObservedCategory(t *testing.T) {
 		t.Fatal(err)
 	}
 	webOnly := recommendProfiles(registry, []Fingerprint{{
-		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", Confidence: 98,
+		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", ConfidenceClass: report.ConfidenceVerified,
 		EvidenceIDs: []string{"http-1"},
 	}})
 	if len(webOnly) != 1 || webOnly[0].ProfileID != "web-application" || strings.Contains(webOnly[0].Reason, "TLS") {
 		t.Fatalf("HTTP-only observation produced unsupported recommendation(s): %#v", webOnly)
 	}
 	tlsOnly := recommendProfiles(registry, []Fingerprint{{
-		Name: "TLS endpoint", Target: "api.example.test", Category: "tls_endpoint", Confidence: 98,
+		Name: "TLS endpoint", Target: "api.example.test", Category: "tls_endpoint", ConfidenceClass: report.ConfidenceVerified,
 		EvidenceIDs: []string{"tls-1"},
 	}})
 	if len(tlsOnly) != 1 || tlsOnly[0].ProfileID != "https-landing" || len(tlsOnly[0].EvidenceIDs) != 1 || tlsOnly[0].EvidenceIDs[0] != "tls-1" {
 		t.Fatalf("TLS-only observation produced unsupported recommendation(s): %#v", tlsOnly)
 	}
 	if got := recommendProfiles(registry, []Fingerprint{{
-		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", Confidence: 98,
+		Name: "HTTP endpoint", Target: "api.example.test", Category: "web_endpoint", ConfidenceClass: report.ConfidenceVerified,
 		EvidenceIDs: []string{"http-1"},
 	}}); len(got) > 0 && got[0].ProfileID == "rest-api" {
 		t.Fatalf("generic HTTP observation must not classify a REST API: %#v", got)

@@ -83,6 +83,9 @@ func TestProcessRunnerRequiresToolManagerResolution(t *testing.T) {
 	if result.Status != report.ExecutionSkippedMissingTool || result.Reason == "" {
 		t.Fatalf("result = %#v, want explicit missing-tool skip", result)
 	}
+	if execution := result.ReportExecution(""); execution.Availability != report.ToolAvailabilityUnavailable || execution.UsageStatus != report.ToolUsageNotUsed || execution.ToolVersion != "unknown" || execution.ToolName != "helper" {
+		t.Fatalf("missing tool snapshot = %#v", execution)
+	}
 	if len(resolver.requested) != 1 || resolver.requested[0] != "helper" {
 		t.Fatalf("resolved tool IDs = %v", resolver.requested)
 	}
@@ -109,8 +112,14 @@ func TestProcessRunnerCapturesSeparateStreams(t *testing.T) {
 	if result.Status != report.ExecutionCompleted || !strings.HasPrefix(string(result.Stdout), "helper stdout") || string(result.Stderr) != "helper stderr" {
 		t.Fatalf("result = %#v", result)
 	}
-	if result.ExitCode == nil || *result.ExitCode != 0 || result.Duration < 0 {
+	if result.ExitCode == nil || *result.ExitCode != 0 || result.Duration < 0 || result.ToolVersion != "test-helper-1" ||
+		!result.OutputAvailable || result.OutputTruncated || result.TimedOut || result.Cancelled || result.ProcessStartedAt.IsZero() ||
+		result.StartupDuration < 0 || result.ExecutionDuration < 0 || result.OutputCollectionDuration < 0 {
 		t.Fatalf("execution metadata = %#v", result)
+	}
+	execution := result.ReportExecution("valid")
+	if execution.ToolName != "test helper" || execution.VersionDetectionStatus != report.VersionDetectionDetected || execution.Availability != report.ToolAvailabilityAvailable || execution.UsageStatus != report.ToolUsageUsed {
+		t.Fatalf("used tool snapshot = %#v", execution)
 	}
 }
 
@@ -159,7 +168,7 @@ func TestProcessRunnerRecordsTimeoutAndCancellation(t *testing.T) {
 	t.Run("timeout", func(t *testing.T) {
 		runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
 		result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{Timeout: 40 * time.Millisecond, Environment: []string{"PENTA_PROCESS_HELPER_MODE=sleep"}})
-		if result.Status != report.ExecutionFailedTimeout || result.Reason == "" {
+		if result.Status != report.ExecutionFailedTimeout || result.Reason == "" || !result.TimedOut || result.Cancelled || result.TerminationReason == "" {
 			t.Fatalf("result = %#v, want timeout", result)
 		}
 	})
@@ -168,8 +177,17 @@ func TestProcessRunnerRecordsTimeoutAndCancellation(t *testing.T) {
 		cancel()
 		runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
 		result := runner.Run(ctx, "helper", helperArgs(), ProcessLimits{Environment: []string{"PENTA_PROCESS_HELPER_MODE=success"}})
-		if result.Status != report.ExecutionCancelled {
+		if result.Status != report.ExecutionCancelled || !result.Cancelled || result.TimedOut {
 			t.Fatalf("result = %#v, want cancelled", result)
+		}
+	})
+	t.Run("parent deadline", func(t *testing.T) {
+		ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+		defer cancel()
+		runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+		result := runner.Run(ctx, "helper", helperArgs(), ProcessLimits{})
+		if result.Status != report.ExecutionFailedTimeout || !result.TimedOut || result.Cancelled {
+			t.Fatalf("result = %#v, want deadline outcome", result)
 		}
 	})
 }
@@ -191,7 +209,7 @@ func TestProcessRunnerTimeoutStopsDescendantsHoldingOutputPipes(t *testing.T) {
 func TestProcessRunnerCapsOutput(t *testing.T) {
 	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
 	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{MaxOutputBytes: 128, Environment: []string{"PENTA_PROCESS_HELPER_MODE=large"}})
-	if result.Status != report.ExecutionFailedOutputLimit || len(result.Stdout)+len(result.Stderr) > 128 {
+	if result.Status != report.ExecutionFailedOutputLimit || len(result.Stdout)+len(result.Stderr) > 128 || !result.OutputTruncated {
 		t.Fatalf("result status=%s output bytes=%d", result.Status, len(result.Stdout)+len(result.Stderr))
 	}
 }

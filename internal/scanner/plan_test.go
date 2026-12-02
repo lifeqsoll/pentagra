@@ -75,11 +75,35 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	if len(plan.Tasks) != 3 || plan.Tasks[0].ModuleID != "dns-inventory" || plan.Tasks[1].ModuleID != "tls-audit" || plan.Tasks[2].ModuleID != "http-analysis" {
 		t.Fatalf("dependency plan order = %#v", plan.Tasks)
 	}
+	if len(plan.ModuleVersions) != 3 || plan.ModuleVersions["dns-inventory"] != "1.0.0" || plan.Tasks[2].ModuleVersion != "1.0.0" {
+		t.Fatalf("plan did not snapshot selected module versions: %#v / %#v", plan.ModuleVersions, plan.Tasks)
+	}
 	if plan.MaxRate != 4 || plan.MaxConcurrency != 2 || plan.Tasks[1].Rate != 4 || plan.Tasks[1].Concurrency != 2 {
 		t.Fatalf("policy limits were not applied: %#v", plan)
 	}
 	if plan.Tasks[2].Preset != "standard" || len(plan.Tasks[2].Dependencies) != 1 || plan.Tasks[2].Dependencies[0] != plan.Tasks[1].ID {
 		t.Fatalf("http task is missing preset or resolved dependency: %#v", plan.Tasks[2])
+	}
+	for _, task := range plan.Tasks {
+		if len(task.Checks) != 1 || task.Checks[0].ID != task.ModuleID+"-task" || task.Checks[0].ModuleID != task.ModuleID || !task.Checks[0].Required || task.Checks[0].Status != report.CheckPending || task.Checks[0].ConfiguredBudgetMS != task.Timeout.Milliseconds() {
+			t.Fatalf("task %s is missing its declared required check: %#v", task.ID, task.Checks)
+		}
+	}
+}
+
+func TestBuildPlanPreservesCanonicalEngagementName(t *testing.T) {
+	for _, name := range []string{"PENTAGRA loopback test lab — аудит", strings.Repeat("é", 1024)} {
+		t.Run(fmt.Sprintf("name-bytes-%d", len(name)), func(t *testing.T) {
+			authorized := plannerScope()
+			authorized.Engagement.Name = name
+			plan, err := BuildPlan("web", []string{"dns-inventory"}, nil, "passive", parsedTargets(t, "example.org"), authorized, plannerRegistry(t))
+			if err != nil {
+				t.Fatalf("BuildPlan(): %v", err)
+			}
+			if plan.EngagementName != name {
+				t.Fatalf("plan engagement = %q, want canonical name %q", plan.EngagementName, name)
+			}
+		})
 	}
 }
 

@@ -416,7 +416,7 @@ func postgresCatalogFindings(result PostgresCatalogResult, evidenceBySection map
 		findings = append(findings, report.Finding{
 			ID: findingID, Title: title, Description: description,
 			Rationale: description, Category: "postgresql_configuration", Severity: severity,
-			Asset: serviceID, Service: serviceID, EvidenceID: evidenceID, SourceTool: "PENTA PostgreSQL catalog audit", Confidence: 0.95,
+			Asset: serviceID, Service: serviceID, EvidenceID: evidenceID, SourceTool: "PENTA PostgreSQL catalog audit",
 			Remediation: remediation,
 		})
 	}

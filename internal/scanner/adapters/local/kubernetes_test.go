@@ -53,7 +53,7 @@ spec:
 		if asset.Type == "kubernetes_container" && asset.Name == "api" {
 			containerID = asset.ID
 		}
-		if strings.HasPrefix(asset.Type, "kubernetes_") && (asset.Source == "" || asset.Confidence <= 0 || len(asset.EvidenceIDs) != 1) {
+		if strings.HasPrefix(asset.Type, "kubernetes_") && (asset.Source == "" || asset.Confidence != 0 || len(asset.EvidenceIDs) != 1) {
 			t.Errorf("Kubernetes asset lacks source/confidence/evidence: %#v", asset)
 		}
 	}
@@ -64,7 +64,7 @@ spec:
 		t.Fatalf("confirmed Kubernetes risks produced only %d findings: %#v", len(result.Findings), result.Findings)
 	}
 	for _, finding := range result.Findings {
-		if (finding.Asset != containerID && finding.Asset != workloadID) || finding.EvidenceID != result.Evidence[0].ID || len(finding.EvidenceIDs) != 1 || finding.SourceTool == "" || finding.Confidence <= 0 || finding.Remediation == "" {
+		if (finding.Asset != containerID && finding.Asset != workloadID) || finding.EvidenceID != result.Evidence[0].ID || len(finding.EvidenceIDs) != 1 || finding.SourceTool == "" || finding.Confidence != 0 || finding.Remediation == "" {
 			t.Errorf("Kubernetes finding lacks asset/provenance/evidence/remediation: %#v", finding)
 		}
 		if finding.CVE != "" || finding.CVSS != nil {

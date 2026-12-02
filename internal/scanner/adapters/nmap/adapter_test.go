@@ -166,7 +166,7 @@ func TestParseXMLBoundsAndRedactsScriptOutput(t *testing.T) {
 	}
 }
 
-func TestNormalizeScriptResultsCreateEvidenceAndConfirmedFindings(t *testing.T) {
+func TestNormalizeScriptResultsCreateEvidenceBackedFindings(t *testing.T) {
 	fixture := `<?xml version="1.0"?>
 <nmaprun scanner="nmap">
   <host>
@@ -204,11 +204,16 @@ func TestNormalizeScriptResultsCreateEvidenceAndConfirmedFindings(t *testing.T) 
 		t.Fatalf("host asset missing: %#v", result.Assets)
 	}
 	for _, finding := range result.Findings {
-		if finding.Asset != hostID || finding.EvidenceID == "" || finding.EvidenceID != evidence[finding.EvidenceID].ID || finding.SourceTool != "nmap" || finding.Confidence <= 0 || finding.Remediation == "" {
-			t.Errorf("script finding lacks host, evidence, provenance, confidence or remediation: %#v", finding)
+		if finding.Asset != hostID || finding.EvidenceID == "" || finding.EvidenceID != evidence[finding.EvidenceID].ID || finding.SourceTool != "nmap" || finding.Confidence != 0 || finding.ConfidenceClass != report.ConfidenceInferred || finding.VerificationStatus != report.VerificationUnverified || finding.ConfidenceRationale == "" || finding.Remediation == "" {
+			t.Errorf("script finding lacks host, evidence, provenance, qualitative confidence or remediation: %#v", finding)
 		}
 		if finding.CVE != "" || finding.CVSS != nil {
 			t.Errorf("Nmap script finding invented CVE/CVSS: %#v", finding)
+		}
+	}
+	for _, item := range evidence {
+		if item.Kind == "nmap_script" && (item.CollectorID != "nmap" || item.SourceType != "tool_interpretation" || item.ObservationType != "nmap_script_result" || item.ConfidenceClass != report.ConfidenceInferred || item.VerificationStatus != report.VerificationUnverified) {
+			t.Errorf("Nmap script output lacks provenance and conservative assessment: %#v", item)
 		}
 	}
 	allOutput, err := json.Marshal(result)
@@ -243,6 +248,49 @@ func TestParseXMLReturnsPartialRecordsOnTruncation(t *testing.T) {
 	hosts, err := ParseXML([]byte(truncated))
 	if err == nil || len(hosts) != 2 {
 		t.Fatalf("ParseXML() partial result count=%d err=%v", len(hosts), err)
+	}
+}
+
+func TestNmapAdapterPreservesValidPartialXMLOnTimeout(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("shell helper fixture is Unix-specific")
+	}
+	workspace := t.TempDir()
+	nmapPath := filepath.Join(workspace, "nmap-fixture")
+	partialXML := `<nmaprun><host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="80"><state state="open"/><service name="http"/></port></ports></host><host>`
+	script := "#!/bin/sh\ncat <<'PENTAGRA_XML'\n" + partialXML + "\nPENTAGRA_XML\nsleep 2\n"
+	if err := os.WriteFile(nmapPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &scanner.ProcessRunner{
+		Tools:     statusResolverStub{status: toolmanager.ToolStatus{ToolID: "nmap", Status: toolmanager.StatusInstalled, Version: "fixture-1", Path: nmapPath}},
+		Workspace: workspace,
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "local partial XML test", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{80}, AllowedMethods: []string{"NETWORK_SERVICE_AUDIT"}, AllowedCategories: []string{"network"}},
+	}
+	task := scanner.Task{
+		ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}, Port: 80,
+		Action: scope.ActionActive, Method: "NETWORK_SERVICE_AUDIT", Category: "network",
+		Rate: 1, Concurrency: 1, HostsRequested: 1, Preset: "standard", Timeout: 100 * time.Millisecond,
+		AuthorizedScope: authorized,
+	}
+	result := (Adapter{Runner: runner}).Run(context.Background(), task)
+	if result.Status != report.ExecutionFailedTimeout {
+		t.Fatalf("Nmap result status = %s, want timeout: %#v", result.Status, result)
+	}
+	if len(result.Assets) == 0 || len(result.Evidence) == 0 || result.Assets[0].Address != "127.0.0.1" {
+		t.Fatalf("valid host record emitted before timeout was lost: %#v", result)
+	}
+	if !strings.Contains(result.Reason, "malformed or incomplete XML") {
+		t.Fatalf("incomplete XML parse status was not reported: %q", result.Reason)
+	}
+	if len(result.ProcessExecutions) != 1 || result.ProcessExecutions[0].Status != report.ExecutionFailedTimeout ||
+		result.ProcessExecutions[0].ToolVersion != "fixture-1" || result.ProcessExecutions[0].ParsingStatus != "partial" ||
+		!result.ProcessExecutions[0].TimedOut || !result.ProcessExecutions[0].OutputAvailable {
+		t.Fatalf("process outcome did not preserve version, timeout, output and parser state: %#v", result.ProcessExecutions)
 	}
 }
 
@@ -385,14 +433,23 @@ func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {
 			running = true
 		case report.RelationResolvesTo:
 			resolves = true
+			if relation.Confidence != 0 || relation.ConfidenceClass != report.ConfidenceInferred || relation.VerificationStatus != report.VerificationUnverified {
+				t.Errorf("domain-to-host mapping assessment = %#v", relation)
+			}
 		}
 	}
 	if !exposed || !running || !resolves {
 		t.Fatalf("expected EXPOSES, RUNS, RESOLVES_TO relations: %#v", result.Relations)
 	}
 	for _, evidence := range result.Evidence {
-		if strings.Contains(evidence.Content, "tcp/80") && strings.Count(evidence.Content, "version=") != 1 {
-			t.Fatalf("Nmap service version was duplicated in evidence: %q", evidence.Content)
+		if evidence.Kind == "nmap_target_mapping" && (evidence.CollectorID != "nmap" || evidence.SourceType != "nmap_target_mapping" || evidence.ObservationType != "target_mapping" || evidence.ConfidenceClass != report.ConfidenceInferred) {
+			t.Errorf("domain-to-host mapping provenance = %#v", evidence)
+		}
+		if evidence.Kind == "nmap_port" && strings.Contains(evidence.Content, "version=") {
+			t.Fatalf("port-state evidence contains a service version: %q", evidence.Content)
+		}
+		if evidence.ObservationType == "service_banner" && strings.Count(evidence.Content, "version=") != 1 {
+			t.Fatalf("Nmap service version was not recorded exactly once: %q", evidence.Content)
 		}
 	}
 	serialized := report.Report{
@@ -401,6 +458,161 @@ func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {
 	}
 	if err := report.WriteJSON(&strings.Builder{}, serialized); err != nil {
 		t.Fatalf("normalized evidence/relations fail report validation: %v", err)
+	}
+}
+
+func TestNormalizeTreatsNmapBannerAsSelfReportedObservation(t *testing.T) {
+	fixture := `<?xml version="1.0"?><nmaprun scanner="nmap"><host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="8080"><state state="open" reason="syn-ack"/><service name="http" product="PHP" version="7.4.33"/></port></ports></host></nmaprun>`
+	hosts, err := ParseXML([]byte(fixture))
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := Normalize(scanner.Task{ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}, Port: 8080}, hosts)
+	if len(result.Findings) != 0 {
+		t.Fatalf("service banner alone created a finding: %#v", result.Findings)
+	}
+	if len(result.Assets) != 1 || len(result.Assets[0].Services) != 1 {
+		t.Fatalf("normalized assets = %#v", result.Assets)
+	}
+	service := result.Assets[0].Services[0]
+	if service.Version != "PHP 7.4.33" {
+		t.Fatalf("raw banner observation was lost: %#v", service)
+	}
+	if service.Confidence != 0 {
+		t.Errorf("self-reported banner confidence = %.2f, want unknown numeric confidence", service.Confidence)
+	}
+	var bannerEvidence, portEvidence report.Evidence
+	for _, evidence := range result.Evidence {
+		switch evidence.ObservationType {
+		case "service_banner":
+			bannerEvidence = evidence
+		case "port_state":
+			portEvidence = evidence
+		}
+	}
+	if bannerEvidence.ID == "" || portEvidence.ID == "" {
+		t.Fatalf("service identity and port state were not recorded as separate observations: %#v", result.Evidence)
+	}
+	if bannerEvidence.SourceType != report.EvidenceSourceSelfReported || bannerEvidence.CollectorID != "nmap" || bannerEvidence.ObservationType != "service_banner" {
+		t.Errorf("banner provenance = %#v", bannerEvidence)
+	}
+	if bannerEvidence.Interpretation != "service claims PHP 7.4.33" || bannerEvidence.ConfidenceClass != report.ConfidenceSelfReported || bannerEvidence.VerificationStatus != report.VerificationUnverified {
+		t.Errorf("banner interpretation/assessment = %#v", bannerEvidence)
+	}
+	if service.ConfidenceClass != report.ConfidenceSelfReported || service.VerificationStatus != report.VerificationUnverified {
+		t.Errorf("normalized service assessment = %#v", service)
+	}
+	if strings.Contains(portEvidence.Content, "PHP") || strings.Contains(portEvidence.Content, "version=") || portEvidence.ConfidenceClass != report.ConfidenceInferred {
+		t.Errorf("port-state evidence contains service claims or has wrong assessment: %#v", portEvidence)
+	}
+	var exposesEvidence, runsEvidence string
+	for _, relation := range result.Relations {
+		switch relation.Type {
+		case report.RelationExposes:
+			exposesEvidence = relation.EvidenceIDs[0]
+			if relation.Confidence != 0 || relation.ConfidenceClass != report.ConfidenceInferred {
+				t.Errorf("port exposure assessment = %#v", relation)
+			}
+		case report.RelationRuns:
+			runsEvidence = relation.EvidenceIDs[0]
+			if relation.Confidence != 0 || relation.ConfidenceClass != report.ConfidenceInferred {
+				t.Errorf("service-probe RUNS assessment = %#v", relation)
+			}
+		}
+	}
+	var identificationEvidenceID string
+	for _, evidence := range result.Evidence {
+		if evidence.ObservationType == "service_identification" {
+			identificationEvidenceID = evidence.ID
+		}
+	}
+	if exposesEvidence != portEvidence.ID || runsEvidence != identificationEvidenceID || runsEvidence == bannerEvidence.ID {
+		t.Errorf("relation provenance does not distinguish state, service probe, and banner evidence: exposes=%q runs=%q state=%q service=%q banner=%q", exposesEvidence, runsEvidence, portEvidence.ID, identificationEvidenceID, bannerEvidence.ID)
+	}
+}
+
+func TestNormalizePreservesConflictingServiceBanners(t *testing.T) {
+	hosts := []Host{
+		{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "PHP", Version: "7.4.33"}}},
+		{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "nginx", Version: "1.25.2"}}},
+	}
+	result := Normalize(scanner.Task{ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}, Port: 8080}, hosts)
+	if len(result.Assets) != 1 || len(result.Assets[0].Services) != 1 {
+		t.Fatalf("normalized assets = %#v", result.Assets)
+	}
+	service := result.Assets[0].Services[0]
+	if service.Version != "" || service.ConfidenceClass != report.ConfidenceUnknown || service.VerificationStatus != report.VerificationConflicted {
+		t.Fatalf("conflicting banners were reduced to one service claim: %#v", service)
+	}
+	seen := map[string]bool{}
+	for _, evidence := range result.Evidence {
+		if evidence.ObservationType == "service_banner" {
+			seen[evidence.ObservedValue] = true
+		}
+	}
+	if !seen["PHP 7.4.33"] || !seen["nginx 1.25.2"] {
+		t.Fatalf("conflicting service observations were not both preserved: %#v", seen)
+	}
+	for _, relation := range result.Relations {
+		if relation.Type == report.RelationRuns {
+			t.Fatalf("conflicting service identity created a RUNS claim: %#v", relation)
+		}
+	}
+}
+
+func TestNormalizeDoesNotPromoteRepeatedOrInvalidServiceBanners(t *testing.T) {
+	cases := []struct {
+		name        string
+		hosts       []Host
+		wantVersion string
+		wantBanners int
+		wantClass   report.ConfidenceClass
+	}{
+		{
+			name:      "missing banner remains unknown",
+			hosts:     []Host{{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open"}}}},
+			wantClass: report.ConfidenceUnknown,
+		},
+		{
+			name:        "invalid version is retained as a self-reported string",
+			hosts:       []Host{{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "PHP", Version: "not-a-version"}}}},
+			wantVersion: "PHP not-a-version", wantBanners: 1, wantClass: report.ConfidenceSelfReported,
+		},
+		{
+			name: "repeated identical banner does not corroborate",
+			hosts: []Host{
+				{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "PHP", Version: "7.4.33"}}},
+				{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "PHP", Version: "7.4.33"}}},
+			},
+			wantVersion: "PHP 7.4.33", wantBanners: 1, wantClass: report.ConfidenceSelfReported,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			result := Normalize(scanner.Task{ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1"}, Port: 8080}, test.hosts)
+			if len(result.Assets) != 1 || len(result.Assets[0].Services) != 1 {
+				t.Fatalf("normalized assets = %#v", result.Assets)
+			}
+			service := result.Assets[0].Services[0]
+			if service.Version != test.wantVersion || service.ConfidenceClass != test.wantClass {
+				t.Fatalf("service claim = %#v, want version %q and class %q", service, test.wantVersion, test.wantClass)
+			}
+			bannerCount := 0
+			for _, evidence := range result.Evidence {
+				if evidence.ObservationType == "service_banner" {
+					bannerCount++
+					if evidence.ConfidenceClass != report.ConfidenceSelfReported || evidence.VerificationStatus != report.VerificationUnverified {
+						t.Errorf("banner was promoted beyond its provenance: %#v", evidence)
+					}
+				}
+			}
+			if bannerCount != test.wantBanners {
+				t.Errorf("service banner evidence count = %d, want %d", bannerCount, test.wantBanners)
+			}
+			if len(result.Findings) != 0 {
+				t.Errorf("service banner created findings: %#v", result.Findings)
+			}
+		})
 	}
 }
 

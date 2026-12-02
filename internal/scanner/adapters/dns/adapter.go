@@ -59,7 +59,9 @@ func (adapter DNSXAdapter) Run(ctx context.Context, task scanner.Task) scanner.M
 	process := adapter.Runner.Run(ctx, "dnsx", args, scanner.ProcessLimits{Timeout: task.Timeout, Stdin: []byte(task.Target.Host + "\n")})
 	records, parseErr := ParseDNSXJSONL(process.Stdout)
 	result := NormalizeDNSX(task, records)
-	return mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
+	result = mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
+	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
+	return result
 }
 
 func (adapter SubfinderAdapter) Run(ctx context.Context, task scanner.Task) scanner.ModuleResult {
@@ -79,7 +81,9 @@ func (adapter SubfinderAdapter) Run(ctx context.Context, task scanner.Task) scan
 	process := adapter.Runner.Run(ctx, "subfinder", args, scanner.ProcessLimits{Timeout: task.Timeout})
 	records, parseErr := ParseSubfinderJSONL(process.Stdout)
 	result := NormalizeSubdomains(task, records)
-	return mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
+	result = mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
+	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
+	return result
 }
 
 func DNSXArgs(rate, concurrency int) ([]string, error) {
@@ -182,7 +186,7 @@ func NormalizeDNSX(task scanner.Task, records []Record) scanner.ModuleResult {
 		}
 		domainID := stableID("asset", "domain|"+host)
 		if _, exists := assetIDs[domainID]; !exists {
-			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "dnsx", Confidence: 0.98})
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "dnsx"})
 			assetIDs[domainID] = struct{}{}
 		}
 		add := func(kind string, values []string) {
@@ -206,10 +210,10 @@ func NormalizeDNSX(task scanner.Task, records []Record) scanner.ModuleResult {
 					}
 					addressAssetID := stableID("asset", "ip|"+address.String())
 					if _, exists := assetIDs[addressAssetID]; !exists {
-						result.Assets = append(result.Assets, report.Asset{ID: addressAssetID, Type: "host", Address: address.String(), Source: "dnsx", Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
+						result.Assets = append(result.Assets, report.Asset{ID: addressAssetID, Type: "host", Address: address.String(), Source: "dnsx", EvidenceIDs: []string{evidenceID}})
 						assetIDs[addressAssetID] = struct{}{}
 					}
-					result.Relations = append(result.Relations, graphRelation(domainID, addressAssetID, report.RelationResolvesTo, evidenceID, 0.99))
+					result.Relations = append(result.Relations, graphRelation(domainID, addressAssetID, report.RelationResolvesTo, evidenceID))
 					return
 				}
 				asset := result.Assets[assetIndex(result.Assets, domainID)]
@@ -263,7 +267,7 @@ func NormalizeSubdomains(task scanner.Task, records []Subdomain) scanner.ModuleR
 			content += "; sources=" + security.Redact(strings.Join(sources, ","))
 		}
 		result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "passive_subdomain", SourceTool: "subfinder", Summary: "Subfinder reported an in-scope subdomain", Content: content, CollectedAt: time.Now().UTC()})
-		result.Assets = append(result.Assets, report.Asset{ID: stableID("asset", "domain|"+host), Type: "domain", Name: host, Address: host, Source: "subfinder", Confidence: 0.65, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: stableID("asset", "domain|"+host), Type: "domain", Name: host, Address: host, Source: "subfinder", EvidenceIDs: []string{evidenceID}})
 	}
 	if omittedByHostLimit > 0 {
 		result.Reason = fmt.Sprintf("scope max_hosts omitted %d passive subdomain result(s)", omittedByHostLimit)
@@ -347,8 +351,8 @@ func assetIndex(assets []report.Asset, id string) int {
 	return 0
 }
 
-func graphRelation(from, to string, relationType report.RelationType, evidence string, confidence float64) report.Relation {
-	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "dnsx", Confidence: confidence, EvidenceIDs: []string{evidence}}
+func graphRelation(from, to string, relationType report.RelationType, evidence string) report.Relation {
+	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "dnsx", EvidenceIDs: []string{evidence}}
 }
 
 func stableID(kind, value string) string {

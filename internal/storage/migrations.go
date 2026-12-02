@@ -288,6 +288,91 @@ var schemaMigrations = []migration{{
 		)`,
 		`CREATE INDEX idx_note_attachments_note ON note_attachments(note_id, created_at)`,
 	},
+}, {
+	version: 5,
+	statements: []string{
+		`CREATE TABLE scan_attempts (
+			scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+			attempt_number INTEGER NOT NULL CHECK (attempt_number > 0),
+			status TEXT NOT NULL,
+			started_at TEXT NOT NULL,
+			completed_at TEXT,
+			scope_reference TEXT NOT NULL DEFAULT '',
+			configuration_digest TEXT NOT NULL DEFAULT '',
+			schema_version TEXT NOT NULL DEFAULT 'legacy',
+			summary TEXT NOT NULL DEFAULT '{}',
+			PRIMARY KEY(scan_id, attempt_number)
+		)`,
+		`CREATE TABLE scan_attempt_tasks (
+			scan_id TEXT NOT NULL,
+			attempt_number INTEGER NOT NULL,
+			task_id TEXT NOT NULL,
+			module_id TEXT NOT NULL,
+			status TEXT NOT NULL,
+			started_at TEXT,
+			completed_at TEXT,
+			error TEXT,
+			result TEXT NOT NULL DEFAULT '{}',
+			PRIMARY KEY(scan_id, attempt_number, task_id),
+			FOREIGN KEY(scan_id, attempt_number) REFERENCES scan_attempts(scan_id, attempt_number) ON DELETE CASCADE
+		)`,
+		`CREATE INDEX idx_scan_attempts_scan ON scan_attempts(scan_id, attempt_number DESC)`,
+		`CREATE INDEX idx_scan_attempt_tasks_attempt ON scan_attempt_tasks(scan_id, attempt_number, task_id)`,
+		`CREATE UNIQUE INDEX idx_scan_attempt_one_running ON scan_attempts(scan_id) WHERE status='running'`,
+		`INSERT INTO scan_attempts(scan_id, attempt_number, status, started_at, completed_at, scope_reference, configuration_digest, schema_version, summary)
+			SELECT id, 1, CASE WHEN status IN ('running','paused','completed','partial','cancelled','failed') THEN status ELSE 'failed' END,
+			started_at, completed_at, '', '', 'legacy', summary FROM scans`,
+		`INSERT INTO scan_attempt_tasks(scan_id, attempt_number, task_id, module_id, status, started_at, completed_at, error, result)
+			SELECT scan_id, 1, id, module_id, status, started_at, completed_at, error, result FROM tasks`,
+	},
+}, {
+	version: 6,
+	statements: []string{
+		`ALTER TABLE scan_attempts ADD COLUMN ownership_protocol TEXT NOT NULL DEFAULT 'legacy'`,
+	},
+}, {
+	version: 7,
+	statements: []string{
+		`CREATE TABLE finding_identities (
+			id TEXT PRIMARY KEY NOT NULL,
+			engagement_id TEXT NOT NULL REFERENCES engagements(id) ON DELETE CASCADE,
+			identity_key TEXT NOT NULL CHECK (length(identity_key)=64),
+			first_seen TEXT,
+			last_seen TEXT,
+			status TEXT NOT NULL,
+			latest_scan_id TEXT REFERENCES scans(id) ON DELETE SET NULL,
+			latest_observed_at TEXT,
+			updated_at TEXT NOT NULL,
+			UNIQUE(engagement_id, identity_key)
+		)`,
+		`CREATE TABLE finding_history (
+			id TEXT PRIMARY KEY NOT NULL,
+			identity_id TEXT NOT NULL REFERENCES finding_identities(id) ON DELETE CASCADE,
+			scan_id TEXT NOT NULL REFERENCES scans(id) ON DELETE CASCADE,
+			status TEXT NOT NULL,
+			first_seen TEXT,
+			last_seen TEXT,
+			observed_at TEXT,
+			snapshot_json TEXT NOT NULL CHECK (json_valid(snapshot_json)),
+			created_at TEXT NOT NULL,
+			UNIQUE(identity_id, scan_id)
+		)`,
+		`CREATE TABLE finding_history_evidence (
+			history_id TEXT NOT NULL REFERENCES finding_history(id) ON DELETE CASCADE,
+			evidence_id TEXT NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+			PRIMARY KEY(history_id, evidence_id)
+		)`,
+		`CREATE TABLE finding_identity_evidence (
+			identity_id TEXT NOT NULL REFERENCES finding_identities(id) ON DELETE CASCADE,
+			evidence_id TEXT NOT NULL REFERENCES evidence(id) ON DELETE CASCADE,
+			PRIMARY KEY(identity_id, evidence_id)
+		)`,
+		`ALTER TABLE findings ADD COLUMN canonical_id TEXT REFERENCES finding_identities(id) ON DELETE SET NULL`,
+		`CREATE INDEX idx_finding_identities_engagement_last_seen ON finding_identities(engagement_id, last_seen DESC)`,
+		`CREATE INDEX idx_finding_history_identity_seen ON finding_history(identity_id, observed_at, scan_id)`,
+		`CREATE INDEX idx_finding_history_evidence_id ON finding_history_evidence(evidence_id)`,
+		`CREATE INDEX idx_finding_identity_evidence_evidence_id ON finding_identity_evidence(evidence_id)`,
+	},
 }}
 
 func applyMigrations(db *sql.DB, migrations []migration) error {

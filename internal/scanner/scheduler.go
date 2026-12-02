@@ -248,7 +248,9 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate, modul
 	result = taskResult(task, report.ExecutionFailedStart, "adapter did not return a task result", started)
 	timeout := task.Timeout
 	if timeout <= 0 {
-		timeout = defaultProcessTimeout
+		failed := taskResult(task, report.ExecutionFailedStart, "task requires a positive configured execution budget", started)
+		failed.Failure = report.NewExecutionFailure(report.ErrorInvalidConfiguration, task.ModuleID, failed.Reason, false, nil)
+		return failed
 	}
 	ctx, cancel := context.WithTimeout(parent, timeout)
 	scopeDeadline, hasScopeDeadline := task.AuthorizedScope.ExecutionDeadline(startedAt)
@@ -284,29 +286,62 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate, modul
 	defer func() {
 		if recover() != nil {
 			result = taskResult(task, report.ExecutionFailedStart, "module adapter panicked", started)
+			result.Failure = report.NewExecutionFailure(report.ErrorInternal, task.ModuleID, "module adapter failed unexpectedly", false, nil)
 		}
 	}()
 	ctx = requestgate.With(ctx, schedulerRateGates{scan: rateGate, module: moduleRateGate})
 	moduleResult := adapter.Run(ctx, task)
 	if parent.Err() != nil {
-		return taskResult(task, report.ExecutionCancelled, "execution cancelled", started)
+		reason := moduleResult.Reason
+		if reason == "" {
+			reason = "execution cancelled"
+		}
+		return taskResultFromModule(task, moduleResult, report.ExecutionCancelled, reason, started)
 	}
 	if ctx.Err() == context.DeadlineExceeded {
 		if scopeDeadlineActive && !time.Now().Before(scopeDeadline) {
-			return taskResult(task, report.ExecutionDeniedScope, "authorization scope ended during the task", started)
+			reason := moduleResult.Reason
+			if reason == "" {
+				reason = "authorization scope ended during the task"
+			}
+			return taskResultFromModule(task, moduleResult, report.ExecutionDeniedScope, reason, started)
 		}
-		return taskResult(task, report.ExecutionFailedTimeout, "task exceeded its configured timeout", started)
+		reason := moduleResult.Reason
+		if reason == "" {
+			reason = "task exceeded its configured timeout"
+		}
+		return taskResultFromModule(task, moduleResult, report.ExecutionFailedTimeout, reason, started)
 	}
 	if !validTaskStatus(moduleResult.Status) {
 		return taskResult(task, report.ExecutionFailedStart, "module adapter returned an unsupported status", started)
 	}
-	result = taskResult(task, moduleResult.Status, moduleResult.Reason, started)
+	result = taskResultFromModule(task, moduleResult, moduleResult.Status, moduleResult.Reason, started)
+	if result.Status != report.ExecutionCompleted && result.Reason == "" {
+		result.Reason = "module adapter reported " + string(result.Status)
+	}
+	return result
+}
+
+func taskResultFromModule(task Task, moduleResult ModuleResult, status report.ExecutionStatus, reason string, started time.Time) TaskResult {
+	moduleResult = applyConfidencePolicy(task.ModuleID, moduleResult)
+	result := taskResult(task, status, reason, started)
 	result.Assets = moduleResult.Assets
+	result.ToolSnapshots = moduleResult.ToolSnapshots
 	result.Findings = moduleResult.Findings
 	result.Evidence = moduleResult.Evidence
 	result.Relations = moduleResult.Relations
-	if result.Status != report.ExecutionCompleted && result.Reason == "" {
-		result.Reason = "module adapter reported " + string(result.Status)
+	result.ProcessExecutions = moduleResult.ProcessExecutions
+	if moduleResult.Failure != nil {
+		result.Failure = report.NewExecutionFailure(
+			moduleResult.Failure.Code,
+			moduleResult.Failure.Component,
+			moduleResult.Failure.Message,
+			moduleResult.Failure.Retryable,
+			moduleResult.Failure.Cause,
+		)
+	}
+	if len(moduleResult.Checks) > 0 {
+		result.Checks = moduleResult.Checks
 	}
 	return result
 }
@@ -344,15 +379,91 @@ func initialTaskResult(task Task) TaskResult {
 
 func taskResult(task Task, status report.ExecutionStatus, reason string, started time.Time) TaskResult {
 	result := TaskResult{
-		TaskID: task.ID, ModuleID: task.ModuleID, Target: task.Target.Host, Port: task.Port,
+		TaskID: task.ID, ModuleID: task.ModuleID, ModuleVersion: task.ModuleVersion, Target: task.Target.Host, Port: task.Port,
 		Status: status, Reason: reason,
+		Failure: report.ExecutionFailureForStatus(status, task.ModuleID, reason, nil),
 	}
 	if !started.IsZero() {
 		result.StartedAt = started
 		result.CompletedAt = time.Now().UTC()
 		result.DurationMS = result.CompletedAt.Sub(started).Milliseconds()
 	}
+	result.Checks = finalizeTaskChecks(task, status, reason, result.StartedAt, result.CompletedAt)
 	return result
+}
+
+func finalizeTaskChecks(task Task, status report.ExecutionStatus, reason string, startedAt, finishedAt time.Time) []report.CheckResult {
+	checks := task.Checks
+	if len(checks) == 0 {
+		checks = plannedTaskChecks(task)
+	} else {
+		checks = append([]report.CheckResult(nil), checks...)
+	}
+	var started, finished *time.Time
+	if !startedAt.IsZero() {
+		value := startedAt.UTC()
+		started = &value
+	}
+	if !finishedAt.IsZero() {
+		value := finishedAt.UTC()
+		finished = &value
+	}
+	for index := range checks {
+		check := &checks[index]
+		check.ModuleID = task.ModuleID
+		if task.Timeout > 0 {
+			check.ConfiguredBudgetMS = task.Timeout.Milliseconds()
+		}
+		check.StartedAt, check.FinishedAt = started, finished
+		check.EvidenceIDs = nil
+		check.ErrorCode, check.ErrorMessage, check.SkipReason = "", "", ""
+		switch status {
+		case report.ExecutionCompleted:
+			check.Status = report.CheckCompleted
+		case report.ExecutionFailedTimeout:
+			check.Status, check.ErrorCode = report.CheckTimedOut, "deadline_exceeded"
+		case report.ExecutionCancelled:
+			check.Status, check.ErrorCode = report.CheckCancelled, "cancelled"
+		case report.ExecutionDeniedScope, report.ExecutionSkippedConfiguration, report.ExecutionSkippedMissingTool,
+			report.ExecutionSkippedUnverifiedTool, report.ExecutionBlockedDependency:
+			check.Status, check.SkipReason = report.CheckSkipped, reason
+			if check.SkipReason == "" {
+				check.SkipReason = "execution prerequisite was unavailable"
+			}
+		default:
+			check.Status, check.ErrorCode = report.CheckFailed, taskCheckErrorCode(status)
+			check.ErrorMessage = reason
+		}
+	}
+	return checks
+}
+
+// EnsureTaskChecks upgrades a legacy or externally restored task result with
+// the check definition and terminal outcome carried by its current plan.
+func EnsureTaskChecks(task Task, result TaskResult) TaskResult {
+	if len(result.Checks) != 0 {
+		return result
+	}
+	task.ModuleID = result.ModuleID
+	result.Checks = finalizeTaskChecks(task, result.Status, result.Reason, result.StartedAt, result.CompletedAt)
+	return result
+}
+
+func taskCheckErrorCode(status report.ExecutionStatus) string {
+	switch status {
+	case report.ExecutionFailedStart:
+		return "start_failed"
+	case report.ExecutionFailedParse:
+		return "output_invalid"
+	case report.ExecutionFailedOutputLimit:
+		return "output_limit"
+	case report.ExecutionFailedExit:
+		return "exit_failed"
+	case report.ExecutionPartial:
+		return "partial_execution"
+	default:
+		return "execution_failed"
+	}
 }
 
 func validTaskStatus(status report.ExecutionStatus) bool {

@@ -62,6 +62,10 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
+		status := probeContextFailureStatus(ctx, ctx, err)
+		if status == report.ExecutionFailedTimeout {
+			return scanner.ModuleResult{Status: status, Reason: "MySQL protocol checks exceeded the task deadline before execution"}
+		}
 		return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "MySQL protocol checks were cancelled before execution"}
 	}
 	if task.ModuleID != moduleID || task.Action != scope.ActionActive || task.Category != category || task.Method != method {
@@ -89,11 +93,15 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	var failedReason string
 	for index, address := range addresses {
 		if err := ctx.Err(); err != nil {
+			if probeContextFailureStatus(ctx, ctx, err) == report.ExecutionFailedTimeout {
+				return scanner.ModuleResult{Status: report.ExecutionFailedTimeout, Reason: "MySQL audit exceeded the task deadline between authorized addresses"}
+			}
 			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "MySQL audit was cancelled between authorized addresses"}
 		}
 		if index > 0 {
 			if err := adapter.wait(ctx, task.Rate); err != nil {
-				if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				failureStatus := probeContextFailureStatus(ctx, ctx, err)
+				if failureStatus == report.ExecutionCancelled {
 					return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "MySQL address pacing was cancelled"}
 				}
 				return scanner.ModuleResult{Status: report.ExecutionFailedTimeout, Reason: "MySQL address pacing exceeded the task deadline"}
@@ -138,10 +146,11 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 	defer cancel()
 	connection, err := (&net.Dialer{}).DialContext(probeCtx, "tcp", net.JoinHostPort(address.String(), strconv.Itoa(port)))
 	if err != nil {
-		if ctx.Err() != nil {
+		failureStatus := probeContextFailureStatus(ctx, probeCtx, err)
+		if failureStatus == report.ExecutionCancelled {
 			return observation{}, report.ExecutionCancelled, "MySQL protocol connection was cancelled"
 		}
-		if isTimeout(err) {
+		if failureStatus == report.ExecutionFailedTimeout {
 			return observation{}, report.ExecutionFailedTimeout, "MySQL protocol connection timed out"
 		}
 		return observation{}, report.ExecutionFailedStart, "could not connect to the authorized MySQL endpoint"
@@ -154,10 +163,11 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 	}
 	packet, sequence, err := readPacket(connection)
 	if err != nil {
-		if ctx.Err() != nil {
+		failureStatus := probeContextFailureStatus(ctx, probeCtx, err)
+		if failureStatus == report.ExecutionCancelled {
 			return observation{}, report.ExecutionCancelled, "MySQL greeting read was cancelled"
 		}
-		if isTimeout(err) {
+		if failureStatus == report.ExecutionFailedTimeout {
 			return observation{}, report.ExecutionFailedTimeout, "MySQL server greeting timed out"
 		}
 		return observation{}, report.ExecutionFailedParse, "MySQL server returned a malformed or oversized greeting"
@@ -195,11 +205,12 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 			InsecureSkipVerify: true, //nolint:gosec -- audit handshake only; no credentials are sent
 		})
 		if err := tlsConnection.HandshakeContext(probeCtx); err != nil {
-			if ctx.Err() != nil {
+			failureStatus := probeContextFailureStatus(ctx, probeCtx, err)
+			if failureStatus == report.ExecutionCancelled {
 				return observation{}, report.ExecutionCancelled, "MySQL TLS negotiation was cancelled"
 			}
 			observed.LoginStatus = "tls_negotiation_failed"
-			if isTimeout(err) {
+			if failureStatus == report.ExecutionFailedTimeout {
 				return observed, report.ExecutionPartial, "MySQL TLS negotiation timed out; no plaintext fallback was attempted"
 			}
 			return observed, report.ExecutionPartial, "MySQL advertised TLS but negotiation failed; no plaintext fallback was attempted"
@@ -217,10 +228,11 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 		return observed, report.ExecutionPartial, "MySQL empty-user handshake could not be built from the server capabilities"
 	}
 	if err := writePacket(client, response, responseSequence); err != nil {
-		if ctx.Err() != nil {
+		failureStatus := probeContextFailureStatus(ctx, probeCtx, err)
+		if failureStatus == report.ExecutionCancelled {
 			return observation{}, report.ExecutionCancelled, "MySQL empty-user handshake was cancelled"
 		}
-		if isTimeout(err) {
+		if failureStatus == report.ExecutionFailedTimeout {
 			observed.LoginStatus = "timed_out"
 			return observed, report.ExecutionPartial, "MySQL empty-user handshake timed out"
 		}
@@ -229,10 +241,11 @@ func (adapter Adapter) probe(ctx context.Context, task scanner.Task, address net
 	}
 	packet, sequence, err = readPacket(client)
 	if err != nil {
-		if ctx.Err() != nil {
+		failureStatus := probeContextFailureStatus(ctx, probeCtx, err)
+		if failureStatus == report.ExecutionCancelled {
 			return observation{}, report.ExecutionCancelled, "MySQL authentication response was cancelled"
 		}
-		if isTimeout(err) {
+		if failureStatus == report.ExecutionFailedTimeout {
 			observed.LoginStatus = "timed_out"
 			return observed, report.ExecutionPartial, "MySQL authentication response timed out"
 		}
@@ -258,8 +271,12 @@ func (adapter Adapter) authorizedAddresses(ctx context.Context, task scanner.Tas
 		}
 		resolved, lookupErr := resolver.LookupNetIP(ctx, "ip", task.Target.Host)
 		if lookupErr != nil {
-			if ctx.Err() != nil {
+			failureStatus := probeContextFailureStatus(ctx, ctx, lookupErr)
+			if failureStatus == report.ExecutionCancelled {
 				return nil, 0, report.ExecutionCancelled, "MySQL DNS resolution was cancelled"
+			}
+			if failureStatus == report.ExecutionFailedTimeout {
+				return nil, 0, report.ExecutionFailedTimeout, "MySQL DNS resolution exceeded the task deadline"
 			}
 			return nil, 0, report.ExecutionFailedStart, "could not resolve the scoped MySQL domain"
 		}
@@ -366,7 +383,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 		}
 	}
 	if assetIndex < 0 {
-		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: observed.Address, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: observed.Address, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 		assetIndex = len(result.Assets) - 1
 	}
 	asset := &result.Assets[assetIndex]
@@ -378,20 +395,20 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 			break
 		}
 	}
-	service := report.Service{ID: serviceID, Port: observed.Port, Protocol: "tcp", State: "open", Name: serviceName, Version: observed.Version, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}}
+	service := report.Service{ID: serviceID, Port: observed.Port, Protocol: "tcp", State: "open", Name: serviceName, Version: observed.Version, Source: probeSource, EvidenceIDs: []string{evidenceID}}
 	if serviceIndex < 0 {
 		asset.Services = append(asset.Services, service)
 	} else {
 		asset.Services[serviceIndex].EvidenceIDs = appendUnique(asset.Services[serviceIndex].EvidenceIDs, evidenceID)
 	}
-	appendRelation(result, hostID, serviceID, report.RelationExposes, probeSource, 0.98, evidenceID)
-	appendRelation(result, hostID, serviceID, report.RelationRuns, probeSource, 0.98, evidenceID)
+	appendRelation(result, hostID, serviceID, report.RelationExposes, probeSource, evidenceID)
+	appendRelation(result, hostID, serviceID, report.RelationRuns, probeSource, evidenceID)
 	if task.Target.Kind == target.KindDomain {
 		domainID := stableID("mysql-domain", task.Target.Host)
 		if !hasAsset(result, domainID) {
-			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 		}
-		appendRelation(result, domainID, hostID, report.RelationResolvesTo, probeSource, 0.98, evidenceID)
+		appendRelation(result, domainID, hostID, report.RelationResolvesTo, probeSource, evidenceID)
 	}
 	if observed.LoginStatus == loginAnonymousAccepted {
 		findingID := stableID("mysql-finding", observed.Address, strconv.Itoa(observed.Port), "anonymous-empty-user")
@@ -400,22 +417,22 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 			Description: "The server returned an OK packet after a single handshake with an empty username and a zero-length authentication response. No SQL or later database command was sent, so this does not establish access to databases, tables, or rows.",
 			Rationale:   "A client without a username or password can establish a database session on this scoped endpoint.",
 			Category:    "database_authentication", Severity: "low", Asset: hostID, Service: serviceID,
-			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: probeSource, Confidence: 0.98,
+			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: probeSource,
 			Impact:      "Anonymous connection acceptance is confirmed; SQL privileges and data access were not tested.",
 			Remediation: "Disable anonymous database accounts and require explicit authentication for every remote client.",
 		})
-		appendRelation(result, serviceID, findingID, report.RelationExposes, probeSource, 0.98, evidenceID)
+		appendRelation(result, serviceID, findingID, report.RelationExposes, probeSource, evidenceID)
 	}
 }
 
-func appendRelation(result *scanner.ModuleResult, fromID, toID string, relationType report.RelationType, source string, confidence float64, evidenceID string) {
+func appendRelation(result *scanner.ModuleResult, fromID, toID string, relationType report.RelationType, source, evidenceID string) {
 	id := stableID("mysql-relation", fromID, toID, string(relationType))
 	for _, relation := range result.Relations {
 		if relation.ID == id {
 			return
 		}
 	}
-	result.Relations = append(result.Relations, report.Relation{ID: id, FromID: fromID, ToID: toID, Type: relationType, Source: source, Confidence: confidence, EvidenceIDs: []string{evidenceID}})
+	result.Relations = append(result.Relations, report.Relation{ID: id, FromID: fromID, ToID: toID, Type: relationType, Source: source, EvidenceIDs: []string{evidenceID}})
 }
 
 func appendUnique(values []string, value string) []string {
@@ -471,6 +488,18 @@ func effectiveTimeout(taskTimeout time.Duration) time.Duration {
 func isTimeout(err error) bool {
 	var networkError net.Error
 	return errors.As(err, &networkError) && networkError.Timeout()
+}
+
+func probeContextFailureStatus(parent, operation context.Context, err error) report.ExecutionStatus {
+	if errors.Is(err, context.Canceled) || (parent != nil && errors.Is(parent.Err(), context.Canceled)) || (operation != nil && errors.Is(operation.Err(), context.Canceled)) {
+		return report.ExecutionCancelled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || isTimeout(err) ||
+		(parent != nil && errors.Is(parent.Err(), context.DeadlineExceeded)) ||
+		(operation != nil && errors.Is(operation.Err(), context.DeadlineExceeded)) {
+		return report.ExecutionFailedTimeout
+	}
+	return ""
 }
 
 func tlsVersion(version uint16) string {

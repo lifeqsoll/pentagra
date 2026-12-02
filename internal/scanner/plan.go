@@ -131,14 +131,19 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 	}
 
 	plan := Plan{
-		ProfileID: profileID, Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
+		ProfileID: profileID, EngagementName: strings.TrimSpace(authorized.Engagement.Name), Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
 		MaxRate: authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
 		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
-		ScopeExclusions: scopeExclusionLabels(authorized.Exclusions),
+		ScopeExclusions: scopeExclusionLabels(authorized.Exclusions), ModuleVersions: make(map[string]string, len(moduleList)),
 	}
 	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
 	addressBudgets := resolvedAddressBudgets(selectedTargets, totalHosts, authorized.Policy.MaxHosts)
 	for _, module := range moduleList {
+		version := strings.TrimSpace(module.Version)
+		if version == "" {
+			version = "unknown"
+		}
+		plan.ModuleVersions[module.ID] = version
 		action, ok := actionForModule(module)
 		if !ok {
 			return Plan{}, fmt.Errorf("module %q has no supported permission type", module.ID)
@@ -166,7 +171,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 					return Plan{}, fmt.Errorf("scan plan exceeds the task limit of %d; reduce targets, ports, or modules", maxPlanTasks)
 				}
 				task := Task{
-					ModuleID: module.ID, ProfileID: profileID, Target: endpoint, Port: port, Action: action,
+					ModuleID: module.ID, ModuleVersion: version, ProfileID: profileID, Target: endpoint, Port: port, Action: action,
 					Category: category, Method: method,
 					Rate:        minInt(module.RateLimit, authorized.Policy.MaxRate),
 					Concurrency: authorized.Policy.MaxConcurrency, HostsRequested: totalHosts,
@@ -198,6 +203,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 					task.InitialStatus = report.ExecutionDeniedScope
 					task.InitialReason = err.Error()
 				}
+				task.Checks = plannedTaskChecks(task)
 				plan.Tasks = append(plan.Tasks, task)
 			}
 		}

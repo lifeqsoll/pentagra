@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 )
 
 func TestMarkdownIncludesRequiredSections(t *testing.T) {
@@ -25,6 +26,18 @@ func TestMarkdownIncludesRequiredSections(t *testing.T) {
 	}
 }
 
+func TestMarkdownOmitsUnknownEvidenceTimestamp(t *testing.T) {
+	input := sampleReport()
+	input.Evidence[0].CollectedAt = time.Time{}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	if strings.Contains(output.String(), "0001-01-01T00:00:00Z") {
+		t.Fatalf("Markdown rendered an unknown timestamp as year 0001: %s", output.String())
+	}
+}
+
 func TestMarkdownEscapesEvidence(t *testing.T) {
 	report := sampleReport()
 	report.Evidence[0].Content = `<script>alert(1)</script> **bold** password: hunter2`
@@ -38,6 +51,44 @@ func TestMarkdownEscapesEvidence(t *testing.T) {
 	}
 	if !strings.Contains(got, "&lt;script&gt;") || !strings.Contains(got, `\*\*bold\*\*`) {
 		t.Fatalf("Markdown report did not escape evidence: %q", got)
+	}
+}
+
+func TestMarkdownRedactsCookieAndSessionValuesFromEvidence(t *testing.T) {
+	input := sampleReport()
+	input.Evidence[0].Content = "Set-Cookie: sid=privatemarkdownsession; HttpOnly"
+	input.Evidence[0].Summary = "Synthetic response headers"
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, secret := range []string{"privatemarkdownsession"} {
+		if strings.Contains(output.String(), secret) {
+			t.Errorf("Markdown report leaked cookie/session value %q: %s", secret, output.String())
+		}
+	}
+	if !strings.Contains(output.String(), "Synthetic response headers") {
+		t.Fatalf("Markdown redaction discarded benign evidence summary: %s", output.String())
+	}
+}
+
+func TestMarkdownReplacesTerminalControlCharacters(t *testing.T) {
+	input := sampleReport()
+	input.Findings[0].Title = "unsafe\x1b[2J\u009b"
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	got := output.String()
+	for _, char := range got {
+		if unicode.IsControl(char) && char != '\n' {
+			t.Fatalf("Markdown output contains terminal control rune U+%04X: %q", char, got)
+		}
+	}
+	for _, expected := range []string{`unsafe\u001B\[2J\u009B`} {
+		if !strings.Contains(got, expected) {
+			t.Fatalf("Markdown did not show escaped terminal controls %q: %q", expected, got)
+		}
 	}
 }
 
@@ -64,6 +115,40 @@ func TestMarkdownShowsProvenanceRelationsAndModuleFailures(t *testing.T) {
 	}
 }
 
+func TestMarkdownLabelsSelfReportedServiceEvidence(t *testing.T) {
+	input := sampleReport()
+	input.Assets[0].Services[0].Name = "http"
+	input.Assets[0].Services[0].Version = "PHP 7.4.33"
+	input.Assets[0].Services[0].ID = "service-1"
+	input.Assets[0].Services[0].EvidenceIDs = []string{"evidence-1"}
+	input.Assets[0].Services[0].Confidence = 0
+	input.Assets[0].Services[0].ConfidenceClass = ConfidenceSelfReported
+	input.Assets[0].Services[0].ConfidenceRationale = "The banner may be spoofed."
+	input.Assets[0].Services[0].VerificationStatus = VerificationUnverified
+	input.Evidence[0].CollectorID = "nmap"
+	input.Evidence[0].SubjectID = "service-1"
+	input.Evidence[0].SourceType = EvidenceSourceSelfReported
+	input.Evidence[0].ObservationType = "service_banner"
+	input.Evidence[0].ObservedValue = "PHP 7.4.33"
+	input.Evidence[0].Interpretation = "service claims PHP 7.4.33"
+	input.Evidence[0].ConfidenceClass = ConfidenceSelfReported
+	input.Evidence[0].ConfidenceRationale = "The banner may be spoofed."
+	input.Evidence[0].VerificationStatus = VerificationUnverified
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	got := output.String()
+	for _, expected := range []string{"self\\-reported", "unverified", "service claims PHP 7\\.4\\.33", "may be spoofed"} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("Markdown omitted evidence assessment %q: %s", expected, got)
+		}
+	}
+	if strings.Contains(got, "95%") {
+		t.Fatalf("self-reported service banner was rendered as high numeric confidence: %s", got)
+	}
+}
+
 func TestEmptyReportContainsNoFabricatedFinding(t *testing.T) {
 	var output bytes.Buffer
 	report := Report{GeneratedAt: sampleReport().GeneratedAt}
@@ -75,6 +160,85 @@ func TestEmptyReportContainsNoFabricatedFinding(t *testing.T) {
 	}
 	if len(report.Findings) != 0 || strings.Contains(output.String(), "Finding-") {
 		t.Fatalf("empty report contains a fabricated finding: %#v", report.Findings)
+	}
+}
+
+func TestMarkdownShowsResumeCompatibilityWarning(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), Warnings: []string{"Saved task observations were not reused because the configuration changed."}}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	if !strings.Contains(output.String(), "Warnings:") || !strings.Contains(output.String(), "Saved task observations were not reused") {
+		t.Fatalf("Markdown omitted the checkpoint compatibility warning: %s", output.String())
+	}
+}
+
+func TestMarkdownShowsExternalProcessOutcomeAndParsingStatus(t *testing.T) {
+	input := sampleReport()
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-nmap", ModuleID: "network-service-audit", ToolID: "nmap", Status: ExecutionFailedTimeout,
+		Reason: "tool exceeded the configured timeout", Processes: []ProcessExecution{{
+			ToolID: "nmap", ToolVersion: "7.95", Status: ExecutionFailedTimeout, DurationMS: 1200,
+			TimedOut: true, OutputAvailable: true, ParsingStatus: "partial", TerminationReason: "tool exceeded the configured timeout",
+		}},
+	}}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{"nmap 7\\.95 failed\\_timeout", "parse partial", "output available", "tool exceeded the configured timeout"} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown omitted process field %q: %s", expected, output.String())
+		}
+	}
+}
+
+func TestMarkdownShowsCheckCoverageAndIncompleteOutcomes(t *testing.T) {
+	input := sampleReport()
+	finished := testTime()
+	started := finished.Add(-time.Second)
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "http-task-1", ModuleID: "http-analysis", Status: ExecutionCancelled, Reason: "scan cancelled after one response",
+		Checks: []CheckResult{
+			{ID: "http-head-root", Name: "HEAD /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, StartedAt: &started, FinishedAt: &finished, EvidenceIDs: []string{"evidence-1"}},
+			{ID: "http-head-metrics", Name: "HEAD /metrics", ModuleID: "http-analysis", Required: true, Status: CheckTimedOut, ErrorCode: "deadline_exceeded", ErrorMessage: "task deadline expired"},
+		},
+	}}
+	input.ExecutionStatus = ExecutionCancelled
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{"Execution outcome: **cancelled**", "Overall check coverage: **partial**", "1/2 required checks completed", "HEAD / (http\\-head\\-root)", "completed", "evidence\\-1", "HEAD /metrics (http\\-head\\-metrics)", "timed\\_out", "deadline\\_exceeded"} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown omitted check coverage field %q: %s", expected, output.String())
+		}
+	}
+}
+
+func TestMarkdownShowsReproducibilityAndToolUseStatus(t *testing.T) {
+	input := sampleReport()
+	started := testTime()
+	completed := started.Add(time.Second)
+	input.ToolVersions = map[string]string{"penta": "test-build", "nmap": "7.95", "module/network-service-audit": "0.1.0"}
+	input.Tools = []ToolSnapshot{{
+		ToolID: "nmap", DisplayName: "Nmap", DetectedVersion: "7.95", VersionDetectionStatus: VersionDetectionDetected,
+		Availability: ToolAvailabilityAvailable, UsageStatus: ToolUsageUsed,
+	}}
+	input.Reproducibility = Reproducibility{
+		EngagementID: "eng-test", AttemptNumber: 2, ScopeReference: "sha256:abc", ProfileReference: "network-service-audit",
+		ModuleVersions: map[string]string{"network-service-audit": "0.1.0"}, ConfigurationDigest: strings.Repeat("a", 64),
+		ExecutionStartedAt: &started, ExecutionCompletedAt: &completed,
+	}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{`nmap: 7\.95`, "Nmap", "usage used", `Engagement ID: eng\-test`, "Execution attempt: 2", "Scope reference: sha256:abc", "Execution started", "Configuration digest"} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown omitted reproducibility value %q: %s", expected, output.String())
+		}
 	}
 }
 

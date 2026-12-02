@@ -80,6 +80,8 @@ func (server *Server) routes() http.Handler {
 	mux.HandleFunc("GET /api/overview", server.auth(false, server.handleOverview))
 	mux.HandleFunc("GET /api/graph", server.auth(false, server.handleGraph))
 	mux.HandleFunc("GET /api/scans", server.auth(false, server.handleScans))
+	mux.HandleFunc("GET /api/scans/{id}/execution", server.auth(false, server.handleScanExecution))
+	mux.HandleFunc("GET /api/findings/{id}/history", server.auth(false, server.handleFindingHistory))
 	mux.HandleFunc("GET /api/timeline", server.auth(false, server.handleTimeline))
 	mux.HandleFunc("GET /api/evidence/{id}", server.auth(false, server.handleEvidence))
 	mux.HandleFunc("GET /api/notes", server.auth(false, server.handleNotes))
@@ -271,6 +273,19 @@ func (server *Server) handleEvidence(response http.ResponseWriter, request *http
 	}
 	if err != nil {
 		writeError(response, http.StatusBadRequest, "Evidence identifier is invalid")
+		return
+	}
+	writeJSON(response, http.StatusOK, result)
+}
+
+func (server *Server) handleFindingHistory(response http.ResponseWriter, request *http.Request) {
+	result, err := server.store.GetFindingHistoryByID(request.Context(), request.PathValue("id"))
+	if errors.Is(err, sql.ErrNoRows) {
+		writeError(response, http.StatusNotFound, "Finding history was not found")
+		return
+	}
+	if err != nil {
+		writeError(response, http.StatusBadRequest, "Finding identifier is invalid")
 		return
 	}
 	writeJSON(response, http.StatusOK, result)
@@ -480,6 +495,10 @@ func (server *Server) handleDeleteAttachment(response http.ResponseWriter, reque
 
 func (server *Server) handleExport(response http.ResponseWriter, request *http.Request) {
 	format := strings.ToLower(request.URL.Query().Get("format"))
+	if err := server.store.ValidateGraphIntegrity(request.Context()); err != nil {
+		writeError(response, http.StatusConflict, "Graph integrity validation failed; export was not created")
+		return
+	}
 	graph, err := server.store.GetDashboardGraph(request.Context(), storage.GraphQuery{Limit: 50000})
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "Unable to read graph for export")

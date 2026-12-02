@@ -163,7 +163,7 @@ func (adapter PanelAdapter) Run(ctx context.Context, task scanner.Task) scanner.
 			serviceID := stableID("proxyvpn-http-service", endpoint.Host, strconv.Itoa(port), "tcp")
 			service := report.Service{
 				ID: serviceID, Port: port, Protocol: "tcp", State: "open", Name: observation.Scheme + "-http",
-				Source: panelSource, Confidence: 0.99, EvidenceIDs: []string{responseID},
+				Source: panelSource, EvidenceIDs: []string{responseID},
 			}
 			appendPanelService(&result, hostID, endpoint, service, responseID)
 		}
@@ -177,6 +177,22 @@ func (adapter PanelAdapter) Run(ctx context.Context, task scanner.Task) scanner.
 		if len(candidateEvidence) == 0 {
 			continue
 		}
+		interpretation := "HTTP response header claims " + security.Redact(candidate.ProductName)
+		for index := range result.Evidence {
+			for _, evidenceID := range candidateEvidence {
+				if result.Evidence[index].ID != evidenceID || result.Evidence[index].Kind != "http_header" {
+					continue
+				}
+				result.Evidence[index].CollectorID = panelSource
+				result.Evidence[index].SourceType = report.EvidenceSourceSelfReported
+				result.Evidence[index].ObservationType = "http_header"
+				result.Evidence[index].ObservedValue = security.Redact(candidate.ProductName)
+				result.Evidence[index].Interpretation = interpretation
+				result.Evidence[index].ConfidenceClass = candidate.ConfidenceClass
+				result.Evidence[index].ConfidenceRationale = candidate.ConfidenceRationale
+				result.Evidence[index].VerificationStatus = candidate.VerificationStatus
+			}
+		}
 		candidateID := stableID("proxyvpn-panel-candidate", candidate.Target, candidate.ProductID)
 		limitations := make([]string, len(candidate.Limitations))
 		for index, limitation := range candidate.Limitations {
@@ -185,14 +201,17 @@ func (adapter PanelAdapter) Run(ctx context.Context, task scanner.Task) scanner.
 		result.Assets = append(result.Assets, report.Asset{
 			ID: candidateID, Type: "management_panel_candidate", Name: security.Redact(candidate.ProductName),
 			Description: "Low-confidence candidate based on a self-reported HTTP response header.",
-			Source:      panelSource, Confidence: candidate.Confidence / 100, EvidenceIDs: candidateEvidence,
-			Metadata: security.RedactMap(map[string]any{"product_id": candidate.ProductID, "method": candidate.Method, "limitations": limitations}),
+			Source:      panelSource, ConfidenceClass: candidate.ConfidenceClass,
+			ConfidenceRationale: candidate.ConfidenceRationale, VerificationStatus: candidate.VerificationStatus,
+			EvidenceIDs: candidateEvidence,
+			Metadata:    security.RedactMap(map[string]any{"product_id": candidate.ProductID, "method": candidate.Method, "limitations": limitations}),
 		})
 		serviceID := stableID("proxyvpn-http-service", endpoint.Host, strconv.Itoa(port), "tcp")
 		appendPanelRelation(&result, report.Relation{
 			ID:     stableID("proxyvpn-relation", serviceID, candidateID, string(report.RelationRuns), strings.Join(candidateEvidence, ",")),
 			FromID: serviceID, ToID: candidateID, Type: report.RelationRuns, Source: panelSource,
-			Confidence: candidate.Confidence / 100, EvidenceIDs: candidateEvidence,
+			ConfidenceClass: candidate.ConfidenceClass, ConfidenceRationale: candidate.ConfidenceRationale,
+			VerificationStatus: candidate.VerificationStatus, EvidenceIDs: candidateEvidence,
 		})
 	}
 	complete := 0
@@ -417,7 +436,7 @@ func appendPanelService(result *scanner.ModuleResult, hostID string, endpoint ta
 	if assetIndex == -1 {
 		result.Assets = append(result.Assets, report.Asset{
 			ID: hostID, Type: assetType, Name: endpoint.Host, Address: endpoint.Host,
-			Source: panelSource, Confidence: 0.99,
+			Source: panelSource,
 		})
 		assetIndex = len(result.Assets) - 1
 	}
@@ -436,8 +455,7 @@ func appendPanelService(result *scanner.ModuleResult, hostID string, endpoint ta
 	}
 	appendPanelRelation(result, report.Relation{
 		ID:     stableID("proxyvpn-relation", hostID, service.ID, string(report.RelationExposes), evidenceID),
-		FromID: hostID, ToID: service.ID, Type: report.RelationExposes, Source: panelSource,
-		Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+		FromID: hostID, ToID: service.ID, Type: report.RelationExposes, Source: panelSource, EvidenceIDs: []string{evidenceID},
 	})
 }
 

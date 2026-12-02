@@ -34,6 +34,14 @@ func TestLoadRejectsInvalidConcurrency(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsOversizedConfig(t *testing.T) {
+	path := writeConfig(t, strings.Repeat(" ", (1<<20)+1))
+	_, err := Load(path)
+	if err == nil || !strings.Contains(err.Error(), "exceeds the maximum config size") {
+		t.Fatalf("Load() error = %v, want maximum config size error", err)
+	}
+}
+
 func TestLoadRejectsPublicDashboardBind(t *testing.T) {
 	path := writeConfig(t, "dashboard:\n  bind: 0.0.0.0\n")
 	_, err := Load(path)

@@ -1,6 +1,8 @@
 import Graph from "graphology";
 import Sigma from "sigma";
+import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatProcessOutcome } from "./execution-details.mjs";
 import { resetGraphView } from "./graph-controls.mjs";
+import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 
@@ -97,7 +99,7 @@ async function loadOverview() {
     if (!data.recent_scans.length) addText(scans, "p", "No scans have been saved yet.", "muted");
     for (const scan of data.recent_scans) {
       const row = document.createElement("div"); row.className = "scan-row";
-      const detail = document.createElement("div"); addText(detail, "strong", scan.profile); addText(detail, "small", `${scan.targets.join(", ")} · ${new Date(scan.started_at).toLocaleString()}`); row.append(detail);
+      const detail = document.createElement("div"); addText(detail, "strong", scan.engagement || "Engagement unavailable"); addText(detail, "small", `${scan.profile} · ${scan.targets.join(", ")} · ${new Date(scan.started_at).toLocaleString()}`); row.append(detail);
       addText(row, "span", scan.status, `badge ${scan.status}`); scans.append(row);
     }
     const severity = $("#severity-summary"); severity.replaceChildren();
@@ -157,7 +159,7 @@ function showNodeDetails(id) {
   state.selected = id; if (state.renderer) state.renderer.refresh();
   const panel = $("#details"); panel.replaceChildren();
   addText(panel, "div", node.type, "detail-type"); addText(panel, "div", node.label, "detail-title");
-  const fields = [["Confidence", node.confidence == null ? "Not recorded" : `${Math.round(node.confidence * 100)}%`], ["Severity", node.severity], ["CVSS", node.cvss], ["Source tool", node.source_tool], ["First seen", node.first_seen], ["Last seen", node.last_seen]];
+  const fields = [["Severity", node.severity], ["CVSS", node.cvss], ["Source tool", node.source_tool], ["First seen", node.first_seen], ["Last seen", node.last_seen], ...confidenceDetails(node)];
   if (node.scan_id) fields.push(["Scan", node.scan_id]);
   for (const [key, value] of Object.entries(node.metadata || {})) fields.push([key.replaceAll("_", " "), Array.isArray(value) ? value.join(", ") : typeof value === "object" && value !== null ? JSON.stringify(value) : value]);
   const grid = document.createElement("div"); grid.className = "detail-grid";
@@ -183,7 +185,7 @@ function showEdgeDetails(id) {
   const edge = state.edges.find((item) => item.id === id); if (!edge) return;
   const source = state.nodes.find((node) => node.id === edge.source); const target = state.nodes.find((node) => node.id === edge.target);
   const panel = $("#details"); panel.replaceChildren(); addText(panel, "div", "RELATIONSHIP", "detail-type"); addText(panel, "div", edge.type, "detail-title");
-  const details = [["From", source ? `${source.type}: ${source.label}` : edge.source], ["To", target ? `${target.type}: ${target.label}` : edge.target], ["Confidence", edge.confidence == null ? "Not recorded" : `${Math.round(edge.confidence * 100)}%`], ["Provenance", edge.metadata?.source || "Recorded graph relation"]];
+  const details = [["From", source ? `${source.type}: ${source.label}` : edge.source], ["To", target ? `${target.type}: ${target.label}` : edge.target], ["Provenance", edge.metadata?.source || "Recorded graph relation"], ...confidenceDetails(edge)];
   for (const [label, value] of details) { const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field); }
   if (edge.evidence_id) { const button = addText(panel, "button", "Open linked evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(edge.evidence_id, panel)); }
 }
@@ -192,7 +194,8 @@ async function openEvidence(id, panel = $("#details")) {
   try {
     const evidence = await api(`/api/evidence/${encodeURIComponent(id)}`); panel.replaceChildren();
     addText(panel, "div", "COLLECTED EVIDENCE", "detail-type"); addText(panel, "div", evidence.kind, "detail-title");
-    for (const [label, value] of [["Source", evidence.source_tool], ["Collected", new Date(evidence.created_at).toLocaleString()], ["SHA-256", evidence.sha256]]) {
+    const details = evidenceDetails({ ...evidence, created_at: evidence.created_at ? new Date(evidence.created_at).toLocaleString() : "" });
+    for (const [label, value] of details) {
       if (!value) continue; const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field);
     }
     const pre = addText(panel, "pre", evidence.content || "No inline content was stored.", "evidence-content"); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.fontSize = "10px"; pre.style.color = "#bfccd8";
@@ -271,9 +274,65 @@ async function loadScans() {
     const data = await api("/api/scans?limit=100"); const target = $("#scans-list"); target.replaceChildren();
     if (!data.length) { addText(target, "p", "No saved audit sessions.", "muted"); return; }
     const table = document.createElement("table"); const head = document.createElement("thead"); const row = document.createElement("tr");
-    for (const title of ["Profile", "Targets", "Preset", "Status", "Started", "Completed"]) addText(row, "th", title);
+    for (const title of ["Engagement", "Profile", "Targets", "Preset", "Status", "Started", "Completed", "Execution"]) addText(row, "th", title);
     head.append(row); table.append(head); const body = document.createElement("tbody");
-    for (const scan of data) { const tr = document.createElement("tr"); for (const value of [scan.profile, scan.targets.join(", "), scan.preset || "—", scan.status, new Date(scan.started_at).toLocaleString(), scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "—"]) addText(tr, "td", value); body.append(tr); }
+    for (const scan of data) {
+      const tr = document.createElement("tr");
+      for (const value of [scan.engagement || "Engagement unavailable", scan.profile, scan.targets.join(", "), scan.preset || "—", scan.status, new Date(scan.started_at).toLocaleString(), scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "—"]) addText(tr, "td", value);
+      const action = document.createElement("td"); const button = addText(action, "button", "View execution", "button quiet"); button.type = "button"; button.setAttribute("aria-expanded", "false"); tr.append(action); body.append(tr);
+      const detailRow = document.createElement("tr"); detailRow.hidden = true; const detailCell = document.createElement("td"); detailCell.colSpan = 8;
+      const panel = document.createElement("div"); panel.className = "panel"; detailCell.append(panel); detailRow.append(detailCell); body.append(detailRow);
+      button.addEventListener("click", async () => {
+        const expanded = button.getAttribute("aria-expanded") === "true";
+        button.setAttribute("aria-expanded", String(!expanded)); detailRow.hidden = expanded;
+        button.textContent = expanded ? "View execution" : "Hide execution";
+        if (expanded || panel.dataset.loaded === "true") return;
+        panel.dataset.loaded = "true"; panel.replaceChildren(); addText(panel, "p", "Loading execution details…", "muted");
+        try {
+          const details = await api(`/api/scans/${encodeURIComponent(scan.id)}/execution`); panel.replaceChildren();
+          addText(panel, "p", `Execution outcome: ${details.execution_status || "unknown"}`, "muted");
+          addText(panel, "p", formatCoverageSummary(details.coverage), "muted");
+          if (details.warnings?.length) {
+            addText(panel, "h4", "Warnings", "eyebrow");
+            const warnings = document.createElement("ul");
+            for (const warning of details.warnings) addText(warnings, "li", warning);
+            panel.append(warnings);
+          }
+          if (details.attempts?.length) {
+            addText(panel, "h4", "Execution attempts", "eyebrow");
+            const attempts = document.createElement("ul");
+            for (const attempt of details.attempts) addText(attempts, "li", formatAttemptOutcome(attempt));
+            panel.append(attempts);
+          }
+          if (!details.module_executions?.length) addText(panel, "p", "No module execution details were saved for this report.", "muted");
+          for (const module of details.module_executions || []) {
+            const section = document.createElement("details"); section.className = "execution-module";
+            const summary = addText(section, "summary", `${module.module_id} · ${module.status}${module.reason ? ` · ${module.reason}` : ""}`);
+            if (module.coverage) summary.textContent += ` · ${module.coverage.state} coverage`;
+            if (module.failure) addText(section, "p", formatExecutionFailure(module.failure), "muted");
+            if (module.processes?.length) {
+              addText(section, "h4", "Processes", "eyebrow");
+              const processes = document.createElement("ul");
+              for (const process of module.processes) addText(processes, "li", formatProcessOutcome(process));
+              section.append(processes);
+            }
+            if (module.checks?.length) {
+              addText(section, "h4", "Checks", "eyebrow");
+              const checks = document.createElement("ul");
+              for (const check of module.checks) {
+                const item = document.createElement("li"); addText(item, "span", formatCheckOutcome(check));
+                if (check.evidence_ids?.length) addText(item, "small", `${check.evidence_ids.length} linked evidence item${check.evidence_ids.length === 1 ? "" : "s"}`);
+                if (check.finished_at) addText(item, "small", `Finished ${new Date(check.finished_at).toLocaleString()}`);
+                if (check.configured_budget_ms) addText(item, "small", `Budget ${check.configured_budget_ms} ms`);
+                checks.append(item);
+              }
+              section.append(checks);
+            }
+            panel.append(section);
+          }
+        } catch (error) { panel.dataset.loaded = "false"; panel.replaceChildren(); addText(panel, "p", error.message, "muted"); }
+      });
+    }
     table.append(body); target.append(table);
   } catch (error) { toast(error.message, true); }
 }
@@ -285,7 +344,7 @@ async function loadTimeline() {
     for (const event of data) {
       const row = document.createElement("article"); row.className = `timeline-event ${event.event_type}`;
       addText(row, "strong", `${event.event_type.replaceAll("_", " ")} · ${event.label}`);
-      addText(row, "small", `${new Date(event.timestamp).toLocaleString()} · ${event.entity_type}${event.scan_id ? ` · ${event.scan_id}` : ""}`);
+      addText(row, "small", `${event.timestamp ? new Date(event.timestamp).toLocaleString() : "Time unknown"} · ${event.entity_type}${event.scan_id ? ` · ${event.scan_id}` : ""}`);
       if (event.details) addText(row, "p", event.details);
       target.append(row);
     }
@@ -297,8 +356,48 @@ async function loadFindings() {
     const data = await api("/api/graph?types=finding&limit=50000"); const search = $("#finding-search").value.trim().toLowerCase(); const severity = $("#severity-filter").value; const target = $("#findings-list"); target.replaceChildren();
     const items = data.nodes.filter((node) => (!severity || node.severity === severity) && (!search || `${node.label} ${node.metadata?.rationale || ""}`.toLowerCase().includes(search)));
     if (!items.length) addText(target, "p", "No matching findings were recorded.", "muted");
-    for (const finding of items) { const card = document.createElement("article"); card.className = `finding-card ${finding.severity}`; addText(card, "span", finding.severity || "unrated", "badge"); addText(card, "h3", finding.label); addText(card, "p", finding.metadata?.rationale || finding.metadata?.description || "The finding has no additional rationale stored."); if (finding.source_tool) addText(card, "small", `Source: ${finding.source_tool}`, "muted"); const ids = finding.metadata?.evidence_ids || []; for (const id of ids) { const button = addText(card, "button", "Open evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(id, card)); } target.append(card); }
+    for (const finding of items) {
+      const card = document.createElement("article"); card.className = `finding-card ${finding.severity}`;
+      addText(card, "span", finding.severity || "unrated", "badge"); addText(card, "h3", finding.label);
+      addText(card, "p", finding.metadata?.rationale || finding.metadata?.description || "The finding has no additional rationale stored.");
+      if (finding.source_tool) addText(card, "small", `Source: ${finding.source_tool}`, "muted");
+      for (const [label, value] of findingDetails(finding)) addText(card, "small", `${label}: ${value}`, "muted");
+      const ids = [...(finding.metadata?.evidence_ids || []), ...(finding.metadata?.lifecycle_evidence_ids || [])];
+      for (const id of new Set(ids)) { const button = addText(card, "button", "Open evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(id, card)); }
+      const canonicalID = finding.metadata?.canonical_id;
+      if (canonicalID) {
+        const history = document.createElement("details"); history.className = "finding-history";
+        addText(history, "summary", "Finding history");
+        history.addEventListener("toggle", async () => {
+          if (!history.open || history.dataset.loaded === "true") return;
+          history.dataset.loaded = "true"; addText(history, "p", "Loading finding history…", "muted");
+          try {
+            const saved = await api(`/api/findings/${encodeURIComponent(canonicalID)}/history`);
+            renderFindingHistory(history, saved);
+          } catch (error) { history.dataset.loaded = "false"; history.replaceChildren(); addText(history, "summary", "Finding history"); addText(history, "p", error.message, "muted"); }
+        });
+        card.append(history);
+      } else addText(card, "small", "Longitudinal history is unavailable for this legacy finding.", "muted");
+      target.append(card);
+    }
   } catch (error) { toast(error.message, true); }
+}
+
+function renderFindingHistory(target, history) {
+  target.replaceChildren(); addText(target, "summary", "Finding history");
+  addText(target, "p", `Lifecycle: ${history.status || "unknown"} · First seen: ${history.first_seen || "unknown"} · Last seen: ${history.last_seen || "unknown"}`, "muted");
+  if (!history.events?.length) { addText(target, "p", "No saved observation history.", "muted"); return; }
+  for (const event of history.events) {
+    const article = document.createElement("article"); article.className = "history-event";
+    addText(article, "h4", `${event.status || "unknown"} · ${event.observed_at || event.scan_id}`);
+    if (event.scan_id) addText(article, "small", `Scan: ${event.scan_id}`, "muted");
+    const snapshot = event.snapshot || {};
+    if (snapshot.description || snapshot.rationale) addText(article, "p", snapshot.description || snapshot.rationale);
+    if (snapshot.severity) addText(article, "small", `Severity: ${snapshot.severity}`, "muted");
+    if (snapshot.remediation) addText(article, "p", `Remediation: ${snapshot.remediation}`);
+    for (const id of event.evidence_ids || []) { const button = addText(article, "button", "Open evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(id, article)); }
+    target.append(article);
+  }
 }
 
 async function loadEvidence() {

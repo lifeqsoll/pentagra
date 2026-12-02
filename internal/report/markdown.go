@@ -5,6 +5,7 @@ import (
 	"io"
 	"sort"
 	"strings"
+	"time"
 
 	"penta/internal/security"
 )
@@ -20,6 +21,9 @@ var requiredSections = []string{
 func WriteMarkdown(w io.Writer, report Report) error {
 	if w == nil {
 		return fmt.Errorf("Markdown report writer must not be nil")
+	}
+	if err := report.validate(); err != nil {
+		return fmt.Errorf("invalid report: %w", err)
 	}
 	safe := sanitize(report)
 	if err := safe.validate(); err != nil {
@@ -74,13 +78,21 @@ func WriteMarkdown(w io.Writer, report Report) error {
 		case "Retest Results":
 			writeRetest(&out, safe.RetestResults)
 		case "Tool Versions":
-			writeToolVersions(&out, safe.ToolVersions)
+			writeToolVersions(&out, safe.ToolVersions, safe.Tools, safe.Reproducibility)
 		case "Module Execution":
+			if safe.ExecutionStatus != "" {
+				fmt.Fprintf(&out, "Execution outcome: **%s**\n\n", escapeMarkdown(string(safe.ExecutionStatus)))
+			}
 			writeModuleExecutions(&out, safe.ModuleExecutions)
 		case "Relationships":
 			writeRelations(&out, safe.Relations)
 		case "Appendix":
 			writeListOrEmpty(&out, safe.Appendix, "No appendix items recorded.")
+			if len(safe.Warnings) > 0 {
+				out.WriteString("\nWarnings:\n")
+				writeList(&out, safe.Warnings)
+				out.WriteString("\n")
+			}
 		}
 	}
 	if _, err := io.WriteString(w, out.String()); err != nil {
@@ -127,9 +139,19 @@ func writeAssets(out *strings.Builder, assets []Asset) {
 			if service.Version != "" {
 				parts = append(parts, service.Version)
 			}
+			assessment := confidenceDisplay(service.ConfidenceClass)
+			if assessment != "unknown" {
+				parts = append(parts, "confidence="+assessment)
+			}
+			if service.VerificationStatus != "" {
+				parts = append(parts, "verification="+string(service.VerificationStatus))
+			}
+			if service.ConfidenceRationale != "" {
+				parts = append(parts, service.ConfidenceRationale)
+			}
 			services = append(services, strings.Join(parts, " "))
 		}
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(asset.Type), escapeMarkdown(asset.Name), escapeMarkdown(asset.Address), escapeMarkdown(strings.Join(services, ", ")), escapeMarkdown(asset.Source), confidenceText(asset.Confidence), escapeMarkdown(strings.Join(asset.EvidenceIDs, ", ")))
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(asset.Type), escapeMarkdown(asset.Name), escapeMarkdown(asset.Address), escapeMarkdown(strings.Join(services, ", ")), escapeMarkdown(asset.Source), escapeMarkdown(confidenceDisplay(asset.ConfidenceClass)), escapeMarkdown(strings.Join(asset.EvidenceIDs, ", ")))
 	}
 	out.WriteString("\n")
 }
@@ -139,9 +161,9 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 		out.WriteString("No findings recorded.\n\n")
 		return
 	}
-	out.WriteString("| ID | Title | Severity | Affected asset | Status |\n|---|---|---|---|---|\n")
+	out.WriteString("| ID | Title | Severity | Classification | Affected asset | Lifecycle |\n|---|---|---|---|---|---|\n")
 	for _, finding := range findings {
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(finding.Severity), escapeMarkdown(finding.Asset), escapeMarkdown(finding.Status))
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(finding.Severity), escapeMarkdown(string(finding.Classification)), escapeMarkdown(finding.Asset), escapeMarkdown(finding.Status))
 	}
 	out.WriteString("\n")
 	for _, finding := range findings {
@@ -154,6 +176,21 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 		}
 		if finding.SourceTool != "" {
 			fmt.Fprintf(out, "Source: %s\n\n", escapeMarkdown(finding.SourceTool))
+		}
+		if finding.ConfidenceClass != "" || finding.Confidence != 0 {
+			fmt.Fprintf(out, "Confidence: %s\n\n", escapeMarkdown(confidenceDisplay(finding.ConfidenceClass)))
+		}
+		if finding.VerificationStatus != "" {
+			fmt.Fprintf(out, "Verification status: %s\n\n", escapeMarkdown(string(finding.VerificationStatus)))
+		}
+		if finding.LifecycleRationale != "" {
+			fmt.Fprintf(out, "Lifecycle rationale: %s\n\n", escapeMarkdown(finding.LifecycleRationale))
+		}
+		if len(finding.LifecycleEvidenceIDs) > 0 {
+			fmt.Fprintf(out, "Lifecycle evidence IDs: %s\n\n", escapeMarkdown(strings.Join(finding.LifecycleEvidenceIDs, ", ")))
+		}
+		if finding.ConfidenceRationale != "" {
+			fmt.Fprintf(out, "Confidence rationale: %s\n\n", escapeMarkdown(finding.ConfidenceRationale))
 		}
 		evidenceIDs := append([]string(nil), finding.EvidenceIDs...)
 		if finding.EvidenceID != "" {
@@ -176,17 +213,87 @@ func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 		out.WriteString("No module execution statuses recorded.\n\n")
 		return
 	}
-	out.WriteString("| Module | Tool | Status | Exit | Duration | Reason |\n|---|---|---|---:|---:|---|\n")
+	if summary := AggregateCoverage(executions); summary != nil {
+		fmt.Fprintf(out, "Overall check coverage: **%s** — %d/%d required checks completed; %d failed, %d timed out, %d cancelled, %d skipped, %d not supported, %d pending; %d evidence records referenced.\n\n",
+			escapeMarkdown(string(summary.State)), summary.CompletedRequiredChecks, summary.RequiredChecks,
+			summary.FailedChecks, summary.TimedOutChecks, summary.CancelledChecks, summary.SkippedChecks,
+			summary.NotSupportedChecks, summary.PendingChecks, summary.EvidenceCount)
+	}
+	out.WriteString("| Module | Tool | Status | Exit | Duration | External processes | Reason |\n|---|---|---|---:|---:|---|---|\n")
 	for _, execution := range executions {
 		exitCode := ""
 		if execution.ExitCode != nil {
 			exitCode = fmt.Sprint(*execution.ExitCode)
 		}
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %d ms | %s |\n",
+		reason := execution.Reason
+		if execution.Failure != nil {
+			failure := fmt.Sprintf("%s (%s): %s; retryable=%t", execution.Failure.Code, execution.Failure.Component, execution.Failure.Message, execution.Failure.Retryable)
+			if reason == "" {
+				reason = failure
+			} else {
+				reason += " [" + failure + "]"
+			}
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %d ms | %s | %s |\n",
 			escapeMarkdown(execution.ModuleID), escapeMarkdown(execution.ToolID), escapeMarkdown(string(execution.Status)),
-			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(execution.Reason))
+			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(processExecutionsText(execution.Processes)), escapeMarkdown(reason))
 	}
 	out.WriteString("\n")
+	for _, execution := range executions {
+		if len(execution.Checks) == 0 {
+			continue
+		}
+		if execution.Coverage != nil {
+			fmt.Fprintf(out, "### %s checks — %s, %d/%d required completed\n\n",
+				escapeMarkdown(execution.ModuleID), escapeMarkdown(string(execution.Coverage.State)), execution.Coverage.CompletedRequiredChecks, execution.Coverage.RequiredChecks)
+		}
+		out.WriteString("| Check | Status | Required | Evidence | Error / skip reason |\n|---|---|---:|---|---|\n")
+		for _, check := range execution.Checks {
+			reason := strings.TrimSpace(check.ErrorMessage)
+			if reason == "" {
+				reason = check.SkipReason
+			}
+			if check.ErrorCode != "" {
+				reason = check.ErrorCode + ": " + reason
+			}
+			fmt.Fprintf(out, "| %s (%s) | %s | %t | %s | %s |\n", escapeMarkdown(check.Name), escapeMarkdown(check.ID), escapeMarkdown(string(check.Status)), check.Required,
+				escapeMarkdown(strings.Join(check.EvidenceIDs, ", ")), escapeMarkdown(reason))
+		}
+		out.WriteString("\n")
+	}
+}
+
+func processExecutionsText(executions []ProcessExecution) string {
+	if len(executions) == 0 {
+		return "not recorded"
+	}
+	items := make([]string, 0, len(executions))
+	for _, execution := range executions {
+		label := execution.ToolID
+		if execution.ToolVersion != "" {
+			label += " " + execution.ToolVersion
+		}
+		label += " " + string(execution.Status)
+		if execution.ParsingStatus != "" {
+			label += "; parse " + execution.ParsingStatus
+		}
+		label += fmt.Sprintf("; %d ms", execution.DurationMS)
+		if execution.TimedOut {
+			label += "; timeout"
+		} else if execution.Cancelled {
+			label += "; cancelled"
+		}
+		if execution.OutputTruncated {
+			label += "; output truncated"
+		} else if execution.OutputAvailable {
+			label += "; output available"
+		}
+		if execution.TerminationReason != "" {
+			label += "; " + execution.TerminationReason
+		}
+		items = append(items, label)
+	}
+	return strings.Join(items, "; ")
 }
 
 func writeRelations(out *strings.Builder, relations []Relation) {
@@ -198,16 +305,16 @@ func writeRelations(out *strings.Builder, relations []Relation) {
 	for _, relation := range relations {
 		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
 			escapeMarkdown(relation.ID), escapeMarkdown(relation.FromID), escapeMarkdown(string(relation.Type)), escapeMarkdown(relation.ToID),
-			escapeMarkdown(relation.Source), confidenceText(relation.Confidence), escapeMarkdown(strings.Join(relation.EvidenceIDs, ", ")))
+			escapeMarkdown(relation.Source), escapeMarkdown(confidenceDisplay(relation.ConfidenceClass)), escapeMarkdown(strings.Join(relation.EvidenceIDs, ", ")))
 	}
 	out.WriteString("\n")
 }
 
-func confidenceText(confidence float64) string {
-	if confidence == 0 {
-		return "unknown"
+func confidenceDisplay(class ConfidenceClass) string {
+	if class == "" {
+		return string(ConfidenceUnknown)
 	}
-	return fmt.Sprintf("%.0f%%", confidence*100)
+	return string(class)
 }
 
 func uniqueStrings(values []string) []string {
@@ -268,6 +375,34 @@ func writeEvidence(out *strings.Builder, evidence []Evidence) {
 		if item.Content != "" {
 			fmt.Fprintf(out, " — %s", escapeMarkdown(item.Content))
 		}
+		provenance := make([]string, 0, 8)
+		if item.CollectorID != "" {
+			provenance = append(provenance, "collector="+item.CollectorID)
+		}
+		if item.SourceType != "" {
+			provenance = append(provenance, "source="+item.SourceType)
+		}
+		if item.ObservationType != "" {
+			provenance = append(provenance, "observation="+item.ObservationType)
+		}
+		if item.ObservedValue != "" {
+			provenance = append(provenance, "observed="+item.ObservedValue)
+		}
+		if item.Interpretation != "" {
+			provenance = append(provenance, "interpretation="+item.Interpretation)
+		}
+		if item.ConfidenceClass != "" {
+			provenance = append(provenance, "confidence="+string(item.ConfidenceClass))
+		}
+		if item.VerificationStatus != "" {
+			provenance = append(provenance, "verification="+string(item.VerificationStatus))
+		}
+		if item.ConfidenceRationale != "" {
+			provenance = append(provenance, "rationale="+item.ConfidenceRationale)
+		}
+		if len(provenance) > 0 {
+			fmt.Fprintf(out, " — %s", escapeMarkdown(strings.Join(provenance, "; ")))
+		}
 		out.WriteString("\n")
 	}
 	out.WriteString("\n")
@@ -306,20 +441,66 @@ func writeRetest(out *strings.Builder, results []RetestResult) {
 	out.WriteString("\n")
 }
 
-func writeToolVersions(out *strings.Builder, versions map[string]string) {
+func writeToolVersions(out *strings.Builder, versions map[string]string, tools []ToolSnapshot, reproducibility Reproducibility) {
 	if len(versions) == 0 {
 		out.WriteString("No tool versions recorded.\n\n")
-		return
+	} else {
+		versionIDs := make([]string, 0, len(versions))
+		for name := range versions {
+			versionIDs = append(versionIDs, name)
+		}
+		sort.Strings(versionIDs)
+		for _, name := range versionIDs {
+			fmt.Fprintf(out, "- %s: %s\n", escapeMarkdown(name), escapeMarkdown(versions[name]))
+		}
+		out.WriteString("\n")
 	}
-	tools := make([]string, 0, len(versions))
-	for name := range versions {
-		tools = append(tools, name)
+	if len(tools) > 0 {
+		out.WriteString("Tool availability and actual use:\n")
+		for _, tool := range tools {
+			fmt.Fprintf(out, "- %s (%s): version %s; detection %s; availability %s; usage %s", escapeMarkdown(tool.ToolID), escapeMarkdown(tool.DisplayName), escapeMarkdown(tool.DetectedVersion), escapeMarkdown(tool.VersionDetectionStatus), escapeMarkdown(tool.Availability), escapeMarkdown(tool.UsageStatus))
+			if tool.DetectionError != "" {
+				fmt.Fprintf(out, "; detection issue: %s", escapeMarkdown(tool.DetectionError))
+			}
+			out.WriteString("\n")
+		}
+		out.WriteString("\n")
 	}
-	sort.Strings(tools)
-	for _, name := range tools {
-		fmt.Fprintf(out, "- %s: %s\n", escapeMarkdown(name), escapeMarkdown(versions[name]))
+	if reproducibility.EngagementID != "" || reproducibility.AttemptNumber > 0 || reproducibility.ScopeReference != "" || reproducibility.ProfileReference != "" || reproducibility.ConfigurationDigest != "" || len(reproducibility.ModuleVersions) > 0 || reproducibility.ExecutionStartedAt != nil || reproducibility.ExecutionCompletedAt != nil {
+		out.WriteString("Reproducibility metadata:\n")
+		writeMetadataValue(out, "Engagement ID", reproducibility.EngagementID)
+		if reproducibility.AttemptNumber > 0 {
+			writeMetadataValue(out, "Execution attempt", fmt.Sprint(reproducibility.AttemptNumber))
+		}
+		writeMetadataValue(out, "Scope reference", reproducibility.ScopeReference)
+		writeMetadataValue(out, "Profile reference", reproducibility.ProfileReference)
+		writeMetadataValue(out, "Configuration digest", reproducibility.ConfigurationDigest)
+		writeMetadataValue(out, "Execution started", formatOptionalTime(reproducibility.ExecutionStartedAt))
+		writeMetadataValue(out, "Execution completed", formatOptionalTime(reproducibility.ExecutionCompletedAt))
+		moduleIDs := make([]string, 0, len(reproducibility.ModuleVersions))
+		for id := range reproducibility.ModuleVersions {
+			moduleIDs = append(moduleIDs, id)
+		}
+		sort.Strings(moduleIDs)
+		for _, id := range moduleIDs {
+			fmt.Fprintf(out, "- Module %s: %s\n", escapeMarkdown(id), escapeMarkdown(reproducibility.ModuleVersions[id]))
+		}
+		out.WriteString("\n")
 	}
-	out.WriteString("\n")
+}
+
+func writeMetadataValue(out *strings.Builder, label, value string) {
+	if value == "" {
+		value = "unknown"
+	}
+	fmt.Fprintf(out, "- %s: %s\n", escapeMarkdown(label), escapeMarkdown(value))
+}
+
+func formatOptionalTime(value *time.Time) string {
+	if value == nil {
+		return "unknown"
+	}
+	return value.UTC().Format("2006-01-02T15:04:05Z07:00")
 }
 
 func writeListOrEmpty(out *strings.Builder, values []string, empty string) {
@@ -361,7 +542,7 @@ func escapeMarkdown(value string) string {
 			out.WriteByte('\\')
 			out.WriteRune(char)
 		default:
-			out.WriteRune(char)
+			out.WriteString(security.EscapeTerminalControls(string(char)))
 		}
 	}
 	return out.String()

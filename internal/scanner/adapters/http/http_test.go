@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
@@ -254,8 +255,12 @@ esac
 			resolver := staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}
 			runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
 			result := (Adapter{Runner: runner, Resolver: resolver}).Run(context.Background(), task)
-			if result.Status != report.ExecutionCompleted {
-				t.Fatalf("HTTP adapter status=%s reason=%q", result.Status, result.Reason)
+			if result.Status != report.ExecutionPartial {
+				t.Fatalf("HTTP adapter status=%s, want partial because fixture only returns one required path; reason=%q", result.Status, result.Reason)
+			}
+			coverage := report.SummarizeCoverage(result.Checks)
+			if coverage.State != report.CoveragePartial || coverage.CompletedRequiredChecks != 1 {
+				t.Fatalf("HTTP check coverage=%#v, want one completed required check and partial coverage", coverage)
 			}
 			invocations, err := os.ReadFile(tracePath)
 			if err != nil {
@@ -310,6 +315,187 @@ esac
 	}
 	if len(result.Evidence) == 0 {
 		t.Fatalf("successful HEAD evidence was lost after GET failure: %#v", result)
+	}
+}
+
+func TestHTTPAdapterReportsPerCheckCoverageAndUnknownPaths(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := `#!/bin/sh
+printf '%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200}'
+`
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(context.Background(), task)
+	if result.Status != report.ExecutionPartial {
+		t.Fatalf("missing fixed-path results were reported as complete: %#v", result)
+	}
+	coverage := report.SummarizeCoverage(result.Checks)
+	if coverage.State != report.CoveragePartial || coverage.RequiredChecks != len(fixedPaths) || coverage.CompletedRequiredChecks != 1 {
+		t.Fatalf("coverage summary = %#v; checks=%#v", coverage, result.Checks)
+	}
+	statuses := make(map[string]report.CheckStatus, len(result.Checks))
+	for _, check := range result.Checks {
+		statuses[check.ID] = check.Status
+	}
+	if statuses[httpPathCheckID("HEAD", "/")] != report.CheckCompleted || statuses[httpPathCheckID("HEAD", "/metrics")] != report.CheckFailed {
+		t.Fatalf("observed and missing paths have wrong statuses: %#v", statuses)
+	}
+	if statuses["http-options-cors"] != report.CheckSkipped || statuses[checkIDForPath("GET", "/metrics")] != report.CheckSkipped {
+		t.Fatalf("out-of-scope optional methods should be explicitly skipped: %#v", statuses)
+	}
+}
+
+func TestHTTPAdapterFullCoverageRequiresStructuredResultForEveryFixedPath(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n")
+	for _, path := range fixedPaths {
+		line, err := json.Marshal(map[string]any{
+			"url": "https://example.org" + path, "host": "example.org", "scheme": "https", "port": "443",
+			"path": path, "method": "HEAD", "status_code": 200,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&script, "printf '%%s\\n' '%s'\n", line)
+	}
+	if err := os.WriteFile(toolPath, []byte(script.String()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(context.Background(), task)
+	coverage := report.SummarizeCoverage(result.Checks)
+	if result.Status != report.ExecutionCompleted || coverage.State != report.CoverageFull || coverage.CompletedRequiredChecks != len(fixedPaths) {
+		t.Fatalf("complete fixture did not satisfy required checks: status=%s reason=%q coverage=%#v checks=%#v", result.Status, result.Reason, coverage, result.Checks)
+	}
+}
+
+func TestHTTPAdapterRejectsZeroBudgetBeforeResolutionOrProcessStart(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	if err := os.WriteFile(toolPath, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", tracePath)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &countingHTTPResolver{}
+	task := httpTask()
+	task.Timeout = 0
+	result := (Adapter{
+		Runner: &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}, Resolver: resolver,
+	}).Run(context.Background(), task)
+	if result.Status != report.ExecutionFailedStart || !strings.Contains(result.Reason, "positive configured execution budget") || resolver.calls != 0 {
+		t.Fatalf("zero budget did not fail before resolution: status=%s reason=%q resolver calls=%d", result.Status, result.Reason, resolver.calls)
+	}
+	if _, err := os.Stat(tracePath); !os.IsNotExist(err) {
+		t.Fatalf("zero budget launched the external process; trace stat error=%v", err)
+	}
+	for _, check := range result.Checks {
+		if check.Status != report.CheckFailed || check.ErrorCode != "invalid_configuration" {
+			t.Fatalf("zero-budget check is not explicitly failed: %#v", check)
+		}
+	}
+}
+
+func TestHTTPAdapterDoesNotStartFollowupsAfterCancellation(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	readyPath := filepath.Join(t.TempDir(), "root-response-ready")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := fmt.Sprintf(`#!/bin/sh
+printf '%%s\n' "$*" >> %q
+printf '%%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":302,"location":"/next"}'
+printf ready > %q
+sleep 2
+`, tracePath, readyPath)
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.Timeout = 4 * time.Second
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	task.AuthorizedScope.Policy.AllowedMethods = append(task.AuthorizedScope.Policy.AllowedMethods, "OPTIONS", "GET")
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	finished := make(chan scanner.ModuleResult, 1)
+	go func() {
+		finished <- (Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}).Run(ctx, task)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if _, err := os.Stat(readyPath); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fixture did not emit the root response")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	var result scanner.ModuleResult
+	select {
+	case result = <-finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTP adapter did not stop after cancellation")
+	}
+	invocations, err := os.ReadFile(tracePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(invocations), "-x HEAD") != 1 || strings.Contains(string(invocations), "-x OPTIONS") || strings.Contains(string(invocations), "-x GET") {
+		t.Fatalf("HTTP adapter started a follow-up process after cancellation: %q", invocations)
+	}
+	if result.Status != report.ExecutionCancelled || len(result.Evidence) != 1 || len(result.Checks) == 0 {
+		t.Fatalf("cancelled execution did not retain its completed response and state: %#v", result)
+	}
+	coverage := report.SummarizeCoverage(result.Checks)
+	if coverage.CompletedRequiredChecks != 1 || coverage.CancelledChecks == 0 || coverage.PendingChecks != 0 || coverage.State != report.CoveragePartial {
+		t.Fatalf("cancelled HTTP checks were not finalized: %#v", coverage)
+	}
+}
+
+type countingHTTPResolver struct{ calls int }
+
+func (resolver *countingHTTPResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	resolver.calls++
+	return nil, fmt.Errorf("resolver should not be called")
+}
+
+func TestHTTPAdapterPreservesPartialResultsWhenSchedulerTimesOut(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	script := `#!/bin/sh
+printf '%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"https","port":"443","path":"/","method":"HEAD","status_code":200,"header":{"Strict-Transport-Security":"max-age=31536000"}}'
+sleep 2
+`
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.ID = "http-partial-timeout"
+	task.Timeout = 250 * time.Millisecond
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	adapter := Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	plan := scanner.Plan{MaxRate: task.Rate, MaxConcurrency: 1, Tasks: []scanner.Task{task}}
+	result := (scanner.Scheduler{}).Run(context.Background(), plan, map[string]scanner.Adapter{"http-analysis": adapter}, scanner.SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionFailedTimeout {
+		t.Fatalf("task result = %#v, want one timed out task", result.Tasks)
+	}
+	if len(result.Tasks[0].Evidence) != 1 || result.Tasks[0].Evidence[0].Kind != "http_response_metadata" {
+		t.Fatalf("completed HEAD evidence was discarded after the later timeout: %#v", result.Tasks[0])
+	}
+	if len(result.Tasks[0].ProcessExecutions) != 1 || result.Tasks[0].ProcessExecutions[0].ToolVersion != "fixture-1.0" ||
+		result.Tasks[0].ProcessExecutions[0].Status != report.ExecutionFailedTimeout ||
+		result.Tasks[0].ProcessExecutions[0].ParsingStatus != "valid" || !result.Tasks[0].ProcessExecutions[0].OutputAvailable {
+		t.Fatalf("process lifecycle/parser outcome was discarded: %#v", result.Tasks[0].ProcessExecutions)
+	}
+	coverage := report.SummarizeCoverage(result.Tasks[0].Checks)
+	if coverage.State != report.CoveragePartial || coverage.CompletedRequiredChecks != 1 || coverage.TimedOutChecks != len(fixedPaths)-1 || coverage.SkippedChecks != 1+len(diagnosticGETPaths) {
+		t.Fatalf("timeout check coverage did not preserve the one completed result: %#v", coverage)
 	}
 }
 
@@ -581,12 +767,17 @@ func httpTask() scanner.Task {
 	return scanner.Task{
 		ModuleID: "http-analysis", Target: target.Target{Kind: target.KindDomain, Host: "example.org", Scheme: "https", Port: 443},
 		Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 4, Concurrency: 2, HostsRequested: 1,
+		Timeout: 10 * time.Second,
 		AuthorizedScope: scope.Scope{
 			Engagement: scope.Engagement{Name: "HTTP fixture", Authorized: true},
 			Targets:    scope.Targets{Domains: []string{"example.org", "*.example.org"}},
 			Policy:     scope.Policy{ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8, AllowedPorts: []int{443, 8443}, AllowedMethods: []string{"HEAD"}, AllowedCategories: []string{"http"}},
 		},
 	}
+}
+
+func httpPathCheckID(method, path string) string {
+	return checkIDForPath(method, path)
 }
 
 func TestNormalizeKeepsEvidenceDistinctAcrossPorts(t *testing.T) {
@@ -632,8 +823,12 @@ func TestHTTPAdapterDoesNotFollowLocationOnSuccessfulResponse(t *testing.T) {
 	if got := strings.Count(string(invocations), "-x HEAD"); got != 1 {
 		t.Fatalf("successful response Location triggered %d HEAD requests, want only the initial request: %q", got, invocations)
 	}
-	if result.Status != report.ExecutionCompleted {
-		t.Fatalf("successful response was not retained as a complete result: %#v", result)
+	if result.Status != report.ExecutionPartial {
+		t.Fatalf("single successful root response should remain partial while required paths are missing: status=%s reason=%q", result.Status, result.Reason)
+	}
+	coverage := report.SummarizeCoverage(result.Checks)
+	if coverage.CompletedRequiredChecks != 1 || coverage.State != report.CoveragePartial {
+		t.Fatalf("root response coverage=%#v, want one completed required check and partial coverage", coverage)
 	}
 }
 

@@ -82,3 +82,46 @@ policy:
 		t.Fatal("time window admitted a request before its fractional start bound")
 	}
 }
+
+func TestValidateRejectsMalformedAndUnsafeScopeControls(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Scope)
+	}{
+		{name: "missing engagement", mutate: func(s *Scope) { s.Engagement.Name = " " }},
+		{name: "no targets", mutate: func(s *Scope) { s.Targets = Targets{} }},
+		{name: "invalid expiry", mutate: func(s *Scope) { s.Engagement.ExpiresAt = "tomorrow" }},
+		{name: "rate above bound", mutate: func(s *Scope) { s.Policy.MaxRate = 1001 }},
+		{name: "concurrency above bound", mutate: func(s *Scope) { s.Policy.MaxConcurrency = 65 }},
+		{name: "host budget above bound", mutate: func(s *Scope) { s.Policy.MaxHosts = 1_000_001 }},
+		{name: "exploitation unsupported", mutate: func(s *Scope) { s.Policy.Exploitation = true }},
+		{name: "dos unsupported", mutate: func(s *Scope) { s.Policy.DoS = true }},
+		{name: "credential attacks unsupported", mutate: func(s *Scope) { s.Policy.CredentialAttacks = true }},
+		{name: "invalid target domain", mutate: func(s *Scope) { s.Targets.Domains = []string{"invalid domain"} }},
+		{name: "invalid exclusion domain", mutate: func(s *Scope) { s.Exclusions.Domains = []string{"-bad.example"} }},
+		{name: "invalid target IP", mutate: func(s *Scope) { s.Targets.IPs = []string{"192.0.2.999"} }},
+		{name: "invalid exclusion IP", mutate: func(s *Scope) { s.Exclusions.IPs = []string{"not-an-ip"} }},
+		{name: "invalid target CIDR", mutate: func(s *Scope) { s.Targets.CIDRs = []string{"192.0.2.1/99"} }},
+		{name: "invalid exclusion CIDR", mutate: func(s *Scope) { s.Exclusions.CIDRs = []string{"bad-cidr"} }},
+		{name: "invalid allowed port", mutate: func(s *Scope) { s.Policy.AllowedPorts = []int{65536} }},
+		{name: "invalid excluded port", mutate: func(s *Scope) { s.Exclusions.Ports = []int{0} }},
+		{name: "empty method", mutate: func(s *Scope) { s.Policy.AllowedMethods = []string{" "} }},
+		{name: "method with whitespace", mutate: func(s *Scope) { s.Policy.AllowedMethods = []string{"GET POST"} }},
+		{name: "empty category", mutate: func(s *Scope) { s.Policy.AllowedCategories = []string{" "} }},
+		{name: "category with whitespace", mutate: func(s *Scope) { s.Policy.AllowedCategories = []string{"web audit"} }},
+		{name: "invalid window start", mutate: func(s *Scope) { s.Policy.TimeWindows = []TimeWindow{{Start: "invalid", End: "2030-01-01T01:00:00Z"}} }},
+		{name: "invalid window end", mutate: func(s *Scope) { s.Policy.TimeWindows = []TimeWindow{{Start: "2030-01-01T00:00:00Z", End: "invalid"}} }},
+		{name: "reversed window", mutate: func(s *Scope) {
+			s.Policy.TimeWindows = []TimeWindow{{Start: "2030-01-01T01:00:00Z", End: "2030-01-01T00:00:00Z"}}
+		}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := testScope()
+			test.mutate(&candidate)
+			if err := candidate.Validate(); err == nil {
+				t.Fatal("Validate() accepted malformed or unsupported scope controls")
+			}
+		})
+	}
+}

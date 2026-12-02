@@ -35,7 +35,7 @@ func TestContainerAdapterReportsEvidenceBackedConfigurationRisks(t *testing.T) {
 	for _, asset := range result.Assets {
 		if asset.Type == "container" && asset.Name == "api" {
 			containerID = asset.ID
-			if len(asset.EvidenceIDs) != 1 || asset.Source == "" || asset.Confidence < 0.9 {
+			if len(asset.EvidenceIDs) != 1 || asset.Source == "" || asset.Confidence != 0 {
 				t.Errorf("container asset lacks provenance: %#v", asset)
 			}
 		}
@@ -47,7 +47,7 @@ func TestContainerAdapterReportsEvidenceBackedConfigurationRisks(t *testing.T) {
 	for _, relation := range result.Relations {
 		if relation.ToID == containerID && relation.Type == report.RelationRuns {
 			foundRunRelation = true
-			if len(relation.EvidenceIDs) != 1 || relation.Confidence < 0.9 {
+			if len(relation.EvidenceIDs) != 1 || relation.Confidence != 0 {
 				t.Errorf("container RUNS relation lacks provenance: %#v", relation)
 			}
 		}
@@ -67,7 +67,7 @@ func TestContainerAdapterReportsEvidenceBackedConfigurationRisks(t *testing.T) {
 				if finding.Asset != containerID || finding.EvidenceID != result.Evidence[0].ID || len(finding.EvidenceIDs) != 1 {
 					t.Errorf("finding %q is not linked to its container evidence: %#v", finding.Title, finding)
 				}
-				if finding.CVE != "" || finding.CVSS != nil || finding.SourceTool == "" || finding.Confidence <= 0 || finding.Remediation == "" {
+				if finding.CVE != "" || finding.CVSS != nil || finding.SourceTool == "" || finding.Confidence != 0 || finding.Remediation == "" {
 					t.Errorf("finding %q contains fabricated vulnerability data or lacks context: %#v", finding.Title, finding)
 				}
 			}

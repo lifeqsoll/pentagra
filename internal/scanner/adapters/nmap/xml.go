@@ -30,17 +30,26 @@ type Host struct {
 	Scripts   []ScriptResult
 }
 
-type Port struct {
-	Port      int
-	Protocol  string
-	State     string
-	Reason    string
+type ServiceClaim struct {
 	Service   string
 	Tunnel    string
 	Product   string
 	Version   string
 	ExtraInfo string
-	Scripts   []ScriptResult
+}
+
+type Port struct {
+	Port          int
+	Protocol      string
+	State         string
+	Reason        string
+	Service       string
+	Tunnel        string
+	Product       string
+	Version       string
+	ExtraInfo     string
+	Scripts       []ScriptResult
+	ServiceClaims []ServiceClaim
 }
 
 type wireHost struct {
@@ -189,13 +198,17 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 		if !validPortState(state) {
 			return Host{}, false, fmt.Errorf("Nmap host contains an unsupported port state")
 		}
-		host.Ports = append(host.Ports, Port{
+		portRecord := Port{
 			Port: port, Protocol: protocol, State: state, Reason: safeText(rawPort.State.Reason),
 			Service: safeText(rawPort.Service.Name), Product: safeText(rawPort.Service.Product),
 			Tunnel:  safeText(strings.ToLower(rawPort.Service.Tunnel)),
 			Version: safeText(rawPort.Service.Version), ExtraInfo: safeText(rawPort.Service.ExtraInfo),
 			Scripts: normalizeScriptResults(rawPort.Scripts),
-		})
+		}
+		if claim := serviceClaimFromPort(portRecord); claim != (ServiceClaim{}) {
+			portRecord.ServiceClaims = []ServiceClaim{claim}
+		}
+		host.Ports = append(host.Ports, portRecord)
 	}
 	sort.Slice(host.Ports, func(i, j int) bool {
 		if host.Ports[i].Port != host.Ports[j].Port {
@@ -282,8 +295,10 @@ func mergeAndSortHosts(input []Host) []Host {
 			key := portKey(port)
 			if index, duplicate := portIndices[key]; duplicate {
 				current.Ports[index].Scripts = mergeScriptResults(current.Ports[index].Scripts, port.Scripts)
+				current.Ports[index].ServiceClaims = mergeServiceClaims(serviceClaimsForPort(current.Ports[index]), serviceClaimsForPort(port))
 				continue
 			}
+			port.ServiceClaims = mergeServiceClaims(serviceClaimsForPort(port))
 			portIndices[key] = len(current.Ports)
 			current.Ports = append(current.Ports, port)
 		}
@@ -329,4 +344,44 @@ func mergeScriptResults(left, right []ScriptResult) []ScriptResult {
 
 func portKey(port Port) string {
 	return fmt.Sprintf("%s/%d", port.Protocol, port.Port)
+}
+
+func serviceClaimFromPort(port Port) ServiceClaim {
+	return ServiceClaim{
+		Service: port.Service, Tunnel: port.Tunnel, Product: port.Product,
+		Version: port.Version, ExtraInfo: port.ExtraInfo,
+	}
+}
+
+func serviceClaimsForPort(port Port) []ServiceClaim {
+	if len(port.ServiceClaims) > 0 {
+		return append([]ServiceClaim(nil), port.ServiceClaims...)
+	}
+	if claim := serviceClaimFromPort(port); claim != (ServiceClaim{}) {
+		return []ServiceClaim{claim}
+	}
+	return nil
+}
+
+func mergeServiceClaims(groups ...[]ServiceClaim) []ServiceClaim {
+	seen := make(map[ServiceClaim]struct{})
+	result := make([]ServiceClaim, 0)
+	for _, claims := range groups {
+		for _, claim := range claims {
+			if claim == (ServiceClaim{}) {
+				continue
+			}
+			if _, exists := seen[claim]; exists {
+				continue
+			}
+			seen[claim] = struct{}{}
+			result = append(result, claim)
+		}
+	}
+	sort.Slice(result, func(i, j int) bool {
+		left := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", result[i].Service, result[i].Product, result[i].Version, result[i].ExtraInfo, result[i].Tunnel)
+		right := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", result[j].Service, result[j].Product, result[j].Version, result[j].ExtraInfo, result[j].Tunnel)
+		return left < right
+	})
+	return result
 }

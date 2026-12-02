@@ -398,7 +398,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 		Content: content, CollectedAt: time.Now().UTC(), SHA256: mongoDigest(content),
 	})
 	if !mongoHasAsset(result, hostID) {
-		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: observed.Address, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: observed.Address, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 	}
 	for index := range result.Assets {
 		if result.Assets[index].ID == hostID {
@@ -406,7 +406,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 			break
 		}
 	}
-	service := report.Service{ID: serviceID, Port: observed.Port, Protocol: "tcp", State: "open", Name: "mongodb", Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}}
+	service := report.Service{ID: serviceID, Port: observed.Port, Protocol: "tcp", State: "open", Name: "mongodb", Source: probeSource, EvidenceIDs: []string{evidenceID}}
 	for index := range result.Assets {
 		if result.Assets[index].ID != hostID {
 			continue
@@ -435,7 +435,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 			}
 		}
 		if domainIndex < 0 {
-			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 		} else {
 			result.Assets[domainIndex].EvidenceIDs = mongoAppendUnique(result.Assets[domainIndex].EvidenceIDs, evidenceID)
 		}
@@ -448,7 +448,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 			Description: fmt.Sprintf("An unauthenticated listDatabases request returned %d database name(s). The names were deliberately discarded; this check did not read collection names, collections, or documents.", observed.DatabaseCount),
 			Rationale:   "An unauthenticated client can enumerate database names, which may reveal application and tenant structure.",
 			Category:    "database_authentication", Severity: "low", Asset: hostID, Service: serviceID,
-			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: probeSource, Confidence: 0.98,
+			EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: probeSource,
 			Impact:      "Unauthenticated database-name enumeration is confirmed; collection and document access was not tested.",
 			Remediation: "Enable MongoDB access control and restrict database-list privileges to authorized users.",
 		})
@@ -546,7 +546,7 @@ func mongoAppendRelation(result *scanner.ModuleResult, fromID, toID string, rela
 	}
 	result.Relations = append(result.Relations, report.Relation{
 		ID: id, FromID: fromID, ToID: toID, Type: relationType,
-		Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID},
+		Source: probeSource, EvidenceIDs: []string{evidenceID},
 	})
 }
 

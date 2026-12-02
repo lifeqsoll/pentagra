@@ -124,8 +124,13 @@ func TestNmapAdapterConfirmsOnlyUnauthenticatedRedisPING(t *testing.T) {
 			for _, finding := range result.Findings {
 				if strings.Contains(finding.Title, "unauthenticated PING") {
 					foundFinding = true
-					if finding.Asset == "" || finding.EvidenceID == "" || finding.Confidence < 0.9 {
-						t.Fatalf("Redis finding lacks asset/evidence/confidence: %#v", finding)
+					if finding.Asset == "" || finding.EvidenceID == "" || finding.Confidence != 0 || finding.ConfidenceClass != report.ConfidenceVerified || finding.VerificationStatus != report.VerificationVerified || finding.ConfidenceRationale == "" {
+						t.Fatalf("Redis finding lacks asset/evidence/qualitative verification: %#v", finding)
+					}
+					for _, evidence := range result.Evidence {
+						if evidence.ID == finding.EvidenceID && (evidence.CollectorID != "penta-redis-probe" || evidence.SourceType != "verification" || evidence.ConfidenceClass != report.ConfidenceVerified || evidence.VerificationStatus != report.VerificationVerified) {
+							t.Fatalf("Redis PING evidence lacks verified provenance: %#v", evidence)
+						}
 					}
 				}
 			}

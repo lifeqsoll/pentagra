@@ -6,21 +6,22 @@ import (
 	"unicode"
 
 	"penta/internal/autodetect"
+	"penta/internal/report"
 )
-
-const panelCandidateConfidence = 25.0
 
 var panelHeaders = []string{"Server", "X-Powered-By", "Via"}
 
 type PanelCandidate struct {
-	ProductID   string   `json:"product_id"`
-	ProductName string   `json:"product_name"`
-	Target      string   `json:"target"`
-	Confidence  float64  `json:"confidence"`
-	EvidenceIDs []string `json:"evidence_ids"`
-	Source      string   `json:"source"`
-	Method      string   `json:"method"`
-	Limitations []string `json:"limitations"`
+	ProductID           string                    `json:"product_id"`
+	ProductName         string                    `json:"product_name"`
+	Target              string                    `json:"target"`
+	ConfidenceClass     report.ConfidenceClass    `json:"confidence_class"`
+	ConfidenceRationale string                    `json:"confidence_rationale"`
+	VerificationStatus  report.VerificationStatus `json:"verification_status"`
+	EvidenceIDs         []string                  `json:"evidence_ids"`
+	Source              string                    `json:"source"`
+	Method              string                    `json:"method"`
+	Limitations         []string                  `json:"limitations"`
 }
 
 type panelDefinition struct {
@@ -79,9 +80,9 @@ func ClassifyPanels(result autodetect.DetectionResult) []PanelCandidate {
 					if !exists {
 						candidate = PanelCandidate{
 							ProductID: definition.id, ProductName: definition.name, Target: targetName,
-							Confidence: panelCandidateConfidence,
-							Source:     "self-reported HTTP response header",
-							Method:     "self-reported HTTP response header",
+							ConfidenceClass: report.ConfidenceSelfReported, ConfidenceRationale: report.ConfidenceRationale(report.ConfidenceSelfReported),
+							VerificationStatus: report.VerificationUnverified, Source: "self-reported HTTP response header",
+							Method: "self-reported HTTP response header",
 							Limitations: []string{
 								"The response header is self-reported and can be changed or spoofed.",
 								"Only root HTTP HEAD metadata was observed; no match does not establish product absence.",

@@ -159,6 +159,46 @@ func TestAdapterReportsServerResponseTimeoutAsPartial(t *testing.T) {
 	}
 }
 
+func TestAdapterReportsParentDeadlineAsPartialTimeout(t *testing.T) {
+	port, serverDone := startMySQLServer(t, testClientProtocol41|testClientSecureConnection|testClientPluginAuth, func(connection net.Conn) {
+		_, _, _ = readPacket(connection)
+		_, _ = io.Copy(io.Discard, connection)
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	task := mysqlTask("127.0.0.1", port)
+	task.Timeout = 2 * time.Second
+	result := (Adapter{}).Run(ctx, task)
+	<-serverDone
+	if result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "timed out") {
+		t.Fatalf("parent deadline did not preserve a partial timeout result: %#v", result)
+	}
+}
+
+func TestProbeContextDeadlineRemainsTimeoutWhenSocketCloseHidesIt(t *testing.T) {
+	parent := context.Background()
+	operation, cancel := context.WithDeadline(parent, time.Now().Add(-time.Second))
+	defer cancel()
+
+	if status := probeContextFailureStatus(parent, operation, net.ErrClosed); status != report.ExecutionFailedTimeout {
+		t.Fatalf("deadline hidden by socket close classified as %q, want timeout", status)
+	}
+}
+
+func TestProbeContextParentDeadlineIsTimeoutAndCancellationWins(t *testing.T) {
+	deadline, stopDeadline := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer stopDeadline()
+	if status := probeContextFailureStatus(deadline, deadline, net.ErrClosed); status != report.ExecutionFailedTimeout {
+		t.Fatalf("parent deadline classified as %q, want timeout", status)
+	}
+
+	cancelled, stopCancellation := context.WithCancel(context.Background())
+	stopCancellation()
+	if status := probeContextFailureStatus(cancelled, cancelled, net.ErrClosed); status != report.ExecutionCancelled {
+		t.Fatalf("parent cancellation classified as %q, want cancelled", status)
+	}
+}
+
 func TestAdapterContinuesAfterOneResolvedAddressFails(t *testing.T) {
 	failedAddress := netip.MustParseAddr("127.0.0.1")
 	workingAddress := netip.MustParseAddr("127.0.0.2")

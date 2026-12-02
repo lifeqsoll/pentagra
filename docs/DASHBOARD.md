@@ -21,17 +21,17 @@ penta notes
 
 ## Views
 
-- **Overview** summarizes saved assets, services, panels, findings, recent scans, and finding severity.
+- **Overview** summarizes saved assets, services, panels, findings, recent scans, and finding severity. Recent scans show the engagement separately from the profile.
 - **Infrastructure map** groups saved entities by type and links to the interactive graph.
-- **Knowledge graph** shows persisted nodes and relationships. Search by label, filter by entity type, select nodes or edges, inspect provenance and confidence, follow adjacent nodes, open evidence, and drag nodes to arrange the current view.
-- **Findings** filters evidence-backed findings by text and severity.
-- **Evidence** displays collected evidence and its source, timestamp, and digest.
-- **Scan history** lists profiles, targets, presets, status, and timestamps.
+- **Knowledge graph** shows persisted nodes and relationships. Search by label, filter by entity type, select nodes or edges, inspect provenance and qualitative confidence class, follow adjacent nodes, open evidence, and drag nodes to arrange the current view. Legacy numeric confidence values are not presented as percentages.
+- **Findings** filters evidence-backed findings by text and severity, and shows the evidence-derived classification, lifecycle state, confidence, verification status, lifecycle rationale, remediation, and linked evidence. Each finding with a persisted canonical identity can expand its cross-scan history, including status transitions, first/last-seen times, sanitized per-scan snapshots, and evidence links.
+- **Evidence** displays collected evidence, its source, observation collection time when known, separate database record time, and the SHA-256 digest of the exact redacted content stored. The digest is absent when no content is retained; an unknown observation time remains blank.
+- **Scan history** lists engagement, profile, targets, preset, status, and timestamps. The engagement is the authorized project name saved with the scan; the profile is the selected check set. **View execution** fetches the saved report's overall execution status, backend-derived coverage, resume/configuration warnings, per-check status, skip/error reason, linked-evidence count, safe typed failure code/component/retryability, external process parse/outcome details, and saved execution-attempt history. Legacy reports without per-check data remain marked unavailable instead of appearing fully covered.
 - **Timeline** orders saved scan and graph events by time.
 - **Notes** stores searchable Markdown research notes, tags, explicit `[[wikilinks]]`, backlinks, revision history, and bounded attachments. Deleting a note asks for confirmation; incoming links remain as unresolved references.
 - **Reports** exports graph records as JSON, GraphML, CSV, Mermaid, or DOT; SVG and PNG are rendered locally. Notes can be exported as a ZIP vault containing Markdown, frontmatter, tags, links, and attachments.
 
-The dashboard reads saved SQLite data; it does not start a scan. Start scans from the CLI with an explicit authorized scope, then refresh the dashboard to view new records.
+The dashboard reads saved SQLite data; it does not start a scan. Execution details use the authenticated `GET /api/scans/{id}/execution` endpoint and omit report evidence content. Finding history uses authenticated `GET /api/findings/{id}/history`; snapshots omit evidence content and expose only evidence IDs. Coverage state and counts are computed by the report model and are not recalculated in the browser. Resume runs create a numbered attempt with its own scope/configuration references and status; earlier task outcomes remain in the attempt history. Start scans from the CLI with an explicit authorized scope, then refresh the dashboard to view new records.
 
 ## Note attachments
 

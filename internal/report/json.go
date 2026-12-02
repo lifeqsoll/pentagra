@@ -1,9 +1,12 @@
 package report
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"time"
 
 	"penta/internal/security"
 )
@@ -11,6 +14,9 @@ import (
 func WriteJSON(w io.Writer, report Report) error {
 	if w == nil {
 		return fmt.Errorf("JSON report writer must not be nil")
+	}
+	if err := report.validate(); err != nil {
+		return fmt.Errorf("invalid report: %w", err)
 	}
 	safe := sanitize(report)
 	if err := safe.validate(); err != nil {
@@ -26,6 +32,8 @@ func WriteJSON(w io.Writer, report Report) error {
 }
 
 func sanitize(report Report) Report {
+	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
+	report.Coverage = AggregateCoverage(report.ModuleExecutions)
 	report.ID = security.Redact(report.ID)
 	report.Title = security.Redact(report.Title)
 	report.Summary = security.Redact(report.Summary)
@@ -35,6 +43,7 @@ func sanitize(report Report) Report {
 	report.Methodology = redactStrings(report.Methodology)
 	report.Recommendations = redactStrings(report.Recommendations)
 	report.Appendix = redactStrings(report.Appendix)
+	report.Warnings = redactStrings(report.Warnings)
 	if report.ToolVersions != nil {
 		redactedVersions := security.RedactMap(stringMapAsAny(report.ToolVersions))
 		report.ToolVersions = make(map[string]string, len(redactedVersions))
@@ -44,24 +53,51 @@ func sanitize(report Report) Report {
 			}
 		}
 	}
+	report.Tools = append([]ToolSnapshot(nil), report.Tools...)
+	for i := range report.Tools {
+		report.Tools[i].ToolID = security.Redact(report.Tools[i].ToolID)
+		report.Tools[i].DisplayName = security.Redact(report.Tools[i].DisplayName)
+		report.Tools[i].DetectedVersion = security.Redact(report.Tools[i].DetectedVersion)
+		report.Tools[i].VersionDetectionStatus = security.Redact(report.Tools[i].VersionDetectionStatus)
+		report.Tools[i].Availability = security.Redact(report.Tools[i].Availability)
+		report.Tools[i].DetectionError = security.Redact(report.Tools[i].DetectionError)
+		report.Tools[i].UsageStatus = security.Redact(report.Tools[i].UsageStatus)
+	}
+	report.Reproducibility.EngagementID = security.Redact(report.Reproducibility.EngagementID)
+	report.Reproducibility.ScopeReference = security.Redact(report.Reproducibility.ScopeReference)
+	report.Reproducibility.ProfileReference = security.Redact(report.Reproducibility.ProfileReference)
+	report.Reproducibility.ConfigurationDigest = security.Redact(report.Reproducibility.ConfigurationDigest)
+	report.Reproducibility.ModuleVersions = redactVersions(report.Reproducibility.ModuleVersions)
+	report.Reproducibility.ExecutionStartedAt = cloneTimePointer(report.Reproducibility.ExecutionStartedAt)
+	report.Reproducibility.ExecutionCompletedAt = cloneTimePointer(report.Reproducibility.ExecutionCompletedAt)
 	report.Assets = append([]Asset(nil), report.Assets...)
 	for i := range report.Assets {
 		asset := &report.Assets[i]
+		asset.Confidence = 0
+		normalizeAssessment(&asset.ConfidenceClass, &asset.ConfidenceRationale, &asset.VerificationStatus)
 		asset.ID = security.Redact(asset.ID)
 		asset.Type = security.Redact(asset.Type)
 		asset.Name = security.Redact(asset.Name)
 		asset.Address = security.Redact(asset.Address)
 		asset.Description = security.Redact(asset.Description)
 		asset.Source = security.Redact(asset.Source)
+		asset.ConfidenceClass = ConfidenceClass(security.Redact(string(asset.ConfidenceClass)))
+		asset.ConfidenceRationale = security.Redact(asset.ConfidenceRationale)
+		asset.VerificationStatus = VerificationStatus(security.Redact(string(asset.VerificationStatus)))
 		asset.EvidenceIDs = redactStrings(asset.EvidenceIDs)
 		asset.Services = append([]Service(nil), asset.Services...)
 		for j := range asset.Services {
+			asset.Services[j].Confidence = 0
+			normalizeAssessment(&asset.Services[j].ConfidenceClass, &asset.Services[j].ConfidenceRationale, &asset.Services[j].VerificationStatus)
 			asset.Services[j].ID = security.Redact(asset.Services[j].ID)
 			asset.Services[j].Protocol = security.Redact(asset.Services[j].Protocol)
 			asset.Services[j].State = security.Redact(asset.Services[j].State)
 			asset.Services[j].Name = security.Redact(asset.Services[j].Name)
 			asset.Services[j].Version = security.Redact(asset.Services[j].Version)
 			asset.Services[j].Source = security.Redact(asset.Services[j].Source)
+			asset.Services[j].ConfidenceClass = ConfidenceClass(security.Redact(string(asset.Services[j].ConfidenceClass)))
+			asset.Services[j].ConfidenceRationale = security.Redact(asset.Services[j].ConfidenceRationale)
+			asset.Services[j].VerificationStatus = VerificationStatus(security.Redact(string(asset.Services[j].VerificationStatus)))
 			asset.Services[j].EvidenceIDs = redactStrings(asset.Services[j].EvidenceIDs)
 		}
 		asset.Metadata = security.RedactMap(asset.Metadata)
@@ -69,6 +105,8 @@ func sanitize(report Report) Report {
 	report.Findings = append([]Finding(nil), report.Findings...)
 	for i := range report.Findings {
 		finding := &report.Findings[i]
+		finding.Confidence = 0
+		normalizeAssessment(&finding.ConfidenceClass, &finding.ConfidenceRationale, &finding.VerificationStatus)
 		finding.ID = security.Redact(finding.ID)
 		finding.Title = security.Redact(finding.Title)
 		finding.Description = security.Redact(finding.Description)
@@ -82,22 +120,33 @@ func sanitize(report Report) Report {
 		finding.EvidenceID = security.Redact(finding.EvidenceID)
 		finding.EvidenceIDs = redactStrings(finding.EvidenceIDs)
 		finding.SourceTool = security.Redact(finding.SourceTool)
+		finding.ConfidenceClass = ConfidenceClass(security.Redact(string(finding.ConfidenceClass)))
+		finding.ConfidenceRationale = security.Redact(finding.ConfidenceRationale)
+		finding.VerificationStatus = VerificationStatus(security.Redact(string(finding.VerificationStatus)))
 		finding.Reproducibility = security.Redact(finding.Reproducibility)
 		finding.Impact = security.Redact(finding.Impact)
 		finding.Remediation = security.Redact(finding.Remediation)
+		finding.Classification = FindingClassification(security.Redact(string(finding.Classification)))
 		finding.References = redactStrings(finding.References)
+		finding.LifecycleEvidenceIDs = redactStrings(finding.LifecycleEvidenceIDs)
 		finding.FirstSeen = security.Redact(finding.FirstSeen)
 		finding.LastSeen = security.Redact(finding.LastSeen)
 		finding.Status = security.Redact(finding.Status)
+		finding.LifecycleRationale = security.Redact(finding.LifecycleRationale)
 	}
 	report.Relations = append([]Relation(nil), report.Relations...)
 	for i := range report.Relations {
 		relation := &report.Relations[i]
+		relation.Confidence = 0
+		normalizeAssessment(&relation.ConfidenceClass, &relation.ConfidenceRationale, &relation.VerificationStatus)
 		relation.ID = security.Redact(relation.ID)
 		relation.FromID = security.Redact(relation.FromID)
 		relation.ToID = security.Redact(relation.ToID)
 		relation.Type = RelationType(security.Redact(string(relation.Type)))
 		relation.Source = security.Redact(relation.Source)
+		relation.ConfidenceClass = ConfidenceClass(security.Redact(string(relation.ConfidenceClass)))
+		relation.ConfidenceRationale = security.Redact(relation.ConfidenceRationale)
+		relation.VerificationStatus = VerificationStatus(security.Redact(string(relation.VerificationStatus)))
 		relation.EvidenceIDs = redactStrings(relation.EvidenceIDs)
 	}
 	report.ModuleExecutions = append([]ModuleExecution(nil), report.ModuleExecutions...)
@@ -106,22 +155,87 @@ func sanitize(report Report) Report {
 		execution.ID = security.Redact(execution.ID)
 		execution.ModuleID = security.Redact(execution.ModuleID)
 		execution.ToolID = security.Redact(execution.ToolID)
+		execution.ModuleVersion = security.Redact(execution.ModuleVersion)
 		execution.Status = ExecutionStatus(security.Redact(string(execution.Status)))
 		execution.Reason = security.Redact(execution.Reason)
+		if execution.Failure != nil {
+			execution.Failure = NewExecutionFailure(
+				execution.Failure.Code,
+				execution.Failure.Component,
+				execution.Failure.Message,
+				execution.Failure.Retryable,
+				execution.Failure.Cause,
+			)
+		}
 		if execution.ExitCode != nil {
 			code := *execution.ExitCode
 			execution.ExitCode = &code
+		}
+		execution.Processes = append([]ProcessExecution(nil), execution.Processes...)
+		for j := range execution.Processes {
+			process := &execution.Processes[j]
+			process.ToolID = security.Redact(process.ToolID)
+			process.ToolName = security.Redact(process.ToolName)
+			process.ToolVersion = security.Redact(process.ToolVersion)
+			process.VersionDetectionStatus = security.Redact(process.VersionDetectionStatus)
+			process.Availability = security.Redact(process.Availability)
+			process.DetectionError = security.Redact(process.DetectionError)
+			process.UsageStatus = security.Redact(process.UsageStatus)
+			process.Status = ExecutionStatus(security.Redact(string(process.Status)))
+			process.TerminationReason = security.Redact(process.TerminationReason)
+			process.ParsingStatus = security.Redact(process.ParsingStatus)
+			process.StartedAt = cloneTimePointer(process.StartedAt)
+			process.ProcessStartedAt = cloneTimePointer(process.ProcessStartedAt)
+			process.CompletedAt = cloneTimePointer(process.CompletedAt)
+			if process.ExitCode != nil {
+				code := *process.ExitCode
+				process.ExitCode = &code
+			}
+		}
+		execution.Checks = append([]CheckResult(nil), execution.Checks...)
+		for j := range execution.Checks {
+			check := &execution.Checks[j]
+			check.ID = security.Redact(check.ID)
+			check.Name = security.Redact(check.Name)
+			check.ModuleID = security.Redact(check.ModuleID)
+			check.EvidenceIDs = redactStrings(check.EvidenceIDs)
+			check.ErrorCode = security.Redact(check.ErrorCode)
+			check.ErrorMessage = security.Redact(check.ErrorMessage)
+			check.SkipReason = security.Redact(check.SkipReason)
+			check.StartedAt = cloneTimePointer(check.StartedAt)
+			check.FinishedAt = cloneTimePointer(check.FinishedAt)
+		}
+		if len(execution.Checks) > 0 {
+			coverage := SummarizeCoverage(execution.Checks)
+			execution.Coverage = &coverage
+		} else {
+			execution.Coverage = nil
 		}
 	}
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
 		evidence := &report.Evidence[i]
+		normalizeAssessment(&evidence.ConfidenceClass, &evidence.ConfidenceRationale, &evidence.VerificationStatus)
 		evidence.ID = security.Redact(evidence.ID)
 		evidence.Kind = security.Redact(evidence.Kind)
 		evidence.SourceTool = security.Redact(evidence.SourceTool)
+		evidence.CollectorID = security.Redact(evidence.CollectorID)
+		evidence.SubjectID = security.Redact(evidence.SubjectID)
+		evidence.SourceType = security.Redact(evidence.SourceType)
+		evidence.ObservationType = security.Redact(evidence.ObservationType)
+		evidence.ObservedValue = security.Redact(evidence.ObservedValue)
+		evidence.Interpretation = security.Redact(evidence.Interpretation)
+		evidence.ConfidenceClass = ConfidenceClass(security.Redact(string(evidence.ConfidenceClass)))
+		evidence.ConfidenceRationale = security.Redact(evidence.ConfidenceRationale)
+		evidence.VerificationStatus = VerificationStatus(security.Redact(string(evidence.VerificationStatus)))
 		evidence.Summary = security.Redact(evidence.Summary)
 		evidence.Content = security.Redact(evidence.Content)
-		evidence.SHA256 = security.Redact(evidence.SHA256)
+		if evidence.Content == "" {
+			evidence.SHA256 = ""
+		} else {
+			digest := sha256.Sum256([]byte(evidence.Content))
+			evidence.SHA256 = hex.EncodeToString(digest[:])
+		}
 		evidence.Metadata = security.RedactMap(evidence.Metadata)
 	}
 	report.RemediationRoadmap = append([]RoadmapItem(nil), report.RemediationRoadmap...)
@@ -137,7 +251,38 @@ func sanitize(report Report) Report {
 		report.RetestResults[i].Status = security.Redact(report.RetestResults[i].Status)
 		report.RetestResults[i].Notes = security.Redact(report.RetestResults[i].Notes)
 	}
+	canonicalFindings, findingIDRemap := canonicalizeFindings(report.Findings)
+	report.Findings = canonicalFindings
+	report.Relations = canonicalizeRelations(report.Relations, findingIDRemap)
+	for i := range report.RetestResults {
+		if canonicalID := findingIDRemap[report.RetestResults[i].FindingID]; canonicalID != "" {
+			report.RetestResults[i].FindingID = canonicalID
+		}
+	}
+	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	return report
+}
+
+func redactVersions(input map[string]string) map[string]string {
+	if input == nil {
+		return nil
+	}
+	redacted := security.RedactMap(stringMapAsAny(input))
+	result := make(map[string]string, len(redacted))
+	for key, value := range redacted {
+		if text, ok := value.(string); ok {
+			result[security.Redact(key)] = text
+		}
+	}
+	return result
+}
+
+func cloneTimePointer(value *time.Time) *time.Time {
+	if value == nil {
+		return nil
+	}
+	copy := value.UTC()
+	return &copy
 }
 
 func redactStrings(values []string) []string {

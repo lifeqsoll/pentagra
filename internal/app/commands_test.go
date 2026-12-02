@@ -424,6 +424,21 @@ func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	}
 }
 
+func TestReportCommandEscapesTerminalControlsOnStdout(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "report.json")
+	contents := `{"generated_at":"2026-11-30T10:00:00Z","evidence":[{"id":"evidence-terminal","kind":"test","source_tool":"synthetic","summary":"synthetic fixture"}],"findings":[{"id":"finding-terminal","title":"unsafe\u001b[2J","severity":"low","description":"synthetic report fixture","evidence_id":"evidence-terminal"}]}`
+	if err := os.WriteFile(input, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "report", "--input", input)
+	if err != nil {
+		t.Fatalf("report export: %v; output=%q", err, output)
+	}
+	if strings.ContainsRune(output, '\x1b') || !strings.Contains(output, `unsafe\u001B\[2J`) {
+		t.Fatalf("Markdown stdout did not visibly escape terminal controls: %q", output)
+	}
+}
+
 func TestScanRequiresScopeAndAcknowledgmentBeforeCollection(t *testing.T) {
 	if output, err := runCommand(t, "scan", "-p", "https-landing", "-t", "127.0.0.1"); err == nil || !strings.Contains(err.Error(), "--scope") {
 		t.Fatalf("scan without scope should fail before collection, output=%q err=%v", output, err)
@@ -558,7 +573,12 @@ func TestOrchestratedProfilesUseAdaptersByDefault(t *testing.T) {
 			command.SetErr(&output)
 			command.SetArgs([]string{"--profile", test.profile, "--target", test.target, "--scope", scopePath, "--ack-authorized", "--json"})
 			if err := command.Execute(); err != nil {
-				t.Fatalf("profile should use orchestrator adapters by default: %v; output=%s", err, output.String())
+				cause := ""
+				var failure *report.ExecutionFailure
+				if errors.As(err, &failure) && failure.Cause != nil {
+					cause = failure.Cause.Error()
+				}
+				t.Fatalf("profile should use orchestrator adapters by default: %v; cause=%q; output=%s", err, cause, output.String())
 			}
 			if calls == 0 {
 				t.Fatal("profile completed without dispatching any registered adapter")
@@ -961,13 +981,25 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
 	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	scopeContents, err := os.ReadFile(scopePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engagementName := "PENTAGRA loopback test lab — аудит"
+	scopeContents = []byte(strings.Replace(string(scopeContents), "orchestration integration", engagementName, 1))
+	if err := os.WriteFile(scopePath, scopeContents, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	var calls atomic.Int32
 	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
 		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
 			if calls.Add(1) == 1 {
-				return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "test tool is not available"}
+				return scanner.ModuleResult{Status: report.ExecutionPartial, Reason: "fixture preserves partial observations",
+					Evidence: []report.Evidence{{ID: "ev-dns", Kind: "dns_answer", SourceTool: "dnsx", Content: "127.0.0.1"}},
+					Assets:   []report.Asset{{ID: "asset-host", Type: "host", Name: "localhost", Address: "127.0.0.1", Source: "dns-inventory", Confidence: 1, EvidenceIDs: []string{"ev-dns"}}},
+				}
 			}
-			return scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{{ID: "ev-dns", Kind: "dns_answer", SourceTool: "dnsx", Content: "127.0.0.1"}}, Assets: []report.Asset{{ID: "asset-host", Type: "host", Name: "localhost", Address: "127.0.0.1", Source: "dns-inventory", Confidence: 1, EvidenceIDs: []string{"ev-dns"}}}}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
 		})}, nil
 	}}
 	command := newScanCommandWithDependencies(deps)
@@ -982,8 +1014,43 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	if err := json.Unmarshal(firstOutput.Bytes(), &initial); err != nil {
 		t.Fatalf("decode initial report: %v; output=%s", err, firstOutput.String())
 	}
-	if initial.ID == "" || len(initial.ModuleExecutions) != 1 || initial.ModuleExecutions[0].Status != report.ExecutionFailedStart {
-		t.Fatalf("initial scan should persist an explicit failed task state: %#v", initial)
+	if initial.ID == "" || len(initial.ModuleExecutions) != 1 || initial.ModuleExecutions[0].Status != report.ExecutionPartial || len(initial.Assets) != 1 || len(initial.Evidence) != 1 {
+		t.Fatalf("initial scan should persist partial task state and observations: %#v", initial)
+	}
+	if initial.Scope.Engagement != engagementName {
+		t.Fatalf("initial report engagement = %q, want scope engagement %q", initial.Scope.Engagement, engagementName)
+	}
+	if initial.ToolVersions["penta"] != "unknown" || initial.ToolVersions["module/dns-inventory"] != "0.1.0" || initial.Reproducibility.EngagementID == "" || initial.Reproducibility.AttemptNumber != 1 || !strings.HasPrefix(initial.Reproducibility.ScopeReference, "sha256:") || len(initial.Reproducibility.ConfigurationDigest) != 64 || initial.Reproducibility.ModuleVersions["dns-inventory"] != "0.1.0" {
+		t.Fatalf("initial report omitted safe reproducibility metadata: versions=%#v metadata=%#v", initial.ToolVersions, initial.Reproducibility)
+	}
+	legacyStore, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScan, err := legacyStore.GetScan(context.Background(), initial.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyPlan scanner.Plan
+	if err := json.Unmarshal(savedScan.PlanJSON, &legacyPlan); err != nil {
+		t.Fatal(err)
+	}
+	legacyPlan.EngagementName = ""
+	legacyPlan.EngagementID = ""
+	legacyPlan.ScopeReference = ""
+	legacyPlan.ModuleVersions = nil
+	for index := range legacyPlan.Tasks {
+		legacyPlan.Tasks[index].ModuleVersion = ""
+	}
+	legacyPlanJSON, err := json.Marshal(legacyPlan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyStore.UpdateScanPlan(context.Background(), initial.ID, legacyPlanJSON); err != nil {
+		t.Fatal(err)
+	}
+	if err := legacyStore.Close(); err != nil {
+		t.Fatal(err)
 	}
 	resume := newResumeCommandWithDependencies(deps)
 	var resumedOutput bytes.Buffer
@@ -1000,6 +1067,19 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	if calls.Load() != 2 || len(resumed.Assets) != 1 || len(resumed.Evidence) != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionCompleted {
 		t.Fatalf("resume should retry only the incomplete task and persist one deduplicated report: calls=%d report=%#v", calls.Load(), resumed)
 	}
+	if resumed.Scope.Engagement != engagementName {
+		t.Fatalf("resumed report engagement = %q, want persisted engagement %q", resumed.Scope.Engagement, engagementName)
+	}
+	if resumed.Reproducibility.EngagementID != initial.Reproducibility.EngagementID || resumed.Reproducibility.AttemptNumber != 2 || resumed.Reproducibility.ScopeReference != initial.Reproducibility.ScopeReference || resumed.Reproducibility.ConfigurationDigest != initial.Reproducibility.ConfigurationDigest || resumed.ToolVersions["module/dns-inventory"] != "0.1.0" {
+		t.Fatalf("resume changed or lost reproducibility metadata: initial=%#v resumed=%#v", initial.Reproducibility, resumed.Reproducibility)
+	}
+	var markdown bytes.Buffer
+	if err := report.WriteMarkdown(&markdown, resumed); err != nil {
+		t.Fatalf("render resumed report: %v", err)
+	}
+	if !strings.Contains(markdown.String(), "Engagement: "+engagementName) {
+		t.Fatalf("Markdown report did not preserve the engagement name: %s", markdown.String())
+	}
 	store, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -1008,6 +1088,28 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	saved, err := store.GetScanReport(context.Background(), initial.ID)
 	if err != nil || len(saved.Assets) != 1 || len(saved.Evidence) != 1 {
 		t.Fatalf("saved report after resume = %#v, err=%v", saved, err)
+	}
+	if saved.Scope.Engagement != engagementName {
+		t.Fatalf("persisted report engagement = %q, want %q", saved.Scope.Engagement, engagementName)
+	}
+	savedTasks, err := store.GetScanTasks(context.Background(), initial.ID)
+	if err != nil || len(savedTasks) != 1 {
+		t.Fatalf("saved resumed task history = %#v, %v", savedTasks, err)
+	}
+	var durableTaskResult scanner.TaskResult
+	if err := json.Unmarshal(savedTasks[0].ResultJSON, &durableTaskResult); err != nil || len(durableTaskResult.Evidence) != 1 || len(durableTaskResult.Assets) != 1 {
+		t.Fatalf("current checkpoint lost prior partial observations after retry: %#v, %v", durableTaskResult, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	attempts, err := store.ListScanAttempts(context.Background(), initial.ID)
+	if err != nil || len(attempts) != 2 || attempts[0].Status != "partial" || attempts[1].Status != "completed" {
+		t.Fatalf("persisted resume attempt history = %#v, %v", attempts, err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
@@ -1023,6 +1125,119 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	if calls.Load() != 2 {
 		t.Fatalf("completed task was rescheduled on a repeated resume: calls=%d", calls.Load())
 	}
+	store, err = storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	savedAfterRepeat, err := store.GetScanReport(context.Background(), initial.ID)
+	if err != nil || savedAfterRepeat.Reproducibility.AttemptNumber != 3 {
+		t.Fatalf("repeated completed resume did not persist attempt number: %#v, %v", savedAfterRepeat.Reproducibility, err)
+	}
+}
+
+func TestBuildScanReportDoesNotSubstituteProfileForMissingEngagement(t *testing.T) {
+	result := buildScanReport("scan-with-legacy-metadata", "dns-server", scanner.Plan{}, nil)
+	if result.Scope.Engagement != "" {
+		t.Fatalf("report engagement = %q, want absent metadata instead of profile fallback", result.Scope.Engagement)
+	}
+}
+
+func TestBuildScanReportKeepsEngagementSeparateFromProfiles(t *testing.T) {
+	const engagement = "PENTAGRA loopback test lab — аудит"
+	for _, profile := range []string{"dns-server", "web-application", "linux-vps"} {
+		t.Run(profile, func(t *testing.T) {
+			result := buildScanReport("scan-profile-fixture", profile, scanner.Plan{EngagementName: engagement}, nil)
+			if result.Scope.Engagement != engagement {
+				t.Fatalf("report engagement for profile %q = %q, want %q", profile, result.Scope.Engagement, engagement)
+			}
+		})
+	}
+}
+
+func TestBuildScanReportPreservesExternalProcessMetadata(t *testing.T) {
+	started := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	completed := started.Add(time.Second)
+	process := report.ProcessExecution{ToolID: "nmap", ToolName: "Nmap", ToolVersion: "7.95", Status: report.ExecutionCompleted, ProcessStartedAt: &started, OutputAvailable: true, ParsingStatus: "valid"}
+	plan := scanner.Plan{EngagementID: "eng-lab", ScopeReference: "sha256:" + strings.Repeat("b", 64), Tasks: []scanner.Task{{ID: "task-process", ModuleID: "network-service-audit"}, {ID: "task-unused", ModuleID: "http-analysis"}}}
+	result := buildScanReport("scan-process-metadata", "linux-vps", plan, map[string]scanner.TaskResult{
+		"task-process": {TaskID: "task-process", ModuleID: "network-service-audit", ModuleVersion: "0.1.0", Status: report.ExecutionCompleted, StartedAt: started, CompletedAt: completed, ProcessExecutions: []report.ProcessExecution{process}},
+		"task-unused":  {TaskID: "task-unused", ModuleID: "http-analysis", ModuleVersion: "0.1.0", Status: report.ExecutionSkippedMissingTool, Reason: "required tool is not installed", ProcessExecutions: []report.ProcessExecution{{ToolID: "httpx", ToolName: "httpx", ToolVersion: "unknown", VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnavailable, UsageStatus: report.ToolUsageNotUsed, Status: report.ExecutionSkippedMissingTool, TerminationReason: "tool is not installed according to Tool Manager"}}},
+	})
+	if len(result.ModuleExecutions) != 2 || len(result.ModuleExecutions[0].Processes) != 1 || result.ModuleExecutions[0].Processes[0].ToolVersion != "7.95" {
+		t.Fatalf("scan report lost process metadata: %#v", result.ModuleExecutions)
+	}
+	if err := report.WriteJSON(&bytes.Buffer{}, result); err != nil {
+		t.Fatalf("process metadata made report invalid: %v", err)
+	}
+	if result.ToolVersions["nmap"] != "7.95" || result.ToolVersions["httpx"] != "" || result.ToolVersions["penta"] != "unknown" || result.ToolVersions["module/network-service-audit"] != "0.1.0" {
+		t.Fatalf("tool/version snapshot did not distinguish used tools and module metadata: %#v", result.ToolVersions)
+	}
+	if len(result.Tools) != 2 || result.Tools[0].ToolID != "httpx" || result.Tools[0].UsageStatus != report.ToolUsageNotUsed || result.Tools[1].ToolID != "nmap" || result.Tools[1].UsageStatus != report.ToolUsageUsed {
+		t.Fatalf("tool inventory does not distinguish availability from actual use: %#v", result.Tools)
+	}
+	if result.Reproducibility.EngagementID != "eng-lab" || result.Reproducibility.ScopeReference != plan.ScopeReference || result.Reproducibility.ProfileReference != "linux-vps" || len(result.Reproducibility.ConfigurationDigest) != 64 || result.Reproducibility.ModuleVersions["network-service-audit"] != "0.1.0" || result.Reproducibility.ExecutionStartedAt == nil || result.Reproducibility.ExecutionCompletedAt == nil {
+		t.Fatalf("report omitted reproducibility metadata: %#v", result.Reproducibility)
+	}
+	differentIDs := plan
+	differentIDs.Tasks = append([]scanner.Task(nil), plan.Tasks...)
+	for index := range differentIDs.Tasks {
+		differentIDs.Tasks[index].ID = fmt.Sprintf("different-random-id-%d", index)
+	}
+	if scanConfigurationDigest(plan) != scanConfigurationDigest(differentIDs) {
+		t.Fatal("configuration digest depends on random task IDs")
+	}
+	withWarning := plan
+	withWarning.Warnings = []string{"informational checkpoint warning"}
+	if scanConfigurationDigest(plan) != scanConfigurationDigest(withWarning) {
+		t.Fatal("presentation warning changed the effective execution configuration digest")
+	}
+}
+
+func TestBuildScanReportRestoresTaskCoverageForLegacyCheckpoints(t *testing.T) {
+	plan := scanner.Plan{Tasks: []scanner.Task{
+		{ID: "task-completed", ModuleID: "dns-inventory", Timeout: time.Second},
+		{ID: "task-timed-out", ModuleID: "tls-audit", Timeout: time.Second},
+	}}
+	result := buildScanReport("scan-legacy-task-checkpoints", "web", plan, map[string]scanner.TaskResult{
+		"task-completed": {TaskID: "task-completed", ModuleID: "dns-inventory", Status: report.ExecutionCompleted},
+		"task-timed-out": {TaskID: "task-timed-out", ModuleID: "tls-audit", Status: report.ExecutionFailedTimeout, Reason: "task deadline expired"},
+	})
+	if result.ExecutionStatus != report.ExecutionPartial || result.Coverage == nil || result.Coverage.State != report.CoveragePartial || result.Coverage.RequiredChecks != 2 || result.Coverage.CompletedRequiredChecks != 1 || result.Coverage.TimedOutChecks != 1 {
+		t.Fatalf("legacy checkpoints did not receive accurate coverage: %#v", result.Coverage)
+	}
+	if len(result.ModuleExecutions) != 2 || len(result.ModuleExecutions[0].Checks) != 1 || len(result.ModuleExecutions[1].Checks) != 1 || result.ModuleExecutions[1].Checks[0].Status != report.CheckTimedOut {
+		t.Fatalf("legacy task outcomes were not represented as checks: %#v", result.ModuleExecutions)
+	}
+	if err := report.WriteJSON(&bytes.Buffer{}, result); err != nil {
+		t.Fatalf("WriteJSON() rejected restored task coverage: %v", err)
+	}
+}
+
+func TestReportIncludesOnlyActuallyUsedToolVersions(t *testing.T) {
+	started := time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC)
+	result := buildScanReport("scan-tool-version-fixture", "network-service-audit", scanner.Plan{}, map[string]scanner.TaskResult{
+		"task-used": {TaskID: "task-used", ModuleID: "network-service-audit", ModuleVersion: "0.1.0", Status: report.ExecutionCompleted, ProcessExecutions: []report.ProcessExecution{{
+			ToolID: "nmap", ToolName: "Nmap", ToolVersion: "7.95", VersionDetectionStatus: report.VersionDetectionDetected,
+			Availability: report.ToolAvailabilityAvailable, UsageStatus: report.ToolUsageUsed, Status: report.ExecutionCompleted, ProcessStartedAt: &started,
+		}}},
+		"task-installed-unused": {TaskID: "task-installed-unused", ModuleID: "tls-audit", ModuleVersion: "0.1.0", Status: report.ExecutionCompleted, ToolSnapshots: []report.ToolSnapshot{{
+			ToolID: "openssl", DisplayName: "OpenSSL", DetectedVersion: "3.0.1", VersionDetectionStatus: report.VersionDetectionDetected,
+			Availability: report.ToolAvailabilityAvailable, UsageStatus: report.ToolUsageNotUsed,
+		}}},
+	}, "test-build-1.2.3")
+	if result.ToolVersions["penta"] != "test-build-1.2.3" || result.ToolVersions["report_schema"] != report.ReportSchemaVersion || result.ToolVersions["configuration_schema"] != "unknown" || result.ToolVersions["normalization_schema"] != "unknown" {
+		t.Fatalf("application and schema snapshot = %#v", result.ToolVersions)
+	}
+	if result.ToolVersions["nmap"] != "7.95" || result.ToolVersions["openssl"] != "" || result.ToolVersions["module/network-service-audit"] != "0.1.0" {
+		t.Fatalf("used tool and module versions = %#v", result.ToolVersions)
+	}
+	if len(result.Tools) != 2 || result.Tools[0].ToolID != "nmap" || result.Tools[0].UsageStatus != report.ToolUsageUsed || result.Tools[1].ToolID != "openssl" || result.Tools[1].UsageStatus != report.ToolUsageNotUsed {
+		t.Fatalf("tool inventory = %#v", result.Tools)
+	}
+	if err := report.WriteJSON(&bytes.Buffer{}, result); err != nil {
+		t.Fatalf("WriteJSON() rejected tool/version snapshot: %v", err)
+	}
 }
 
 func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
@@ -1034,7 +1249,10 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
 		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
 			calls.Add(1)
-			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "retry me"}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted,
+				Evidence: []report.Evidence{{ID: "evidence-prior-scope", Kind: "fixture", Summary: "prior authorized observation"}},
+				Assets:   []report.Asset{{ID: "asset-prior-scope", Type: "host", Name: "previously authorized host", EvidenceIDs: []string{"evidence-prior-scope"}}},
+			}
 		})}, nil
 	}}
 	scanCommand := newScanCommandWithDependencies(deps)
@@ -1049,6 +1267,9 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil {
 		t.Fatal(err)
 	}
+	if len(initial.Assets) != 1 || len(initial.Evidence) != 1 {
+		t.Fatalf("initial authorized result fixture was not persisted: assets=%#v evidence=%#v", initial.Assets, initial.Evidence)
+	}
 	resume := newResumeCommandWithDependencies(deps)
 	var resumeOutput bytes.Buffer
 	resume.SetOut(&resumeOutput)
@@ -1061,8 +1282,8 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 	if err := json.Unmarshal(resumeOutput.Bytes(), &resumed); err != nil {
 		t.Fatal(err)
 	}
-	if calls.Load() != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope {
-		t.Fatalf("resume must retain scope denial and avoid invoking the adapter: calls=%d executions=%#v", calls.Load(), resumed.ModuleExecutions)
+	if calls.Load() != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope || len(resumed.Assets) != 0 || len(resumed.Evidence) != 0 {
+		t.Fatalf("resume must deny the removed target and exclude prior-scope observations from the current report: calls=%d executions=%#v assets=%#v evidence=%#v", calls.Load(), resumed.ModuleExecutions, resumed.Assets, resumed.Evidence)
 	}
 }
 
@@ -1200,6 +1421,13 @@ func TestResumeRenewsTaskDeniedOnlyByExpiredSavedScope(t *testing.T) {
 	if len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionCompleted {
 		t.Fatalf("resumed execution = %#v, want completed after current scope renewal", resumed.ModuleExecutions)
 	}
+	_, currentScopeYAML, err := readScopeDocument(currentScopePath)
+	if err != nil {
+		t.Fatalf("read current scope fixture: %v", err)
+	}
+	if resumed.Reproducibility.AttemptNumber != 2 || resumed.Reproducibility.ScopeReference != scopeReference(currentScopeYAML) {
+		t.Fatalf("resume attempt did not snapshot the current scope: %#v", resumed.Reproducibility)
+	}
 }
 
 func TestResumeAcceptsLegacySavedTaskIDAndTargetLabel(t *testing.T) {
@@ -1335,6 +1563,19 @@ func TestOrchestratedScanPersistsCancellation(t *testing.T) {
 	if len(saved.ModuleExecutions) != 1 || saved.ModuleExecutions[0].Status != report.ExecutionCancelled || !strings.Contains(saved.ModuleExecutions[0].Reason, "cancelled") {
 		t.Fatalf("cancelled task must retain its cancellation status and reason: %#v", saved.ModuleExecutions)
 	}
+	if saved.ExecutionStatus != report.ExecutionCancelled || saved.Coverage == nil || saved.Coverage.State != report.CoverageNone || saved.Coverage.CancelledChecks != 1 || len(saved.ModuleExecutions[0].Checks) != 1 || saved.ModuleExecutions[0].Checks[0].Status != report.CheckCancelled {
+		t.Fatalf("cancelled task coverage was not recorded: %#v", saved)
+	}
+	storePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	store, err := storage.Open(storePath)
+	if err != nil {
+		t.Fatalf("open cancelled scan database: %v", err)
+	}
+	persisted, err := store.GetScanReport(context.Background(), saved.ID)
+	_ = store.Close()
+	if err != nil || persisted.Coverage == nil || persisted.Coverage.State != report.CoverageNone || len(persisted.ModuleExecutions) != 1 || len(persisted.ModuleExecutions[0].Checks) != 1 || persisted.ModuleExecutions[0].Checks[0].Status != report.CheckCancelled {
+		t.Fatalf("cancelled report was not durably finalized: coverage=%#v modules=%#v error=%v", persisted.Coverage, persisted.ModuleExecutions, err)
+	}
 }
 
 func TestOrchestratedScanPersistsToolSkipReason(t *testing.T) {
@@ -1467,7 +1708,7 @@ func TestScanRunsProxyVPNPanelDetectionOnLoopback(t *testing.T) {
 		if evidence.Kind != "proxyvpn_panel_candidates" {
 			continue
 		}
-		candidateFound = strings.Contains(evidence.Content, `"product_id":"remnawave"`) && strings.Contains(evidence.Content, `"confidence":25`)
+		candidateFound = strings.Contains(evidence.Content, `"product_id":"remnawave"`) && strings.Contains(evidence.Content, `"confidence_class":"self-reported"`) && strings.Contains(evidence.Content, `"verification_status":"unverified"`)
 	}
 	if !candidateFound {
 		t.Fatalf("loopback response header was not mapped to a low-confidence panel candidate: %s", output)
@@ -1504,6 +1745,10 @@ func TestScanRunsPostgresSSLRequestOnLoopback(t *testing.T) {
 	scopePath := writeProfileScope(t, port, "postgresql", "PG_SSL_REQUEST")
 	output, err := runCommand(t, "scan", "-p", "postgresql", "-t", fmt.Sprintf("127.0.0.1:%d", port), "--scope", scopePath, "--ack-authorized", "--json")
 	if err != nil {
+		var failure *report.ExecutionFailure
+		if errors.As(err, &failure) && failure.Cause != nil {
+			t.Fatalf("loopback PostgreSQL scan: %v; persistence cause (%T): %v; output=%s", err, failure.Cause, failure.Cause, output)
+		}
 		t.Fatalf("loopback PostgreSQL scan: %v; output=%s", err, output)
 	}
 	if err := <-serverErr; err != nil {

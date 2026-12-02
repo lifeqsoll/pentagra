@@ -485,18 +485,18 @@ func (r Runner) runPostgres(ctx context.Context, profile profiles.Profile, endpo
 		})
 		hostID := "postgres-host-" + endpointKey
 		serviceID := "postgres-service-" + endpointKey
-		service := report.Service{ID: serviceID, Port: observation.Port, Protocol: "tcp", State: observation.Status, Name: "postgresql", Source: "PENTA PostgreSQL protocol audit", Confidence: 0.95, EvidenceIDs: []string{evidenceID}}
+		service := report.Service{ID: serviceID, Port: observation.Port, Protocol: "tcp", State: observation.Status, Name: "postgresql", Source: "PENTA PostgreSQL protocol audit", EvidenceIDs: []string{evidenceID}}
 		if observation.Startup != nil {
 			service.Version = observation.Startup.ServerVersion
 		}
 		auditReport.Assets = append(auditReport.Assets,
-			report.Asset{ID: hostID, Type: "host", Name: observation.Target, Address: observation.Address, Services: []report.Service{service}, Source: "PENTA PostgreSQL protocol audit", Confidence: 0.95, EvidenceIDs: []string{evidenceID}},
+			report.Asset{ID: hostID, Type: "host", Name: observation.Target, Address: observation.Address, Services: []report.Service{service}, Source: "PENTA PostgreSQL protocol audit", EvidenceIDs: []string{evidenceID}},
 		)
-		auditReport.Relations = append(auditReport.Relations, report.Relation{ID: "postgres-exposes-" + endpointKey, FromID: hostID, ToID: serviceID, Type: report.RelationExposes, Source: "PENTA PostgreSQL protocol audit", Confidence: 0.95, EvidenceIDs: []string{evidenceID}})
+		auditReport.Relations = append(auditReport.Relations, report.Relation{ID: "postgres-exposes-" + endpointKey, FromID: hostID, ToID: serviceID, Type: report.RelationExposes, Source: "PENTA PostgreSQL protocol audit", EvidenceIDs: []string{evidenceID}})
 		if observation.TLS != nil && observation.TLS.Subject != "" {
 			certificateID := "postgres-certificate-" + endpointKey
-			auditReport.Assets = append(auditReport.Assets, report.Asset{ID: certificateID, Type: "tls_certificate", Name: observation.TLS.Subject, Address: observation.Address, Description: observation.TLS.Issuer, Source: "PENTA PostgreSQL TLS audit", Confidence: 0.95, EvidenceIDs: []string{evidenceID}})
-			auditReport.Relations = append(auditReport.Relations, report.Relation{ID: "postgres-terminates-tls-" + endpointKey, FromID: serviceID, ToID: certificateID, Type: report.RelationTerminatesTLS, Source: "PENTA PostgreSQL TLS audit", Confidence: 0.95, EvidenceIDs: []string{evidenceID}})
+			auditReport.Assets = append(auditReport.Assets, report.Asset{ID: certificateID, Type: "tls_certificate", Name: observation.TLS.Subject, Address: observation.Address, Description: observation.TLS.Issuer, Source: "PENTA PostgreSQL TLS audit", EvidenceIDs: []string{evidenceID}})
+			auditReport.Relations = append(auditReport.Relations, report.Relation{ID: "postgres-terminates-tls-" + endpointKey, FromID: serviceID, ToID: certificateID, Type: report.RelationTerminatesTLS, Source: "PENTA PostgreSQL TLS audit", EvidenceIDs: []string{evidenceID}})
 		}
 		auditReport.Findings = append(auditReport.Findings, postgresExternalFindings(observation, evidenceID, serviceID)...)
 	}
@@ -572,7 +572,7 @@ func postgresExternalFindings(observation PostgresObservation, evidenceID, servi
 		findings = append(findings, report.Finding{
 			ID: id + "-" + postgresIDSuffix(observation.Target, observation.Address, strconv.Itoa(observation.Port)), Title: title, Description: description, Rationale: description, Category: "postgresql_transport",
 			Severity: severity, Asset: serviceID, Service: serviceID, EvidenceID: evidenceID,
-			SourceTool: "PENTA PostgreSQL protocol audit", Confidence: 0.95, Remediation: remediation,
+			SourceTool: "PENTA PostgreSQL protocol audit", Remediation: remediation,
 		})
 	}
 	if observation.TLS != nil {
@@ -633,40 +633,40 @@ func (r Runner) localReport(profile profiles.Profile, snapshot LocalSnapshot, au
 	auditReport.Appendix = append(auditReport.Appendix, snapshot.Limitations...)
 	const evidenceID = "local-inventory-1"
 	const hostID = "local-host"
-	host := report.Asset{ID: hostID, Type: "host", Name: "local", Description: "local read-only inventory", Source: "PENTA Linux inventory", Confidence: 1, EvidenceIDs: []string{evidenceID}}
+	host := report.Asset{ID: hostID, Type: "host", Name: "local", Description: "local read-only inventory", Source: "PENTA Linux inventory", EvidenceIDs: []string{evidenceID}}
 	for _, listener := range snapshot.Listeners {
 		serviceID := localEntityID("local-listener", listener.Protocol, strconv.Itoa(listener.Port))
 		host.Services = append(host.Services, report.Service{
 			ID: serviceID, Port: listener.Port, Protocol: listener.Protocol, State: "listening", Name: "local listener",
-			Source: "PENTA Linux inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			Source: "PENTA Linux inventory", EvidenceIDs: []string{evidenceID},
 		})
 		auditReport.Relations = append(auditReport.Relations, report.Relation{
 			ID: localEntityID("relation", hostID, serviceID, string(report.RelationExposes)), FromID: hostID, ToID: serviceID,
-			Type: report.RelationExposes, Source: "PENTA Linux inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			Type: report.RelationExposes, Source: "PENTA Linux inventory", EvidenceIDs: []string{evidenceID},
 		})
 	}
 	for _, process := range snapshot.Processes {
 		processID := localEntityID("local-process", strconv.Itoa(process.PID), process.Name, process.Binary)
-		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: processID, Type: "process", Name: process.Name, Description: "PID " + strconv.Itoa(process.PID), Source: "PENTA procfs inventory", Confidence: 0.95, EvidenceIDs: []string{evidenceID}})
+		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: processID, Type: "process", Name: process.Name, Description: "PID " + strconv.Itoa(process.PID), Source: "PENTA procfs inventory", EvidenceIDs: []string{evidenceID}})
 		auditReport.Relations = append(auditReport.Relations, report.Relation{
 			ID: localEntityID("relation", hostID, processID, string(report.RelationRuns)), FromID: hostID, ToID: processID,
-			Type: report.RelationRuns, Source: "PENTA procfs inventory", Confidence: 0.95, EvidenceIDs: []string{evidenceID},
+			Type: report.RelationRuns, Source: "PENTA procfs inventory", EvidenceIDs: []string{evidenceID},
 		})
 	}
 	for _, service := range snapshot.Services {
 		serviceID := localEntityID("local-systemd", service.Name)
-		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: serviceID, Type: "service", Name: service.Name, Description: service.Active + "/" + service.State, Source: "systemd local inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
+		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: serviceID, Type: "service", Name: service.Name, Description: service.Active + "/" + service.State, Source: "systemd local inventory", EvidenceIDs: []string{evidenceID}})
 		auditReport.Relations = append(auditReport.Relations, report.Relation{
 			ID: localEntityID("relation", hostID, serviceID, string(report.RelationRuns)), FromID: hostID, ToID: serviceID,
-			Type: report.RelationRuns, Source: "systemd local inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			Type: report.RelationRuns, Source: "systemd local inventory", EvidenceIDs: []string{evidenceID},
 		})
 	}
 	for _, container := range snapshot.Containers {
 		containerID := localEntityID("local-container", container.Runtime, container.ID, container.Name)
-		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: containerID, Type: "container", Name: container.Name, Description: container.Runtime + " container " + container.State, Source: container.Runtime + " local inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"image": container.Image, "ports": container.Ports, "mounts": container.Mounts}})
+		auditReport.Assets = append(auditReport.Assets, report.Asset{ID: containerID, Type: "container", Name: container.Name, Description: container.Runtime + " container " + container.State, Source: container.Runtime + " local inventory", EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"image": container.Image, "ports": container.Ports, "mounts": container.Mounts}})
 		auditReport.Relations = append(auditReport.Relations, report.Relation{
 			ID: localEntityID("relation", hostID, containerID, string(report.RelationRuns)), FromID: hostID, ToID: containerID,
-			Type: report.RelationRuns, Source: container.Runtime + " local inventory", Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+			Type: report.RelationRuns, Source: container.Runtime + " local inventory", EvidenceIDs: []string{evidenceID},
 		})
 	}
 	auditReport.Assets = append([]report.Asset{host}, auditReport.Assets...)
@@ -731,7 +731,7 @@ func localFinding(path string, issue LocalConfigIssue, hostID, evidenceID string
 	return report.Finding{
 		ID: localEntityID("local-finding", path, issue.ID), Title: issue.Title, Description: description, Rationale: description,
 		Category: "local_configuration", Severity: issue.Severity, Asset: hostID, EvidenceID: evidenceID,
-		SourceTool: "PENTA Linux inventory", Confidence: 0.9, Remediation: issue.Remediation,
+		SourceTool: "PENTA Linux inventory", Remediation: issue.Remediation,
 	}
 }
 

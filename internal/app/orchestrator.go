@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -48,6 +49,7 @@ type scanDependencies struct {
 	Adapters                func(workspace string) (map[string]scanner.Adapter, error)
 	OpenStore               func(path string) (*storage.Store, error)
 	NewScanID               func() (string, error)
+	AppVersion              string
 	PostgresStartupUser     string
 	PostgresStartupDatabase string
 	PostgresCredentials     *audit.PostgresCredentials
@@ -179,6 +181,7 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
 	}
+	plan.EngagementName = security.Redact(currentScope.Engagement.Name)
 	if err := applyDNSOptions(&plan, dkimSelectors, axfrZone); err != nil {
 		return err
 	}
@@ -214,33 +217,35 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if err != nil {
 		return err
 	}
+	engagementName := security.Redact(currentScope.Engagement.Name)
+	engagementID := "eng-" + shortHash(strings.ToLower(engagementName))
+	plan.EngagementID = engagementID
+	plan.ExecutionAttempt = 1
+	plan.ScopeReference = scopeReference(safeScopeYAML)
 	plan = scopeTaskIDs(plan, scanID)
 	planJSON, err := json.Marshal(plan)
 	if err != nil {
 		return fmt.Errorf("encode scan plan: %w", err)
 	}
 	modulesJSON := uniqueStrings(include)
-	engagementName := security.Redact(currentScope.Engagement.Name)
-	engagementID := "eng-" + shortHash(strings.ToLower(engagementName))
 	record := storage.ScanRecord{
 		ID: scanID, EngagementID: engagementID, EngagementName: engagementName,
 		ProfileID: profileID, Preset: plan.Preset, Status: "running", ScopeYAML: safeScopeYAML,
-		Targets: targetLabels(plan.Targets), Modules: modulesJSON, PlanJSON: planJSON, StartedAt: time.Now().UTC(),
+		Targets: targetLabels(plan.Targets), Modules: modulesJSON, PlanJSON: planJSON,
+		ScopeReference: plan.ScopeReference, ConfigurationDigest: scanConfigurationDigest(plan), SchemaVersion: report.ReportSchemaVersion,
+		StartedAt: time.Now().UTC(),
 	}
 	if err := store.CreateScan(cmd.Context(), record); err != nil {
 		return fmt.Errorf("create scan %s record: %w", scanID, err)
 	}
 	results := make(map[string]scanner.TaskResult)
-	persistErr := scheduleAndPersist(cmd.Context(), store, scanID, engagementID, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results)
+	finalizationBudget := newScanFinalizationBudget(cmd.Context())
+	defer finalizationBudget.Close()
+	persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
 	status := scanStatus(cmd.Context(), results)
-	finalReport := buildScanReport(scanID, profileID, plan, results)
-	if persistErr == nil {
-		persistErr = store.PersistScanReport(context.WithoutCancel(cmd.Context()), scanID, engagementID, finalReport)
-	}
+	finalReport := buildScanReport(scanID, profileID, plan, results, dependencies.AppVersion)
 	summary, _ := json.Marshal(scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results)})
-	if err := store.UpdateScanStatus(context.WithoutCancel(cmd.Context()), scanID, status, time.Now().UTC(), summary); persistErr == nil && err != nil {
-		persistErr = err
-	}
+	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, engagementID, status, summary, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("scan %s: persist progress: %w", scanID, persistErr)
 	}
@@ -305,7 +310,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 }
 
 func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scopeFile string, threads, rate int, timeout time.Duration, jsonOutput bool, outputPath string) error {
-	currentScope, _, err := readScopeDocument(scopeFile)
+	currentScope, currentScopeYAML, err := readScopeDocument(scopeFile)
 	if err != nil {
 		return err
 	}
@@ -339,6 +344,19 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		!sameStrings(saved.Modules, uniqueStrings(storedPlan.IncludeModules)) {
 		return errors.New("saved scan metadata does not match its validated plan")
 	}
+	if storedPlan.EngagementName != "" && storedPlan.EngagementName != saved.EngagementName {
+		return errors.New("saved scan engagement metadata does not match its scan record")
+	}
+	if storedPlan.EngagementID != "" && storedPlan.EngagementID != saved.EngagementID {
+		return errors.New("saved scan engagement ID does not match its scan record")
+	}
+	// Older persisted plans predate engagement_name; recover it from the
+	// canonical engagement record rather than substituting the profile ID.
+	storedPlan.EngagementName = saved.EngagementName
+	storedPlan.EngagementID = saved.EngagementID
+	if storedPlan.ScopeReference == "" {
+		storedPlan.ScopeReference = scopeReference(saved.ScopeYAML)
+	}
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {
 		return fmt.Errorf("load module registry: %w", err)
@@ -348,6 +366,9 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	if err != nil {
 		return fmt.Errorf("revalidate saved scan plan: %w", err)
 	}
+	basePlan.EngagementName = saved.EngagementName
+	basePlan.EngagementID = saved.EngagementID
+	basePlan.ScopeReference = scopeReference(currentScopeYAML)
 	currentPlan, err := scanner.BuildPlanWithPorts(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, currentScope, registry, requestedPorts)
 	if err != nil {
 		return fmt.Errorf("revalidate current authorization: %w", err)
@@ -387,6 +408,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 			basePlan.Tasks[i].Concurrency = minPositive(basePlan.Tasks[i].Concurrency, previous.Concurrency)
 			if previous.Timeout > 0 && (basePlan.Tasks[i].Timeout <= 0 || previous.Timeout < basePlan.Tasks[i].Timeout) {
 				basePlan.Tasks[i].Timeout = previous.Timeout
+				syncTaskCheckBudgets(&basePlan.Tasks[i])
 			}
 		}
 		if current, ok := currentByKey[taskKey(basePlan.Tasks[i])]; ok {
@@ -416,6 +438,20 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	}
 	fullPlan := basePlan
 	fullPlan.Tasks = cloneTasks(basePlan.Tasks)
+	savedReport, savedReportErr := store.GetScanReport(cmd.Context(), scanID)
+	if savedReportErr != nil && !errors.Is(savedReportErr, sql.ErrNoRows) {
+		return fmt.Errorf("load saved scan checkpoint report: %w", savedReportErr)
+	}
+	var savedReportForCompatibility *report.Report
+	if savedReportErr == nil {
+		savedReportForCompatibility = &savedReport
+	}
+	checkpointCompatible := checkpointConfigurationCompatible(storedPlan, fullPlan, savedReportForCompatibility)
+	if !checkpointCompatible {
+		const warning = "Saved task observations were not reused because the effective configuration or authorization scope changed."
+		fullPlan.Warnings = append(append([]string(nil), fullPlan.Warnings...), warning)
+		basePlan.Warnings = append(append([]string(nil), basePlan.Warnings...), warning)
+	}
 	expectedTaskIDs := make(map[string]scanner.Task, len(basePlan.Tasks))
 	for _, task := range basePlan.Tasks {
 		expectedTaskIDs[task.ID] = task
@@ -432,24 +468,31 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		if !ok || expected.ModuleID != task.ModuleID {
 			return fmt.Errorf("saved task %q is not part of the validated scan plan", task.ID)
 		}
-		var taskResult scanner.TaskResult
-		if len(task.ResultJSON) > 0 {
-			if err := json.Unmarshal(task.ResultJSON, &taskResult); err != nil {
-				return fmt.Errorf("saved task %q result is invalid: %w", task.ID, err)
-			}
-			if taskResult.TaskID != task.ID || taskResult.ModuleID != task.ModuleID || string(taskResult.Status) != task.Status {
-				return fmt.Errorf("saved task %q result does not match its task record", task.ID)
-			}
-			results[task.ID] = taskResult
+		taskResult, available, err := decodeStoredTaskResult(task, expected)
+		if err != nil {
+			return fmt.Errorf("saved task %q result is invalid: %w", task.ID, err)
+		}
+		if available {
 			resultAvailable[task.ID] = true
 		}
+		if available && mayReuseTaskCheckpoint(checkpointCompatible, expected.InitialStatus != report.ExecutionDeniedScope) {
+			results[task.ID] = taskResult
+		}
 		storedStatus[task.ID] = task.Status
+	}
+	if len(results) > 0 {
+		checkpointReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
+		if err := checkpointReport.Validate(); err != nil {
+			return fmt.Errorf("saved scan checkpoint violates report integrity: %w", err)
+		}
 	}
 	completeIDs := make(map[string]bool)
 	terminalIDs := make(map[string]bool)
 	for taskID, status := range storedStatus {
-		completeIDs[taskID] = status == string(report.ExecutionCompleted) && resultAvailable[taskID]
-		terminalIDs[taskID] = completeIDs[taskID] || status == string(report.ExecutionDeniedScope) && resultAvailable[taskID]
+		currentTask := expectedTaskIDs[taskID]
+		stillDenied := currentTask.InitialStatus == report.ExecutionDeniedScope
+		completeIDs[taskID] = checkpointCompatible && !stillDenied && status == string(report.ExecutionCompleted) && resultAvailable[taskID]
+		terminalIDs[taskID] = completeIDs[taskID] || stillDenied && status == string(report.ExecutionDeniedScope) && resultAvailable[taskID]
 	}
 	filtered := basePlan.Tasks[:0]
 	for _, task := range basePlan.Tasks {
@@ -482,30 +525,44 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 			return fmt.Errorf("resume %s preflight: %w", scanID, err)
 		}
 	}
+	attemptNumber, err := store.BeginScanAttempt(cmd.Context(), scanID, fullPlan.ScopeReference, scanConfigurationDigest(fullPlan), report.ReportSchemaVersion)
+	if err != nil {
+		return fmt.Errorf("begin resume attempt for scan %s: %w", scanID, err)
+	}
+	basePlan.ExecutionAttempt = attemptNumber
+	fullPlan.ExecutionAttempt = attemptNumber
 	planJSON, err := json.Marshal(fullPlan)
 	if err != nil {
-		return fmt.Errorf("encode resumed scan plan: %w", err)
+		return failStartedResume(store, scanID, err)
 	}
 	if err := store.UpdateScanPlan(cmd.Context(), scanID, planJSON); err != nil {
-		return fmt.Errorf("save resumed scan plan: %w", err)
+		return failStartedResume(store, scanID, fmt.Errorf("save resumed scan plan: %w", err))
 	}
-	persistErr := scheduleAndPersist(cmd.Context(), store, scanID, saved.EngagementID, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results)
+	finalizationBudget := newScanFinalizationBudget(cmd.Context())
+	defer finalizationBudget.Close()
+	persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
 	status := scanStatus(cmd.Context(), results)
 	if status == "completed" && len(basePlan.Tasks) == 0 {
 		status = "completed"
 	}
-	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results)
-	if persistErr == nil {
-		persistErr = store.PersistScanReport(context.WithoutCancel(cmd.Context()), scanID, saved.EngagementID, finalReport)
-	}
+	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
 	summary, _ := json.Marshal(scanSummary{Status: status, TaskCount: len(storedPlan.Tasks), ResultCount: len(results)})
-	if err := store.UpdateScanStatus(context.WithoutCancel(cmd.Context()), scanID, status, time.Now().UTC(), summary); persistErr == nil && err != nil {
-		persistErr = err
-	}
+	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, saved.EngagementID, status, summary, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("resume %s: persist progress: %w", scanID, persistErr)
 	}
 	return writeScanResult(cmd, finalReport, outputPath, jsonOutput)
+}
+
+func failStartedResume(store *storage.Store, scanID string, cause error) error {
+	finalizeCtx, cancel := context.WithTimeout(context.Background(), localFinalizationTimeout)
+	defer cancel()
+	summary, _ := json.Marshal(scanSummary{Status: "failed"})
+	statusErr := store.UpdateScanStatus(finalizeCtx, scanID, "failed", time.Now().UTC(), summary)
+	if statusErr != nil {
+		return errors.Join(cause, fmt.Errorf("mark failed resume attempt: %w", statusErr))
+	}
+	return cause
 }
 
 type scanSummary struct {
@@ -673,6 +730,67 @@ func validatePlanAdapters(plan scanner.Plan, adapters map[string]scanner.Adapter
 }
 
 const maxProgressReportSnapshots = 32
+const localFinalizationTimeout = 10 * time.Second
+
+type scanPersistenceStore interface {
+	UpsertTaskForAttempt(context.Context, string, int, storage.TaskRecord, storage.TaskRecord) error
+	PersistScanReport(context.Context, string, string, report.Report) error
+	UpdateScanStatus(context.Context, string, string, time.Time, []byte) error
+}
+
+type scanFinalizationBudget struct {
+	parent context.Context
+	mu     sync.Mutex
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func newScanFinalizationBudget(parent context.Context) *scanFinalizationBudget {
+	if parent == nil {
+		parent = context.Background()
+	}
+	return &scanFinalizationBudget{parent: parent}
+}
+
+func (budget *scanFinalizationBudget) Context() (context.Context, context.CancelFunc) {
+	if budget.parent.Err() == nil {
+		return context.WithTimeout(budget.parent, localFinalizationTimeout)
+	}
+	budget.mu.Lock()
+	defer budget.mu.Unlock()
+	if budget.ctx == nil {
+		budget.ctx, budget.cancel = context.WithTimeout(context.WithoutCancel(budget.parent), localFinalizationTimeout)
+	}
+	return budget.ctx, func() {}
+}
+
+func (budget *scanFinalizationBudget) Close() {
+	budget.mu.Lock()
+	cancel := budget.cancel
+	budget.cancel = nil
+	budget.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func finalizeScanReport(budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID, status string, summary []byte, finalReport report.Report) error {
+	finalizeCtx, cancel := budget.Context()
+	defer cancel()
+	reportErr := store.PersistScanReport(finalizeCtx, scanID, engagementID, finalReport)
+	statusErr := store.UpdateScanStatus(finalizeCtx, scanID, status, time.Now().UTC(), summary)
+	return errors.Join(
+		persistenceFailure("could not persist the final scan report", reportErr),
+		persistenceFailure("could not finalize the scan status", statusErr),
+	)
+}
+
+func persistenceFailure(message string, cause error) error {
+	if cause == nil {
+		return nil
+	}
+	return report.NewExecutionFailure(report.ErrorPersistenceFailed, "storage", message, false, cause)
+}
 
 func shouldPersistProgressReport(completed, total int) bool {
 	if total < 1 || completed < 1 {
@@ -688,7 +806,7 @@ func shouldPersistProgressReport(completed, total int) bool {
 	return completed%interval == 0
 }
 
-func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engagementID string, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult) error {
+func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) error {
 	var mu sync.Mutex
 	var firstErr error
 	completed := 0
@@ -696,18 +814,32 @@ func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engag
 		mu.Lock()
 		defer mu.Unlock()
 		completed++
+		attemptResult := taskResult
+		if previous, exists := results[taskResult.TaskID]; exists {
+			taskResult = mergeTaskResults(previous, taskResult)
+		}
 		results[taskResult.TaskID] = taskResult
-		safeContext := context.WithoutCancel(ctx)
+		safeContext, cancelFinalization := budget.Context()
+		defer cancelFinalization()
 		encoded, err := json.Marshal(taskResult)
+		attemptEncoded, attemptErr := json.Marshal(attemptResult)
 		if err == nil {
-			err = store.UpsertTask(safeContext, scanID, storage.TaskRecord{
+			err = attemptErr
+		}
+		if err == nil {
+			currentTask := storage.TaskRecord{
 				ID: taskResult.TaskID, ModuleID: taskResult.ModuleID, Status: string(taskResult.Status),
 				Target: taskResult.Target, Port: taskResult.Port, Reason: taskResult.Reason,
 				ResultJSON: encoded, StartedAt: taskResult.StartedAt, CompletedAt: taskResult.CompletedAt,
-			})
+			}
+			attemptTask := currentTask
+			attemptTask.Status, attemptTask.Reason = string(attemptResult.Status), attemptResult.Reason
+			attemptTask.ResultJSON = attemptEncoded
+			attemptTask.StartedAt, attemptTask.CompletedAt = attemptResult.StartedAt, attemptResult.CompletedAt
+			err = store.UpsertTaskForAttempt(safeContext, scanID, attemptNumber, currentTask, attemptTask)
 		}
 		if err == nil && shouldPersistProgressReport(completed, len(plan.Tasks)) {
-			currentReport := buildScanReport(scanID, plan.ProfileID, plan, results)
+			currentReport := buildScanReport(scanID, plan.ProfileID, plan, results, appVersion)
 			err = store.PersistScanReport(safeContext, scanID, engagementID, currentReport)
 		}
 		if err == nil {
@@ -718,33 +850,80 @@ func scheduleAndPersist(ctx context.Context, store *storage.Store, scanID, engag
 			}
 		}
 		if err != nil && firstErr == nil {
-			firstErr = err
+			firstErr = persistenceFailure("could not persist the scan checkpoint", err)
 		}
 	}
 	_ = (scanner.Scheduler{}).Run(ctx, plan, adapters, limits, progress)
 	return firstErr
 }
 
-func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[string]scanner.TaskResult) report.Report {
+func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[string]scanner.TaskResult, appVersions ...string) report.Report {
 	resultList := make([]scanner.TaskResult, 0, len(results))
+	plannedTasks := make(map[string]scanner.Task, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		plannedTasks[task.ID] = task
+	}
 	for _, result := range results {
+		if result.ModuleID != "" {
+			task, exists := plannedTasks[result.TaskID]
+			if !exists {
+				task = scanner.Task{ID: result.TaskID, ModuleID: result.ModuleID}
+			}
+			result = scanner.EnsureTaskChecks(task, result)
+		}
 		resultList = append(resultList, result)
 	}
 	sort.Slice(resultList, func(i, j int) bool { return resultList[i].TaskID < resultList[j].TaskID })
+	appVersion := "unknown"
+	if len(appVersions) > 0 && strings.TrimSpace(appVersions[0]) != "" {
+		appVersion = security.Redact(strings.TrimSpace(appVersions[0]))
+	}
+	moduleVersions := moduleVersionsForResults(resultList)
+	toolSnapshots := toolSnapshotsForResults(resultList)
+	toolVersions := map[string]string{
+		"penta":                appVersion,
+		"report_schema":        report.ReportSchemaVersion,
+		"configuration_schema": "unknown",
+		"normalization_schema": "unknown",
+	}
+	for moduleID, version := range moduleVersions {
+		toolVersions["module/"+moduleID] = version
+	}
+	for _, tool := range toolSnapshots {
+		if tool.UsageStatus == report.ToolUsageUsed {
+			toolVersions[tool.ToolID] = tool.DetectedVersion
+		}
+	}
 	result := report.Report{
 		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
-		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: profileID, Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...)},
-		Methodology: []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
+		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...)},
+		Methodology:     []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
+		ExecutionStatus: scanExecutionOutcome(len(plan.Tasks), resultList),
+		ToolVersions:    toolVersions, Tools: toolSnapshots,
+		Reproducibility: report.Reproducibility{
+			EngagementID: plan.EngagementID, AttemptNumber: plan.ExecutionAttempt, ScopeReference: plan.ScopeReference,
+			ProfileReference: profileID, ModuleVersions: moduleVersions,
+			ConfigurationDigest: scanConfigurationDigest(plan),
+		},
+		Warnings: append([]string(nil), plan.Warnings...),
 	}
+	setReproducibilityTimes(&result, plan, resultList, len(results) >= len(plan.Tasks) && len(plan.Tasks) > 0)
 	assetIndex := make(map[string]int)
 	evidenceSeen := make(map[string]bool)
-	findingSeen := make(map[string]bool)
-	relationSeen := make(map[string]bool)
+	findingIndex := make(map[string]int)
+	relationIndex := make(map[string]int)
 	for _, task := range resultList {
 		result.ModuleExecutions = append(result.ModuleExecutions, report.ModuleExecution{
-			ID: task.TaskID, ModuleID: task.ModuleID, ToolID: moduleToolID(task.ModuleID), Status: task.Status,
-			Reason: task.Reason, StartedAt: task.StartedAt, CompletedAt: task.CompletedAt, DurationMS: task.DurationMS,
+			ID: task.TaskID, ModuleID: task.ModuleID, ModuleVersion: taskVersionOrUnknown(task.ModuleVersion), ToolID: moduleToolID(task.ModuleID), Status: task.Status,
+			Reason: task.Reason, Failure: task.Failure, StartedAt: task.StartedAt, CompletedAt: task.CompletedAt, DurationMS: task.DurationMS,
+			Processes: append([]report.ProcessExecution(nil), task.ProcessExecutions...),
+			Checks:    append([]report.CheckResult(nil), task.Checks...),
 		})
+		lastExecution := &result.ModuleExecutions[len(result.ModuleExecutions)-1]
+		if len(lastExecution.Checks) > 0 {
+			coverage := report.SummarizeCoverage(lastExecution.Checks)
+			lastExecution.Coverage = &coverage
+		}
 		for _, evidence := range task.Evidence {
 			if evidence.ID == "" {
 				evidence.ID = stableReportID("evidence", evidence.Kind, evidence.SourceTool, evidence.Content, evidence.Summary)
@@ -766,26 +945,283 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 			assetIndex[asset.ID] = len(result.Assets)
 			result.Assets = append(result.Assets, asset)
 		}
+		taskFindingIDs := make(map[string]string, len(task.Findings))
 		for _, finding := range task.Findings {
+			originalID := finding.ID
+			key := findingKey(finding)
 			if finding.ID == "" {
-				finding.ID = stableReportID("finding", finding.Title, finding.Asset, finding.Service, finding.SourceTool)
+				finding.ID = stableReportID("finding", key)
 			}
-			if !findingSeen[finding.ID] {
-				findingSeen[finding.ID] = true
+			if index, exists := findingIndex[key]; exists {
+				result.Findings[index] = mergeTaskFindings([]report.Finding{result.Findings[index]}, []report.Finding{finding})[0]
+				if originalID != "" {
+					taskFindingIDs[originalID] = result.Findings[index].ID
+				}
+				taskFindingIDs[finding.ID] = result.Findings[index].ID
+			} else {
+				findingIndex[key] = len(result.Findings)
 				result.Findings = append(result.Findings, finding)
+				if originalID != "" {
+					taskFindingIDs[originalID] = finding.ID
+				}
+				taskFindingIDs[finding.ID] = finding.ID
 			}
 		}
 		for _, relation := range task.Relations {
+			if canonicalID := taskFindingIDs[relation.FromID]; canonicalID != "" {
+				relation.FromID = canonicalID
+			}
+			if canonicalID := taskFindingIDs[relation.ToID]; canonicalID != "" {
+				relation.ToID = canonicalID
+			}
 			if relation.ID == "" {
 				relation.ID = stableReportID("relation", relation.FromID, relation.ToID, string(relation.Type), relation.Source)
 			}
-			if !relationSeen[relation.ID] {
-				relationSeen[relation.ID] = true
+			key := relationKey(relation)
+			if index, exists := relationIndex[key]; exists {
+				result.Relations[index] = mergeTaskRelations([]report.Relation{result.Relations[index]}, []report.Relation{relation})[0]
+			} else {
+				relationIndex[key] = len(result.Relations)
 				result.Relations = append(result.Relations, relation)
 			}
 		}
 	}
+	result.Coverage = report.AggregateCoverage(result.ModuleExecutions)
 	return result
+}
+
+func decodeStoredTaskResult(stored storage.StoredScanTask, expected scanner.Task) (scanner.TaskResult, bool, error) {
+	if len(stored.ResultJSON) == 0 {
+		return scanner.TaskResult{}, false, nil
+	}
+	var result scanner.TaskResult
+	if err := json.Unmarshal(stored.ResultJSON, &result); err != nil {
+		return scanner.TaskResult{}, false, fmt.Errorf("decode task result: %w", err)
+	}
+	if result.TaskID != stored.ID || result.TaskID != expected.ID || result.ModuleID != stored.ModuleID || result.ModuleID != expected.ModuleID || string(result.Status) != stored.Status {
+		return scanner.TaskResult{}, false, fmt.Errorf("task result identity or status does not match its record and validated plan")
+	}
+	return result, true, nil
+}
+
+func mayReuseTaskCheckpoint(configurationCompatible, currentlyAuthorized bool) bool {
+	return configurationCompatible && currentlyAuthorized
+}
+
+func checkpointConfigurationCompatible(storedPlan, currentPlan scanner.Plan, savedReport *report.Report) bool {
+	storedDigest := scanConfigurationDigest(storedPlan)
+	if savedReport != nil && len(savedReport.Reproducibility.ConfigurationDigest) == sha256.Size*2 {
+		storedDigest = savedReport.Reproducibility.ConfigurationDigest
+	}
+	return storedDigest == scanConfigurationDigest(currentPlan)
+}
+
+func scanExecutionOutcome(plannedTasks int, results []scanner.TaskResult) report.ExecutionStatus {
+	if plannedTasks < 1 && len(results) == 0 {
+		return ""
+	}
+	if len(results) < plannedTasks {
+		return report.ExecutionRunning
+	}
+	allCompleted := len(results) > 0
+	for _, result := range results {
+		if result.Status == report.ExecutionCancelled {
+			return report.ExecutionCancelled
+		}
+		if result.Status != report.ExecutionCompleted {
+			allCompleted = false
+		}
+	}
+	if allCompleted {
+		return report.ExecutionCompleted
+	}
+	return report.ExecutionPartial
+}
+
+func moduleVersionsForResults(results []scanner.TaskResult) map[string]string {
+	versionsByModule := make(map[string]map[string]struct{})
+	for _, task := range results {
+		if task.ModuleID == "" {
+			continue
+		}
+		version := taskVersionOrUnknown(task.ModuleVersion)
+		if versionsByModule[task.ModuleID] == nil {
+			versionsByModule[task.ModuleID] = make(map[string]struct{})
+		}
+		versionsByModule[task.ModuleID][version] = struct{}{}
+	}
+	result := make(map[string]string, len(versionsByModule))
+	for moduleID, versions := range versionsByModule {
+		if len(versions) > 1 {
+			result[moduleID] = "mixed"
+			continue
+		}
+		for version := range versions {
+			result[moduleID] = version
+		}
+	}
+	return result
+}
+
+func taskVersionOrUnknown(version string) string {
+	if strings.TrimSpace(version) == "" {
+		return "unknown"
+	}
+	return security.Redact(strings.TrimSpace(version))
+}
+
+func toolSnapshotsForResults(results []scanner.TaskResult) []report.ToolSnapshot {
+	byID := make(map[string]report.ToolSnapshot)
+	addSnapshot := func(candidate report.ToolSnapshot) {
+		toolID := strings.TrimSpace(candidate.ToolID)
+		if toolID == "" {
+			return
+		}
+		candidate.ToolID = security.Redact(toolID)
+		if strings.TrimSpace(candidate.DisplayName) == "" {
+			candidate.DisplayName = candidate.ToolID
+		} else {
+			candidate.DisplayName = security.Redact(strings.TrimSpace(candidate.DisplayName))
+		}
+		if strings.TrimSpace(candidate.DetectedVersion) == "" {
+			candidate.DetectedVersion = "unknown"
+		} else {
+			candidate.DetectedVersion = security.Redact(strings.TrimSpace(candidate.DetectedVersion))
+		}
+		if candidate.VersionDetectionStatus == "" {
+			candidate.VersionDetectionStatus = report.VersionDetectionUnknown
+		}
+		if candidate.Availability == "" {
+			candidate.Availability = report.ToolAvailabilityUnknown
+		}
+		if candidate.UsageStatus == "" {
+			candidate.UsageStatus = report.ToolUsageNotUsed
+		}
+		candidate.DetectionError = security.Redact(candidate.DetectionError)
+		if existing, exists := byID[candidate.ToolID]; exists {
+			if existing.DetectedVersion != candidate.DetectedVersion && existing.DetectedVersion != "unknown" && candidate.DetectedVersion != "unknown" {
+				existing.DetectedVersion = "unknown"
+				existing.VersionDetectionStatus = report.VersionDetectionConflicted
+				existing.DetectionError = "multiple executions reported different tool versions"
+			} else if existing.DetectedVersion == "unknown" && candidate.DetectedVersion != "unknown" && existing.VersionDetectionStatus != report.VersionDetectionConflicted {
+				existing.DetectedVersion = candidate.DetectedVersion
+				existing.VersionDetectionStatus = candidate.VersionDetectionStatus
+			}
+			if candidate.UsageStatus == report.ToolUsageUsed {
+				existing.UsageStatus = report.ToolUsageUsed
+				existing.Availability = report.ToolAvailabilityAvailable
+			}
+			if existing.DetectionError == "" {
+				existing.DetectionError = candidate.DetectionError
+			}
+			byID[candidate.ToolID] = existing
+		} else {
+			byID[candidate.ToolID] = candidate
+		}
+	}
+	for _, task := range results {
+		for _, process := range task.ProcessExecutions {
+			toolID := strings.TrimSpace(process.ToolID)
+			if toolID == "" {
+				continue
+			}
+			name := strings.TrimSpace(process.ToolName)
+			if name == "" {
+				name = toolID
+			}
+			version := strings.TrimSpace(process.ToolVersion)
+			if version == "" {
+				version = "unknown"
+			}
+			versionStatus := process.VersionDetectionStatus
+			if versionStatus == "" {
+				versionStatus = report.VersionDetectionUnknown
+				if version != "unknown" {
+					versionStatus = report.VersionDetectionDetected
+				}
+			}
+			availability := process.Availability
+			if availability == "" {
+				availability = report.ToolAvailabilityUnknown
+				if process.ProcessStartedAt != nil {
+					availability = report.ToolAvailabilityAvailable
+				} else if process.Status == report.ExecutionSkippedMissingTool || process.Status == report.ExecutionSkippedUnverifiedTool {
+					availability = report.ToolAvailabilityUnavailable
+				}
+			}
+			usage := process.UsageStatus
+			if usage == "" {
+				usage = report.ToolUsageNotUsed
+				if process.ProcessStartedAt != nil {
+					usage = report.ToolUsageUsed
+				}
+			}
+			candidate := report.ToolSnapshot{
+				ToolID: toolID, DisplayName: security.Redact(name), DetectedVersion: security.Redact(version),
+				VersionDetectionStatus: versionStatus, Availability: availability,
+				DetectionError: security.Redact(process.DetectionError), UsageStatus: usage,
+			}
+			addSnapshot(candidate)
+		}
+		for _, candidate := range task.ToolSnapshots {
+			addSnapshot(candidate)
+		}
+	}
+	ids := make([]string, 0, len(byID))
+	for id := range byID {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	result := make([]report.ToolSnapshot, 0, len(ids))
+	for _, id := range ids {
+		result = append(result, byID[id])
+	}
+	return result
+}
+
+func scanConfigurationDigest(plan scanner.Plan) string {
+	canonical := plan
+	canonical.ExecutionAttempt = 0
+	canonical.Warnings = nil
+	canonical.Tasks = append([]scanner.Task(nil), plan.Tasks...)
+	for index := range canonical.Tasks {
+		canonical.Tasks[index].ID = ""
+		canonical.Tasks[index].Dependencies = nil
+		canonical.Tasks[index].InitialStatus = ""
+		canonical.Tasks[index].InitialReason = ""
+	}
+	encoded, _ := json.Marshal(canonical)
+	digest := sha256.Sum256(encoded)
+	return hex.EncodeToString(digest[:])
+}
+
+func setReproducibilityTimes(output *report.Report, plan scanner.Plan, results []scanner.TaskResult, complete bool) {
+	if output == nil {
+		return
+	}
+	var started, completed time.Time
+	for _, task := range results {
+		if !task.StartedAt.IsZero() && (started.IsZero() || task.StartedAt.Before(started)) {
+			started = task.StartedAt
+		}
+		if !task.CompletedAt.IsZero() && (completed.IsZero() || task.CompletedAt.After(completed)) {
+			completed = task.CompletedAt
+		}
+	}
+	if started.IsZero() && len(results) == 0 && len(plan.Tasks) == 0 {
+		return
+	}
+	if !started.IsZero() {
+		output.Reproducibility.ExecutionStartedAt = &started
+	}
+	if complete && !completed.IsZero() {
+		output.Reproducibility.ExecutionCompletedAt = &completed
+	}
+}
+
+func scopeReference(scopeYAML string) string {
+	digest := sha256.Sum256([]byte(scopeYAML))
+	return "sha256:" + hex.EncodeToString(digest[:])
 }
 
 func mergeServices(existing, incoming []report.Service) []report.Service {
@@ -811,17 +1247,18 @@ func serviceIdentity(service report.Service) string {
 }
 
 func mergeStrings(existing, incoming []string) []string {
-	seen := make(map[string]bool, len(existing))
-	for _, item := range existing {
+	merged := append([]string(nil), existing...)
+	seen := make(map[string]bool, len(merged))
+	for _, item := range merged {
 		seen[item] = true
 	}
 	for _, item := range incoming {
 		if item != "" && !seen[item] {
 			seen[item] = true
-			existing = append(existing, item)
+			merged = append(merged, item)
 		}
 	}
-	return existing
+	return merged
 }
 
 func writeScanResult(cmd *cobra.Command, scanReport report.Report, outputPath string, jsonOutput bool) error {
@@ -835,18 +1272,28 @@ func writeScanResult(cmd *cobra.Command, scanReport report.Report, outputPath st
 	if jsonOutput {
 		return report.WriteJSON(cmd.OutOrStdout(), scanReport)
 	}
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "SCAN_ID: %s\nTasks: %d\nFindings: %d\n", scanReport.ID, len(scanReport.ModuleExecutions), len(scanReport.Findings)); err != nil {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "SCAN_ID: %s\nTasks: %d\nFindings: %d\n", security.EscapeTerminalControls(scanReport.ID), len(scanReport.ModuleExecutions), len(scanReport.Findings)); err != nil {
 		return err
+	}
+	for _, warning := range scanReport.Warnings {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Warning: %s\n", security.EscapeTerminalControls(security.Redact(warning))); err != nil {
+			return err
+		}
 	}
 	for _, execution := range scanReport.ModuleExecutions {
 		if execution.Status == report.ExecutionCompleted {
 			continue
 		}
-		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s", execution.ModuleID, execution.Status); err != nil {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s", security.EscapeTerminalControls(execution.ModuleID), security.EscapeTerminalControls(string(execution.Status))); err != nil {
 			return err
 		}
 		if execution.Reason != "" {
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), " — %s", security.Redact(execution.Reason)); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), " — %s", security.EscapeTerminalControls(security.Redact(execution.Reason))); err != nil {
+				return err
+			}
+		}
+		if execution.Failure != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), " [%s; component=%s; retryable=%t]", security.EscapeTerminalControls(string(execution.Failure.Code)), security.EscapeTerminalControls(security.Redact(execution.Failure.Component)), execution.Failure.Retryable); err != nil {
 				return err
 			}
 		}
@@ -855,7 +1302,7 @@ func writeScanResult(cmd *cobra.Command, scanReport report.Report, outputPath st
 		}
 	}
 	if outputPath != "" {
-		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Report: %s\n", outputPath)
+		_, err := fmt.Fprintf(cmd.OutOrStdout(), "Report: %s\n", security.EscapeTerminalControls(outputPath))
 		return err
 	}
 	return nil
@@ -917,6 +1364,20 @@ func applyRequestedTimeout(plan *scanner.Plan, requested time.Duration) {
 		if plan.Tasks[i].Timeout <= 0 || requested < plan.Tasks[i].Timeout {
 			plan.Tasks[i].Timeout = requested
 		}
+		syncTaskCheckBudgets(&plan.Tasks[i])
+	}
+}
+
+func syncTaskCheckBudgets(task *scanner.Task) {
+	if task == nil {
+		return
+	}
+	budget := task.Timeout.Milliseconds()
+	if budget < 0 {
+		budget = 0
+	}
+	for index := range task.Checks {
+		task.Checks[index].ConfiguredBudgetMS = budget
 	}
 }
 

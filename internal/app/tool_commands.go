@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 	"penta/internal/config"
+	"penta/internal/security"
 	toolmanager "penta/internal/tools"
 )
 
@@ -182,7 +183,7 @@ func writeSetupResult(cmd *cobra.Command, manager *toolmanager.Manager, report t
 			return err
 		}
 		if reportPath != "" {
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "report: %s\n", reportPath); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "report: %s\n", displayTerminalText(reportPath)); err != nil {
 				return err
 			}
 		}
@@ -209,7 +210,7 @@ func writeToolStatuses(writer io.Writer, statuses []toolmanager.ToolStatus) erro
 				detail = status.Message
 			}
 		}
-		if _, err := fmt.Fprintf(writer, "%-22s %-16s %-16s %s\n", status.ToolID, status.Status, version, detail); err != nil {
+		if _, err := fmt.Fprintf(writer, "%-22s %-16s %-16s %s\n", displayTerminalText(status.ToolID), displayTerminalText(string(status.Status)), displayTerminalText(version), displayTerminalText(detail)); err != nil {
 			return err
 		}
 	}
@@ -226,11 +227,15 @@ func writeInstallResults(writer io.Writer, results []toolmanager.InstallResult) 
 		if message == "" {
 			message = result.Path
 		}
-		if _, err := fmt.Fprintf(writer, "%-22s %-16s %-16s %s\n", result.ToolID, result.Status, version, message); err != nil {
+		if _, err := fmt.Fprintf(writer, "%-22s %-16s %-16s %s\n", displayTerminalText(result.ToolID), displayTerminalText(string(result.Status)), displayTerminalText(version), displayTerminalText(message)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func displayTerminalText(value string) string {
+	return security.EscapeTerminalControls(security.Redact(value))
 }
 
 func writeJSON(writer io.Writer, value any) error {

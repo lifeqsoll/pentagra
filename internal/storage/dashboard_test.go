@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -11,6 +12,21 @@ import (
 
 	"penta/internal/report"
 )
+
+func TestGraphWhereKeepsSearchAndTypeFiltersParameterized(t *testing.T) {
+	injected := `x%' OR 1=1 --`
+	where, args := graphWhere(GraphQuery{Search: "  " + injected + "  ", Types: []string{"host", "finding' OR 1=1 --"}})
+	want := "WHERE instr(lower(n.label), lower(?)) > 0 AND lower(n.type) IN (?,?)"
+	if where != want || len(args) != 3 || args[0] != injected || args[1] != "host" || args[2] != "finding' OR 1=1 --" {
+		t.Fatalf("graphWhere()=%q args=%#v, want parameterized filters %q", where, args, want)
+	}
+	if strings.Contains(where, injected) || strings.Contains(where, "finding'") {
+		t.Fatalf("untrusted filter value was interpolated into SQL: %q", where)
+	}
+	if emptyWhere, emptyArgs := graphWhere(GraphQuery{}); emptyWhere != "" || len(emptyArgs) != 0 {
+		t.Fatalf("empty graph query filters=%q/%#v, want empty", emptyWhere, emptyArgs)
+	}
+}
 
 func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
@@ -30,10 +46,10 @@ func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 		Assets: []report.Asset{
 			{ID: "domain-1", Type: "domain", Name: "example.test", Confidence: 1, EvidenceIDs: []string{"evidence-1"}},
 			{ID: "ip-1", Type: "ip", Address: "192.0.2.8", Confidence: 1, EvidenceIDs: []string{"evidence-1"}},
-			{ID: "host-1", Type: "host", Name: "example.test", Address: "192.0.2.8", Confidence: 1, EvidenceIDs: []string{"evidence-1"}, Services: []report.Service{{ID: "service-1", Port: 443, Protocol: "tcp", Name: "https", Confidence: 1, EvidenceIDs: []string{"evidence-1"}}}},
+			{ID: "host-1", Type: "host", Name: "example.test", Address: "192.0.2.8", Confidence: 1, EvidenceIDs: []string{"evidence-1"}, Services: []report.Service{{ID: "service-1", Port: 443, Protocol: "tcp", Name: "https", ConfidenceClass: report.ConfidenceSelfReported, ConfidenceRationale: "The banner may be spoofed.", VerificationStatus: report.VerificationUnverified, EvidenceIDs: []string{"evidence-1"}}}},
 		},
-		Evidence:  []report.Evidence{{ID: "evidence-1", Kind: "http-response", SourceTool: "fixture", Content: "Authorization: Bearer abcdefghijklmnop", CollectedAt: started}},
-		Findings:  []report.Finding{{ID: "finding-1", Title: "Example finding", Description: "Fixture evidence confirms this configuration.", Rationale: "A test finding rationale.", Severity: "medium", Asset: "host-1", Service: "service-1", EvidenceID: "evidence-1", Confidence: 0.9}},
+		Evidence:  []report.Evidence{{ID: "evidence-1", Kind: "http-response", SourceTool: "fixture", CollectorID: "nmap", SourceType: report.EvidenceSourceSelfReported, ObservationType: "service_banner", ObservedValue: "PHP 7.4.33", Interpretation: "service claims PHP 7.4.33", ConfidenceClass: report.ConfidenceSelfReported, ConfidenceRationale: "The banner may be spoofed.", VerificationStatus: report.VerificationUnverified, Content: "Authorization: Bearer abcdefghijklmnop", CollectedAt: started}},
+		Findings:  []report.Finding{{ID: "finding-1", Title: "Example finding", Description: "Fixture evidence confirms this configuration.", Rationale: "A test finding rationale.", Severity: "medium", Asset: "host-1", Service: "service-1", EvidenceID: "evidence-1", LifecycleEvidenceIDs: []string{"evidence-1"}, Status: report.FindingStatusUnderReview, Confidence: 0.9}},
 		Relations: []report.Relation{{ID: "relation-1", FromID: "domain-1", ToID: "ip-1", Type: report.RelationResolvesTo, Source: "fixture", Confidence: 1, EvidenceIDs: []string{"evidence-1"}}},
 	}
 	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, reportValue); err != nil {
@@ -54,11 +70,40 @@ func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 	if len(graph.Nodes) != 6 || len(graph.Edges) < 2 {
 		t.Fatalf("graph omitted persisted entities or evidence: nodes=%d edges=%d", len(graph.Nodes), len(graph.Edges))
 	}
+	if err := store.ValidateGraphIntegrity(ctx); err != nil {
+		t.Fatalf("ValidateGraphIntegrity() rejected the persisted graph: %v", err)
+	}
 	var evidenceID string
+	var serviceClass any
 	for _, node := range graph.Nodes {
+		if node.Confidence != nil {
+			t.Errorf("dashboard exposed an uncalibrated numeric node confidence: %#v", node)
+		}
 		if node.Type == "evidence" {
 			evidenceID = node.ID
 		}
+		if node.Type == "service" && node.Label == "https" {
+			serviceClass = node.Metadata["confidence_class"]
+		}
+		if node.Type == "finding" {
+			if node.Status != report.FindingStatusUnderReview || node.Metadata["classification"] != string(report.FindingPotentialIssue) {
+				t.Fatalf("finding lifecycle/classification was not exposed to the Dashboard: %#v", node)
+			}
+			if refs, ok := node.Metadata["evidence_ids"].([]any); !ok || len(refs) != 1 {
+				t.Fatalf("finding evidence references were not exposed to the Dashboard: %#v", node.Metadata["evidence_ids"])
+			}
+			if refs, ok := node.Metadata["lifecycle_evidence_ids"].([]any); !ok || len(refs) != 1 {
+				t.Fatalf("finding lifecycle evidence was not exposed to the Dashboard: %#v", node.Metadata["lifecycle_evidence_ids"])
+			}
+		}
+	}
+	for _, edge := range graph.Edges {
+		if edge.Confidence != nil {
+			t.Errorf("dashboard exposed an uncalibrated numeric relation confidence: %#v", edge)
+		}
+	}
+	if serviceClass != string(report.ConfidenceSelfReported) {
+		t.Fatalf("service confidence classification was not persisted: %#v", serviceClass)
 	}
 	if evidenceID == "" {
 		t.Fatal("graph has no evidence node")
@@ -70,8 +115,11 @@ func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 	if strings.Contains(evidence.Content, "abcdefghijklmnop") || !strings.Contains(evidence.Content, "[REDACTED]") {
 		t.Fatalf("evidence secret was not redacted: %q", evidence.Content)
 	}
+	if evidence.Metadata["collector_id"] != "nmap" || evidence.Metadata["source_type"] != report.EvidenceSourceSelfReported || evidence.Metadata["interpretation"] != "service claims PHP 7.4.33" {
+		t.Fatalf("evidence provenance was not persisted for the Dashboard: %#v", evidence.Metadata)
+	}
 	scans, err := store.ListDashboardScans(ctx, 10)
-	if err != nil || len(scans) != 1 || scans[0].ID != scan.ID || scans[0].Status != "completed" {
+	if err != nil || len(scans) != 1 || scans[0].ID != scan.ID || scans[0].Status != "completed" || scans[0].Engagement != scan.EngagementName {
 		t.Fatalf("ListDashboardScans() = %#v, %v", scans, err)
 	}
 	timeline, err := store.ListDashboardTimeline(ctx, 100)
@@ -82,10 +130,148 @@ func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 	for _, event := range timeline {
 		if event.Label == "Example finding" && event.EventType == "finding" {
 			foundFinding = true
+			if event.Timestamp == nil || !event.Timestamp.Equal(started) {
+				t.Fatalf("finding timeline event lost its report observation time: %#v", event)
+			}
 		}
 	}
 	if !foundFinding {
 		t.Fatalf("timeline omitted finding event: %#v", timeline)
+	}
+}
+
+func TestValidateGraphIntegrityAcceptsEmptyAndLargeSyntheticGraphs(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.ValidateGraphIntegrity(ctx); err != nil {
+		t.Fatalf("empty graph should be valid: %v", err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	const nodeCount = 2500
+	for index := 0; index < nodeCount; index++ {
+		id := fmt.Sprintf("synthetic-node-%04d", index)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, type, label) VALUES (?, 'synthetic', ?)`, id, id); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic node %d: %v", index, err)
+		}
+	}
+	for index := 0; index < nodeCount-1; index++ {
+		id := fmt.Sprintf("synthetic-edge-%04d", index)
+		source, target := fmt.Sprintf("synthetic-node-%04d", index), fmt.Sprintf("synthetic-node-%04d", index+1)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type) VALUES (?, ?, ?, 'RELATED_TO')`, id, source, target); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic edge %d: %v", index, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if err := store.ValidateGraphIntegrity(ctx); err != nil {
+		t.Fatalf("large valid synthetic graph should pass integrity check: %v", err)
+	}
+}
+
+func TestValidateGraphIntegrityDetectsMissingGraphNodes(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if _, err := store.db.ExecContext(ctx, `PRAGMA foreign_keys=OFF`); err != nil {
+		t.Fatalf("disable foreign keys for synthetic corruption fixture: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type) VALUES ('missing-node-edge', 'missing-source', 'missing-target', 'RELATED_TO')`); err != nil {
+		t.Fatalf("insert missing-node fixture: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatalf("restore foreign keys after synthetic corruption fixture: %v", err)
+	}
+	if err := store.ValidateGraphIntegrity(ctx); err == nil || !strings.Contains(err.Error(), "foreign key violation in graph_edges") {
+		t.Fatalf("ValidateGraphIntegrity() error = %v, want graph edge FK violation", err)
+	}
+}
+
+func TestValidateGraphIntegrityRejectsEvidenceEdgeToNonEvidenceNode(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	scan := ScanRecord{
+		ID: "scan-invalid-evidence-edge", EngagementID: "eng-invalid-evidence-edge", EngagementName: "local fixture",
+		ProfileID: "web-application", Preset: "passive", Status: "completed",
+		ScopeYAML: "engagement:\n  authorized: true\n", Targets: []string{"127.0.0.1"},
+		StartedAt: time.Date(2026, 12, 2, 12, 0, 0, 0, time.UTC),
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	for _, node := range []struct{ id, kind string }{{"asset-node", "host"}, {"wrong-evidence-node", "host"}} {
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO graph_nodes(id, scan_id, type, label) VALUES (?, ?, ?, ?)`, node.id, scan.ID, node.kind, node.id); err != nil {
+			t.Fatalf("insert %s: %v", node.id, err)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO graph_edges(id, source_id, target_id, type) VALUES ('invalid-evidence-edge', 'asset-node', 'wrong-evidence-node', 'EVIDENCED_BY')`); err != nil {
+		t.Fatalf("insert semantically invalid but foreign-key-valid edge: %v", err)
+	}
+	if err := store.ValidateGraphIntegrity(ctx); err == nil || !strings.Contains(err.Error(), "does not target evidence from the same scan") {
+		t.Fatalf("ValidateGraphIntegrity() error = %v, want evidence target violation", err)
+	}
+}
+
+func TestValidateGraphIntegrityRequiresEvidenceNodesAndRecordsToMatch(t *testing.T) {
+	for _, fixture := range []struct {
+		name       string
+		insertSQL  string
+		arguments  func(string) []any
+		wantPhrase string
+	}{
+		{
+			name:       "evidence node without record",
+			insertSQL:  `INSERT INTO graph_nodes(id, scan_id, type, label) VALUES (?, ?, 'evidence', 'synthetic orphan')`,
+			arguments:  func(scanID string) []any { return []any{"orphan-evidence-node", scanID} },
+			wantPhrase: "has no matching evidence record",
+		},
+		{
+			name:      "evidence record without node",
+			insertSQL: `INSERT INTO evidence(id, scan_id, kind, content, created_at) VALUES (?, ?, 'fixture', 'synthetic', ?)`,
+			arguments: func(scanID string) []any {
+				return []any{"orphan-evidence-record", scanID, formatTime(time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC))}
+			},
+			wantPhrase: "has no matching graph node",
+		},
+	} {
+		t.Run(fixture.name, func(t *testing.T) {
+			store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+			if err != nil {
+				t.Fatalf("Open(): %v", err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			scan := ScanRecord{
+				ID: "scan-evidence-integrity", EngagementID: "eng-evidence-integrity", EngagementName: "fixture lab",
+				ProfileID: "web-application", Status: "completed", ScopeYAML: "engagement:\n  authorized: true\n",
+				Targets: []string{"127.0.0.1"}, StartedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+			}
+			if err := store.CreateScan(ctx, scan); err != nil {
+				t.Fatalf("CreateScan(): %v", err)
+			}
+			if _, err := store.db.ExecContext(ctx, fixture.insertSQL, fixture.arguments(scan.ID)...); err != nil {
+				t.Fatalf("insert integrity fixture: %v", err)
+			}
+			if err := store.ValidateGraphIntegrity(ctx); err == nil || !strings.Contains(err.Error(), fixture.wantPhrase) {
+				t.Fatalf("ValidateGraphIntegrity() error=%v, want %q", err, fixture.wantPhrase)
+			}
+		})
 	}
 }
 

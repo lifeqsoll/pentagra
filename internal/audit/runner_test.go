@@ -181,7 +181,7 @@ func TestProxyVPNRemoteReportLinksOnlyExplicitHeaderEvidence(t *testing.T) {
 		if err := json.Unmarshal([]byte(evidence.Content), &candidates); err != nil {
 			t.Fatalf("decode panel candidates: %v", err)
 		}
-		if len(candidates) != 1 || candidates[0].ProductID != "remnawave" || candidates[0].Confidence > 25 || len(candidates[0].EvidenceIDs) != 1 || candidates[0].EvidenceIDs[0] != "header-1" {
+		if len(candidates) != 1 || candidates[0].ProductID != "remnawave" || candidates[0].ConfidenceClass != report.ConfidenceSelfReported || candidates[0].VerificationStatus != report.VerificationUnverified || len(candidates[0].EvidenceIDs) != 1 || candidates[0].EvidenceIDs[0] != "header-1" {
 			t.Fatalf("panel candidate = %#v", candidates)
 		}
 	}

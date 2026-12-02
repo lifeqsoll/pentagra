@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"penta/internal/autodetect"
 	"penta/internal/scope"
+	"penta/internal/security"
 	"penta/internal/target"
 	"penta/internal/wizard"
 )
@@ -189,11 +190,14 @@ func runQuestionnaire(input io.Reader, output io.Writer, questionnaire *wizard.Q
 }
 
 func writeDetectionText(writer io.Writer, output detectOutput) error {
+	display := func(value string) string {
+		return security.EscapeTerminalControls(security.Redact(value))
+	}
 	if _, err := fmt.Fprintln(writer, "PENTAGRA AUTO-DETECT"); err != nil {
 		return err
 	}
 	for _, item := range output.Targets {
-		if _, err := fmt.Fprintf(writer, "\nTarget: %s (%s)\n", displayTarget(item.Target), item.Status); err != nil {
+		if _, err := fmt.Fprintf(writer, "\nTarget: %s (%s)\n", display(displayTarget(item.Target)), display(item.Status)); err != nil {
 			return err
 		}
 	}
@@ -201,7 +205,11 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		return err
 	}
 	for _, fingerprint := range output.Fingerprints {
-		if _, err := fmt.Fprintf(writer, "  [%3.0f%%] %-32s %s\n", fingerprint.Confidence, fingerprint.Name, fingerprint.Target); err != nil {
+		class := string(fingerprint.ConfidenceClass)
+		if class == "" {
+			class = "unknown"
+		}
+		if _, err := fmt.Fprintf(writer, "  [%s] %-32s %s\n", display(class), display(fingerprint.Name), display(fingerprint.Target)); err != nil {
 			return err
 		}
 	}
@@ -209,7 +217,7 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		return err
 	}
 	for _, evidence := range output.Evidence {
-		if _, err := fmt.Fprintf(writer, "  %s %s: %s\n", evidence.ID, evidence.Target, evidence.Summary); err != nil {
+		if _, err := fmt.Fprintf(writer, "  %s %s: %s\n", display(evidence.ID), display(evidence.Target), display(evidence.Summary)); err != nil {
 			return err
 		}
 	}
@@ -217,7 +225,7 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		return err
 	}
 	for _, unknown := range output.Unknown {
-		if _, err := fmt.Fprintf(writer, "  [UNKNOWN] %s\n", unknown); err != nil {
+		if _, err := fmt.Fprintf(writer, "  [UNKNOWN] %s\n", display(unknown)); err != nil {
 			return err
 		}
 	}
@@ -225,7 +233,11 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		return err
 	}
 	for _, recommendation := range output.Recommendations {
-		if _, err := fmt.Fprintf(writer, "  [%3.0f%%] %-24s %-10s %s\n", recommendation.Confidence, recommendation.ProfileID, recommendation.Status, recommendation.Name); err != nil {
+		class := string(recommendation.ConfidenceClass)
+		if class == "" {
+			class = "unknown"
+		}
+		if _, err := fmt.Fprintf(writer, "  [%s] %-24s %-10s %s\n", display(class), display(recommendation.ProfileID), display(recommendation.Status), display(recommendation.Name)); err != nil {
 			return err
 		}
 	}
@@ -233,7 +245,7 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		return err
 	}
 	for _, limitation := range output.Limitations {
-		if _, err := fmt.Fprintf(writer, "  - %s\n", limitation); err != nil {
+		if _, err := fmt.Fprintf(writer, "  - %s\n", display(limitation)); err != nil {
 			return err
 		}
 	}
@@ -249,7 +261,7 @@ func writeDetectionText(writer io.Writer, output detectOutput) error {
 		if answer.Skipped {
 			value = "skipped"
 		}
-		if _, err := fmt.Fprintf(writer, "  %s: %s\n", field, value); err != nil {
+		if _, err := fmt.Fprintf(writer, "  %s: %s\n", display(field), display(value)); err != nil {
 			return err
 		}
 	}

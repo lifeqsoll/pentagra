@@ -1,6 +1,7 @@
 package report
 
 import (
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"strings"
@@ -19,11 +20,51 @@ type Report struct {
 	Evidence           []Evidence        `json:"evidence,omitempty"`
 	Relations          []Relation        `json:"relations,omitempty"`
 	ModuleExecutions   []ModuleExecution `json:"module_executions,omitempty"`
+	ExecutionStatus    ExecutionStatus   `json:"execution_status,omitempty"`
+	Coverage           *CoverageSummary  `json:"coverage,omitempty"`
+	Warnings           []string          `json:"warnings,omitempty"`
 	Recommendations    []string          `json:"recommendations,omitempty"`
 	RemediationRoadmap []RoadmapItem     `json:"remediation_roadmap,omitempty"`
 	RetestResults      []RetestResult    `json:"retest_results,omitempty"`
 	ToolVersions       map[string]string `json:"tool_versions,omitempty"`
+	Tools              []ToolSnapshot    `json:"tools,omitempty"`
+	Reproducibility    Reproducibility   `json:"reproducibility,omitempty"`
 	Appendix           []string          `json:"appendix,omitempty"`
+}
+
+const ReportSchemaVersion = "2"
+
+const (
+	VersionDetectionDetected    = "detected"
+	VersionDetectionUnknown     = "unknown"
+	VersionDetectionFailed      = "failed"
+	VersionDetectionConflicted  = "conflicted"
+	ToolAvailabilityAvailable   = "available"
+	ToolAvailabilityUnavailable = "unavailable"
+	ToolAvailabilityUnknown     = "unknown"
+	ToolUsageUsed               = "used"
+	ToolUsageNotUsed            = "not_used"
+)
+
+type ToolSnapshot struct {
+	ToolID                 string `json:"tool_id"`
+	DisplayName            string `json:"display_name"`
+	DetectedVersion        string `json:"detected_version"`
+	VersionDetectionStatus string `json:"version_detection_status"`
+	Availability           string `json:"availability"`
+	DetectionError         string `json:"detection_error,omitempty"`
+	UsageStatus            string `json:"usage_status"`
+}
+
+type Reproducibility struct {
+	EngagementID         string            `json:"engagement_id,omitempty"`
+	AttemptNumber        int               `json:"attempt_number,omitempty"`
+	ScopeReference       string            `json:"scope_reference,omitempty"`
+	ProfileReference     string            `json:"profile_reference,omitempty"`
+	ModuleVersions       map[string]string `json:"module_versions,omitempty"`
+	ConfigurationDigest  string            `json:"configuration_digest,omitempty"`
+	ExecutionStartedAt   *time.Time        `json:"execution_started_at,omitempty"`
+	ExecutionCompletedAt *time.Time        `json:"execution_completed_at,omitempty"`
 }
 
 type AuditScope struct {
@@ -33,64 +74,98 @@ type AuditScope struct {
 }
 
 type Asset struct {
-	ID          string         `json:"id,omitempty"`
-	Type        string         `json:"type"`
-	Name        string         `json:"name,omitempty"`
-	Address     string         `json:"address,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Source      string         `json:"source,omitempty"`
-	Confidence  float64        `json:"confidence,omitempty"`
-	EvidenceIDs []string       `json:"evidence_ids,omitempty"`
-	Services    []Service      `json:"services,omitempty"`
-	Metadata    map[string]any `json:"metadata,omitempty"`
+	ID                  string             `json:"id,omitempty"`
+	Type                string             `json:"type"`
+	Name                string             `json:"name,omitempty"`
+	Address             string             `json:"address,omitempty"`
+	Description         string             `json:"description,omitempty"`
+	Source              string             `json:"source,omitempty"`
+	Confidence          float64            `json:"confidence,omitempty"`
+	ConfidenceClass     ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string             `json:"confidence_rationale,omitempty"`
+	VerificationStatus  VerificationStatus `json:"verification_status,omitempty"`
+	EvidenceIDs         []string           `json:"evidence_ids,omitempty"`
+	Services            []Service          `json:"services,omitempty"`
+	Metadata            map[string]any     `json:"metadata,omitempty"`
 }
 
 type Service struct {
-	ID          string   `json:"id,omitempty"`
-	Port        int      `json:"port"`
-	Protocol    string   `json:"protocol"`
-	State       string   `json:"state,omitempty"`
-	Name        string   `json:"name,omitempty"`
-	Version     string   `json:"version,omitempty"`
-	Source      string   `json:"source,omitempty"`
-	Confidence  float64  `json:"confidence,omitempty"`
-	EvidenceIDs []string `json:"evidence_ids,omitempty"`
+	ID                  string             `json:"id,omitempty"`
+	Port                int                `json:"port"`
+	Protocol            string             `json:"protocol"`
+	State               string             `json:"state,omitempty"`
+	Name                string             `json:"name,omitempty"`
+	Version             string             `json:"version,omitempty"`
+	Source              string             `json:"source,omitempty"`
+	Confidence          float64            `json:"confidence,omitempty"`
+	ConfidenceClass     ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string             `json:"confidence_rationale,omitempty"`
+	VerificationStatus  VerificationStatus `json:"verification_status,omitempty"`
+	EvidenceIDs         []string           `json:"evidence_ids,omitempty"`
 }
 
 type Finding struct {
-	ID              string   `json:"id,omitempty"`
-	Title           string   `json:"title"`
-	Description     string   `json:"description,omitempty"`
-	Rationale       string   `json:"rationale,omitempty"`
-	Category        string   `json:"category,omitempty"`
-	Severity        string   `json:"severity"`
-	CVSS            *float64 `json:"cvss,omitempty"`
-	CWE             string   `json:"cwe,omitempty"`
-	CVE             string   `json:"cve,omitempty"`
-	Asset           string   `json:"affected_asset,omitempty"`
-	Service         string   `json:"affected_service,omitempty"`
-	EvidenceID      string   `json:"evidence_id,omitempty"`
-	EvidenceIDs     []string `json:"evidence_ids,omitempty"`
-	SourceTool      string   `json:"source_tool,omitempty"`
-	Confidence      float64  `json:"confidence,omitempty"`
-	Reproducibility string   `json:"reproducibility,omitempty"`
-	Impact          string   `json:"impact,omitempty"`
-	Remediation     string   `json:"remediation,omitempty"`
-	References      []string `json:"references,omitempty"`
-	FirstSeen       string   `json:"first_seen,omitempty"`
-	LastSeen        string   `json:"last_seen,omitempty"`
-	Status          string   `json:"status,omitempty"`
+	ID                   string                `json:"id,omitempty"`
+	Title                string                `json:"title"`
+	Description          string                `json:"description,omitempty"`
+	Rationale            string                `json:"rationale,omitempty"`
+	Category             string                `json:"category,omitempty"`
+	Severity             string                `json:"severity"`
+	CVSS                 *float64              `json:"cvss,omitempty"`
+	CWE                  string                `json:"cwe,omitempty"`
+	CVE                  string                `json:"cve,omitempty"`
+	Asset                string                `json:"affected_asset,omitempty"`
+	Service              string                `json:"affected_service,omitempty"`
+	EvidenceID           string                `json:"evidence_id,omitempty"`
+	EvidenceIDs          []string              `json:"evidence_ids,omitempty"`
+	SourceTool           string                `json:"source_tool,omitempty"`
+	Confidence           float64               `json:"confidence,omitempty"`
+	ConfidenceClass      ConfidenceClass       `json:"confidence_class,omitempty"`
+	ConfidenceRationale  string                `json:"confidence_rationale,omitempty"`
+	VerificationStatus   VerificationStatus    `json:"verification_status,omitempty"`
+	Reproducibility      string                `json:"reproducibility,omitempty"`
+	Impact               string                `json:"impact,omitempty"`
+	Remediation          string                `json:"remediation,omitempty"`
+	Classification       FindingClassification `json:"classification,omitempty"`
+	References           []string              `json:"references,omitempty"`
+	LifecycleEvidenceIDs []string              `json:"lifecycle_evidence_ids,omitempty"`
+	FirstSeen            string                `json:"first_seen,omitempty"`
+	LastSeen             string                `json:"last_seen,omitempty"`
+	Status               string                `json:"status,omitempty"`
+	LifecycleRationale   string                `json:"lifecycle_rationale,omitempty"`
 }
 
 type Evidence struct {
-	ID          string         `json:"id,omitempty"`
-	Kind        string         `json:"kind"`
-	SourceTool  string         `json:"source_tool,omitempty"`
-	Summary     string         `json:"summary,omitempty"`
-	Content     string         `json:"content,omitempty"`
-	CollectedAt time.Time      `json:"collected_at,omitempty"`
-	SHA256      string         `json:"sha256,omitempty"`
-	Metadata    map[string]any `json:"metadata,omitempty"`
+	ID                  string             `json:"id,omitempty"`
+	Kind                string             `json:"kind"`
+	SourceTool          string             `json:"source_tool,omitempty"`
+	CollectorID         string             `json:"collector_id,omitempty"`
+	SubjectID           string             `json:"subject_id,omitempty"`
+	SourceType          string             `json:"source_type,omitempty"`
+	ObservationType     string             `json:"observation_type,omitempty"`
+	ObservedValue       string             `json:"observed_value,omitempty"`
+	Interpretation      string             `json:"interpretation,omitempty"`
+	ConfidenceClass     ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string             `json:"confidence_rationale,omitempty"`
+	VerificationStatus  VerificationStatus `json:"verification_status,omitempty"`
+	Summary             string             `json:"summary,omitempty"`
+	Content             string             `json:"content,omitempty"`
+	CollectedAt         time.Time          `json:"collected_at,omitempty"`
+	SHA256              string             `json:"sha256,omitempty"`
+	Metadata            map[string]any     `json:"metadata,omitempty"`
+}
+
+func (evidence Evidence) MarshalJSON() ([]byte, error) {
+	type evidenceAlias Evidence
+	var collectedAt *time.Time
+	if !evidence.CollectedAt.IsZero() {
+		value := evidence.CollectedAt.UTC()
+		collectedAt = &value
+	}
+	return json.Marshal(struct {
+		evidenceAlias
+		CollectedAt *time.Time `json:"collected_at,omitempty"`
+	}{evidenceAlias: evidenceAlias(evidence), CollectedAt: collectedAt})
 }
 
 type RelationType string
@@ -119,18 +194,22 @@ const (
 
 // Relation connects normalized report entities with evidence-backed provenance.
 type Relation struct {
-	ID          string       `json:"id"`
-	FromID      string       `json:"from_id"`
-	ToID        string       `json:"to_id"`
-	Type        RelationType `json:"type"`
-	Source      string       `json:"source"`
-	Confidence  float64      `json:"confidence"`
-	EvidenceIDs []string     `json:"evidence_ids"`
+	ID                  string             `json:"id"`
+	FromID              string             `json:"from_id"`
+	ToID                string             `json:"to_id"`
+	Type                RelationType       `json:"type"`
+	Source              string             `json:"source"`
+	Confidence          float64            `json:"confidence"`
+	ConfidenceClass     ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string             `json:"confidence_rationale,omitempty"`
+	VerificationStatus  VerificationStatus `json:"verification_status,omitempty"`
+	EvidenceIDs         []string           `json:"evidence_ids"`
 }
 
 type ExecutionStatus string
 
 const (
+	ExecutionRunning               ExecutionStatus = "running"
 	ExecutionCompleted             ExecutionStatus = "completed"
 	ExecutionPartial               ExecutionStatus = "partial"
 	ExecutionSkippedConfiguration  ExecutionStatus = "skipped_configuration"
@@ -149,15 +228,68 @@ const (
 // ModuleExecution records a module or tool adapter outcome, including skips
 // and failures, so partial scans remain understandable.
 type ModuleExecution struct {
-	ID          string          `json:"id"`
-	ModuleID    string          `json:"module_id"`
-	ToolID      string          `json:"tool_id,omitempty"`
-	Status      ExecutionStatus `json:"status"`
-	Reason      string          `json:"reason,omitempty"`
-	StartedAt   time.Time       `json:"started_at,omitempty"`
-	CompletedAt time.Time       `json:"completed_at,omitempty"`
-	DurationMS  int64           `json:"duration_ms,omitempty"`
-	ExitCode    *int            `json:"exit_code,omitempty"`
+	ID            string             `json:"id"`
+	ModuleID      string             `json:"module_id"`
+	ModuleVersion string             `json:"module_version,omitempty"`
+	ToolID        string             `json:"tool_id,omitempty"`
+	Status        ExecutionStatus    `json:"status"`
+	Reason        string             `json:"reason,omitempty"`
+	Failure       *ExecutionFailure  `json:"failure,omitempty"`
+	StartedAt     time.Time          `json:"started_at,omitempty"`
+	CompletedAt   time.Time          `json:"completed_at,omitempty"`
+	DurationMS    int64              `json:"duration_ms,omitempty"`
+	ExitCode      *int               `json:"exit_code,omitempty"`
+	Processes     []ProcessExecution `json:"processes,omitempty"`
+	Checks        []CheckResult      `json:"checks,omitempty"`
+	Coverage      *CoverageSummary   `json:"coverage,omitempty"`
+}
+
+func (execution ModuleExecution) MarshalJSON() ([]byte, error) {
+	type executionAlias ModuleExecution
+	var startedAt, completedAt *time.Time
+	if !execution.StartedAt.IsZero() {
+		value := execution.StartedAt.UTC()
+		startedAt = &value
+	}
+	if !execution.CompletedAt.IsZero() {
+		value := execution.CompletedAt.UTC()
+		completedAt = &value
+	}
+	return json.Marshal(struct {
+		executionAlias
+		StartedAt   *time.Time `json:"started_at,omitempty"`
+		CompletedAt *time.Time `json:"completed_at,omitempty"`
+	}{executionAlias: executionAlias(execution), StartedAt: startedAt, CompletedAt: completedAt})
+}
+
+// ProcessExecution contains bounded, sanitized metadata about an external
+// process invocation. Output bytes and command arguments are deliberately not
+// included; parsing is recorded by the adapter that consumed the output.
+type ProcessExecution struct {
+	ToolID                     string          `json:"tool_id"`
+	ToolName                   string          `json:"tool_name,omitempty"`
+	ToolVersion                string          `json:"tool_version,omitempty"`
+	VersionDetectionStatus     string          `json:"version_detection_status,omitempty"`
+	Availability               string          `json:"availability,omitempty"`
+	DetectionError             string          `json:"detection_error,omitempty"`
+	UsageStatus                string          `json:"usage_status,omitempty"`
+	Status                     ExecutionStatus `json:"status"`
+	StartedAt                  *time.Time      `json:"started_at,omitempty"`
+	ProcessStartedAt           *time.Time      `json:"process_started_at,omitempty"`
+	CompletedAt                *time.Time      `json:"completed_at,omitempty"`
+	DurationMS                 int64           `json:"duration_ms,omitempty"`
+	ToolResolutionDurationMS   int64           `json:"tool_resolution_duration_ms,omitempty"`
+	PreparationDurationMS      int64           `json:"preparation_duration_ms,omitempty"`
+	StartupDurationMS          int64           `json:"startup_duration_ms,omitempty"`
+	ExecutionDurationMS        int64           `json:"execution_duration_ms,omitempty"`
+	OutputCollectionDurationMS int64           `json:"output_collection_duration_ms,omitempty"`
+	ExitCode                   *int            `json:"exit_code,omitempty"`
+	TerminationReason          string          `json:"termination_reason,omitempty"`
+	TimedOut                   bool            `json:"timed_out,omitempty"`
+	Cancelled                  bool            `json:"cancelled,omitempty"`
+	OutputAvailable            bool            `json:"output_available"`
+	OutputTruncated            bool            `json:"output_truncated,omitempty"`
+	ParsingStatus              string          `json:"parsing_status,omitempty"`
 }
 
 type RoadmapItem struct {
@@ -174,16 +306,59 @@ type RetestResult struct {
 }
 
 var (
-	cvePattern = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
-	cwePattern = regexp.MustCompile(`^CWE-[0-9]+$`)
+	cvePattern          = regexp.MustCompile(`^CVE-[0-9]{4}-[0-9]{4,}$`)
+	cwePattern          = regexp.MustCompile(`^CWE-[0-9]+$`)
+	toolIDPattern       = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
+	sha256DigestPattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
 func (r Report) validate() error {
 	if r.GeneratedAt.IsZero() {
 		return fmt.Errorf("generated_at is required")
 	}
+	if r.Reproducibility.AttemptNumber < 0 {
+		return fmt.Errorf("reproducibility.attempt_number cannot be negative")
+	}
+	if err := validateCoverageSummary("coverage", r.Coverage); err != nil {
+		return err
+	}
+	if r.ExecutionStatus != "" && !validExecutionStatus(r.ExecutionStatus) {
+		return fmt.Errorf("execution_status is invalid")
+	}
+	for i, warning := range r.Warnings {
+		if strings.TrimSpace(warning) == "" {
+			return fmt.Errorf("warnings[%d] must not be empty", i)
+		}
+	}
+	toolIDs := make(map[string]struct{}, len(r.Tools))
+	for i, tool := range r.Tools {
+		if !toolIDPattern.MatchString(tool.ToolID) || strings.TrimSpace(tool.DisplayName) == "" || strings.TrimSpace(tool.DetectedVersion) == "" {
+			return fmt.Errorf("tools[%d] requires a stable ID, display name, and explicit detected version", i)
+		}
+		if _, exists := toolIDs[tool.ToolID]; exists {
+			return fmt.Errorf("tools[%d].tool_id is duplicated", i)
+		}
+		toolIDs[tool.ToolID] = struct{}{}
+		if !validToolVersionStatus(tool.VersionDetectionStatus) || !validToolAvailability(tool.Availability) || !validToolUsage(tool.UsageStatus) {
+			return fmt.Errorf("tools[%d] contains an invalid version, availability, or usage status", i)
+		}
+	}
+	if r.Reproducibility.ConfigurationDigest != "" && !sha256DigestPattern.MatchString(r.Reproducibility.ConfigurationDigest) {
+		return fmt.Errorf("reproducibility.configuration_digest must be a SHA-256 digest")
+	}
+	if r.Reproducibility.ExecutionStartedAt != nil && r.Reproducibility.ExecutionCompletedAt != nil && r.Reproducibility.ExecutionCompletedAt.Before(*r.Reproducibility.ExecutionStartedAt) {
+		return fmt.Errorf("reproducibility.execution_completed_at cannot precede execution_started_at")
+	}
+	for moduleID, version := range r.Reproducibility.ModuleVersions {
+		if !toolIDPattern.MatchString(moduleID) || strings.TrimSpace(version) == "" {
+			return fmt.Errorf("reproducibility.module_versions contains an invalid module ID or empty version")
+		}
+	}
 	evidenceIDs := make(map[string]struct{}, len(r.Evidence))
 	for i, evidence := range r.Evidence {
+		if err := validateAssessment(fmt.Sprintf("evidence[%d]", i), evidence.ConfidenceClass, evidence.VerificationStatus); err != nil {
+			return err
+		}
 		if evidence.ID == "" {
 			continue
 		}
@@ -200,6 +375,9 @@ func (r Report) validate() error {
 		if asset.Confidence < 0 || asset.Confidence > 1 {
 			return fmt.Errorf("assets[%d].confidence must be between 0 and 1", i)
 		}
+		if err := validateAssessment(fmt.Sprintf("assets[%d]", i), asset.ConfidenceClass, asset.VerificationStatus); err != nil {
+			return err
+		}
 		if asset.ID != "" {
 			if _, exists := entityIDs[asset.ID]; exists {
 				return fmt.Errorf("assets[%d].id is duplicated", i)
@@ -215,6 +393,9 @@ func (r Report) validate() error {
 			}
 			if service.Confidence < 0 || service.Confidence > 1 {
 				return fmt.Errorf("assets[%d].services[%d].confidence must be between 0 and 1", i, j)
+			}
+			if err := validateAssessment(fmt.Sprintf("assets[%d].services[%d]", i, j), service.ConfidenceClass, service.VerificationStatus); err != nil {
+				return err
 			}
 			if service.ID != "" {
 				if _, exists := entityIDs[service.ID]; exists {
@@ -240,6 +421,18 @@ func (r Report) validate() error {
 		if finding.Confidence < 0 || finding.Confidence > 1 {
 			return fmt.Errorf("findings[%d].confidence must be between 0 and 1", i)
 		}
+		if err := validateAssessment(fmt.Sprintf("findings[%d]", i), finding.ConfidenceClass, finding.VerificationStatus); err != nil {
+			return err
+		}
+		if !validFindingClassification(finding.Classification) {
+			return fmt.Errorf("findings[%d].classification is invalid", i)
+		}
+		if !validFindingLifecycle(finding.Status) {
+			return fmt.Errorf("findings[%d].status is invalid", i)
+		}
+		if requiresFindingLifecycleRationale(finding) && strings.TrimSpace(finding.LifecycleRationale) == "" {
+			return fmt.Errorf("findings[%d].lifecycle_rationale is required for status %q or classification %q", i, finding.Status, finding.Classification)
+		}
 		if strings.TrimSpace(finding.Rationale) == "" && strings.TrimSpace(finding.Description) == "" {
 			return fmt.Errorf("findings[%d].rationale or description is required", i)
 		}
@@ -255,6 +448,23 @@ func (r Report) validate() error {
 		}
 		if err := validateEvidenceReferences(fmt.Sprintf("findings[%d].evidence_ids", i), references, evidenceIDs, true); err != nil {
 			return err
+		}
+		if err := validateEvidenceReferences(fmt.Sprintf("findings[%d].lifecycle_evidence_ids", i), finding.LifecycleEvidenceIDs, evidenceIDs, false); err != nil {
+			return err
+		}
+		if normalizeFindingLifecycle(finding.Status) == FindingStatusResolved && len(uniqueSortedStrings(finding.LifecycleEvidenceIDs)) == 0 {
+			return fmt.Errorf("findings[%d].lifecycle_evidence_ids is required for a resolved finding", i)
+		}
+		firstSeen, firstSeenErr := parseFindingTimestamp(finding.FirstSeen)
+		lastSeen, lastSeenErr := parseFindingTimestamp(finding.LastSeen)
+		if firstSeenErr != nil {
+			return fmt.Errorf("findings[%d].first_seen must be an RFC3339 timestamp", i)
+		}
+		if lastSeenErr != nil {
+			return fmt.Errorf("findings[%d].last_seen must be an RFC3339 timestamp", i)
+		}
+		if !firstSeen.IsZero() && !lastSeen.IsZero() && lastSeen.Before(firstSeen) {
+			return fmt.Errorf("findings[%d].last_seen cannot precede first_seen", i)
 		}
 		if finding.CVE != "" && !cvePattern.MatchString(finding.CVE) {
 			return fmt.Errorf("findings[%d].cve must use CVE-YYYY-NNNN format", i)
@@ -284,6 +494,9 @@ func (r Report) validate() error {
 		if relation.Confidence < 0 || relation.Confidence > 1 {
 			return fmt.Errorf("relations[%d].confidence must be between 0 and 1", i)
 		}
+		if err := validateAssessment(fmt.Sprintf("relations[%d]", i), relation.ConfidenceClass, relation.VerificationStatus); err != nil {
+			return err
+		}
 		for _, endpoint := range []string{relation.FromID, relation.ToID} {
 			if _, exists := entityIDs[endpoint]; !exists {
 				return fmt.Errorf("relations[%d] references unknown entity %q", i, endpoint)
@@ -305,14 +518,40 @@ func (r Report) validate() error {
 		if !validExecutionStatus(execution.Status) {
 			return fmt.Errorf("module_executions[%d].status is invalid", i)
 		}
-		if execution.Status != ExecutionCompleted && strings.TrimSpace(execution.Reason) == "" {
+		if execution.Status != ExecutionCompleted && execution.Status != ExecutionRunning && strings.TrimSpace(execution.Reason) == "" {
 			return fmt.Errorf("module_executions[%d].reason is required for status %q", i, execution.Status)
+		}
+		if execution.Failure != nil {
+			if !validExecutionErrorCode(execution.Failure.Code) || strings.TrimSpace(execution.Failure.Component) == "" || strings.TrimSpace(execution.Failure.Message) == "" {
+				return fmt.Errorf("module_executions[%d].failure requires a valid code, component, and message", i)
+			}
 		}
 		if !execution.StartedAt.IsZero() && !execution.CompletedAt.IsZero() && execution.CompletedAt.Before(execution.StartedAt) {
 			return fmt.Errorf("module_executions[%d].completed_at cannot precede started_at", i)
 		}
+		if err := validateCoverageSummary(fmt.Sprintf("module_executions[%d].coverage", i), execution.Coverage); err != nil {
+			return err
+		}
 		if execution.DurationMS < 0 {
 			return fmt.Errorf("module_executions[%d].duration_ms cannot be negative", i)
+		}
+		for j, process := range execution.Processes {
+			if strings.TrimSpace(process.ToolID) == "" || !validExecutionStatus(process.Status) {
+				return fmt.Errorf("module_executions[%d].processes[%d] requires a tool ID and valid status", i, j)
+			}
+			if process.Status != ExecutionCompleted && process.Status != ExecutionRunning && strings.TrimSpace(process.TerminationReason) == "" {
+				return fmt.Errorf("module_executions[%d].processes[%d] requires a termination reason for status %q", i, j, process.Status)
+			}
+			if process.DurationMS < 0 || process.ToolResolutionDurationMS < 0 || process.PreparationDurationMS < 0 ||
+				process.StartupDurationMS < 0 || process.ExecutionDurationMS < 0 || process.OutputCollectionDurationMS < 0 {
+				return fmt.Errorf("module_executions[%d].processes[%d] durations cannot be negative", i, j)
+			}
+			if process.StartedAt != nil && process.CompletedAt != nil && process.CompletedAt.Before(*process.StartedAt) {
+				return fmt.Errorf("module_executions[%d].processes[%d].completed_at cannot precede started_at", i, j)
+			}
+		}
+		if err := validateCheckResults(fmt.Sprintf("module_executions[%d].checks", i), execution.ModuleID, execution.Checks, evidenceIDs); err != nil {
+			return err
 		}
 	}
 	for i, item := range r.RemediationRoadmap {
@@ -321,6 +560,34 @@ func (r Report) validate() error {
 		}
 	}
 	return nil
+}
+
+// Validate checks report structure and references without writing or
+// sanitizing it. It is also used before accepting persisted resume data.
+func (r Report) Validate() error {
+	return r.validate()
+}
+
+func validToolVersionStatus(status string) bool {
+	switch status {
+	case VersionDetectionDetected, VersionDetectionUnknown, VersionDetectionFailed, VersionDetectionConflicted:
+		return true
+	default:
+		return false
+	}
+}
+
+func validToolAvailability(status string) bool {
+	switch status {
+	case ToolAvailabilityAvailable, ToolAvailabilityUnavailable, ToolAvailabilityUnknown:
+		return true
+	default:
+		return false
+	}
+}
+
+func validToolUsage(status string) bool {
+	return status == ToolUsageUsed || status == ToolUsageNotUsed
 }
 
 func validateEvidenceReferences(field string, references []string, available map[string]struct{}, required bool) error {
@@ -358,7 +625,7 @@ func validRelationType(value RelationType) bool {
 
 func validExecutionStatus(value ExecutionStatus) bool {
 	switch value {
-	case ExecutionCompleted, ExecutionPartial, ExecutionSkippedConfiguration, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope,
+	case ExecutionRunning, ExecutionCompleted, ExecutionPartial, ExecutionSkippedConfiguration, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope,
 		ExecutionFailedStart, ExecutionFailedTimeout, ExecutionFailedExit, ExecutionFailedOutputLimit, ExecutionFailedParse,
 		ExecutionCancelled, ExecutionBlockedDependency:
 		return true

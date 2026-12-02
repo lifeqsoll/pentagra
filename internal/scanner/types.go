@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"penta/internal/report"
@@ -10,25 +11,33 @@ import (
 )
 
 type Plan struct {
-	ProfileID       string          `json:"profile_id"`
-	Preset          string          `json:"preset"`
-	Targets         []target.Target `json:"targets"`
-	Tasks           []Task          `json:"tasks"`
-	TotalHosts      int             `json:"total_hosts"`
-	MaxRate         int             `json:"max_rate"`
-	MaxConcurrency  int             `json:"max_concurrency"`
-	IncludeModules  []string        `json:"include_modules,omitempty"`
-	ExcludeModules  []string        `json:"exclude_modules,omitempty"`
-	Ports           []int           `json:"ports,omitempty"`
-	ScopeExclusions []string        `json:"scope_exclusions,omitempty"`
+	ExecutionAttempt int               `json:"execution_attempt,omitempty"`
+	Warnings         []string          `json:"warnings,omitempty"`
+	ProfileID        string            `json:"profile_id"`
+	EngagementName   string            `json:"engagement_name,omitempty"`
+	EngagementID     string            `json:"engagement_id,omitempty"`
+	ScopeReference   string            `json:"scope_reference,omitempty"`
+	ModuleVersions   map[string]string `json:"module_versions,omitempty"`
+	Preset           string            `json:"preset"`
+	Targets          []target.Target   `json:"targets"`
+	Tasks            []Task            `json:"tasks"`
+	TotalHosts       int               `json:"total_hosts"`
+	MaxRate          int               `json:"max_rate"`
+	MaxConcurrency   int               `json:"max_concurrency"`
+	IncludeModules   []string          `json:"include_modules,omitempty"`
+	ExcludeModules   []string          `json:"exclude_modules,omitempty"`
+	Ports            []int             `json:"ports,omitempty"`
+	ScopeExclusions  []string          `json:"scope_exclusions,omitempty"`
 }
 
 type Task struct {
 	ID                   string                 `json:"id"`
 	ModuleID             string                 `json:"module_id"`
+	ModuleVersion        string                 `json:"module_version,omitempty"`
 	ProfileID            string                 `json:"profile_id"`
 	Target               target.Target          `json:"target"`
 	Port                 int                    `json:"port,omitempty"`
+	Checks               []report.CheckResult   `json:"checks,omitempty"`
 	Action               scope.Action           `json:"action"`
 	Method               string                 `json:"method"`
 	Category             string                 `json:"category"`
@@ -57,28 +66,66 @@ type Adapter interface {
 }
 
 type ModuleResult struct {
-	Status    report.ExecutionStatus `json:"status"`
-	Reason    string                 `json:"reason,omitempty"`
-	Assets    []report.Asset         `json:"assets,omitempty"`
-	Findings  []report.Finding       `json:"findings,omitempty"`
-	Evidence  []report.Evidence      `json:"evidence,omitempty"`
-	Relations []report.Relation      `json:"relations,omitempty"`
+	Status            report.ExecutionStatus    `json:"status"`
+	Reason            string                    `json:"reason,omitempty"`
+	Failure           *report.ExecutionFailure  `json:"failure,omitempty"`
+	Checks            []report.CheckResult      `json:"checks,omitempty"`
+	ToolSnapshots     []report.ToolSnapshot     `json:"tool_snapshots,omitempty"`
+	Assets            []report.Asset            `json:"assets,omitempty"`
+	Findings          []report.Finding          `json:"findings,omitempty"`
+	Evidence          []report.Evidence         `json:"evidence,omitempty"`
+	Relations         []report.Relation         `json:"relations,omitempty"`
+	ProcessExecutions []report.ProcessExecution `json:"process_executions,omitempty"`
+}
+
+func plannedTaskChecks(task Task) []report.CheckResult {
+	budget := task.Timeout.Milliseconds()
+	if budget < 0 {
+		budget = 0
+	}
+	return []report.CheckResult{{
+		ID: task.ModuleID + "-task", Name: task.ModuleID + " scheduled task", ModuleID: task.ModuleID,
+		Required: true, ConfiguredBudgetMS: budget, Status: report.CheckPending,
+	}}
 }
 
 type TaskResult struct {
-	TaskID      string                 `json:"task_id"`
-	ModuleID    string                 `json:"module_id"`
-	Target      string                 `json:"target,omitempty"`
-	Port        int                    `json:"port,omitempty"`
-	Status      report.ExecutionStatus `json:"status"`
-	Reason      string                 `json:"reason,omitempty"`
-	StartedAt   time.Time              `json:"started_at,omitempty"`
-	CompletedAt time.Time              `json:"completed_at,omitempty"`
-	DurationMS  int64                  `json:"duration_ms,omitempty"`
-	Assets      []report.Asset         `json:"assets,omitempty"`
-	Findings    []report.Finding       `json:"findings,omitempty"`
-	Evidence    []report.Evidence      `json:"evidence,omitempty"`
-	Relations   []report.Relation      `json:"relations,omitempty"`
+	TaskID            string                    `json:"task_id"`
+	ModuleID          string                    `json:"module_id"`
+	ModuleVersion     string                    `json:"module_version,omitempty"`
+	ToolSnapshots     []report.ToolSnapshot     `json:"tool_snapshots,omitempty"`
+	Target            string                    `json:"target,omitempty"`
+	Port              int                       `json:"port,omitempty"`
+	Status            report.ExecutionStatus    `json:"status"`
+	Reason            string                    `json:"reason,omitempty"`
+	Failure           *report.ExecutionFailure  `json:"failure,omitempty"`
+	Checks            []report.CheckResult      `json:"checks,omitempty"`
+	StartedAt         time.Time                 `json:"started_at,omitempty"`
+	CompletedAt       time.Time                 `json:"completed_at,omitempty"`
+	DurationMS        int64                     `json:"duration_ms,omitempty"`
+	Assets            []report.Asset            `json:"assets,omitempty"`
+	Findings          []report.Finding          `json:"findings,omitempty"`
+	Evidence          []report.Evidence         `json:"evidence,omitempty"`
+	Relations         []report.Relation         `json:"relations,omitempty"`
+	ProcessExecutions []report.ProcessExecution `json:"process_executions,omitempty"`
+}
+
+func (result TaskResult) MarshalJSON() ([]byte, error) {
+	type resultAlias TaskResult
+	var startedAt, completedAt *time.Time
+	if !result.StartedAt.IsZero() {
+		value := result.StartedAt.UTC()
+		startedAt = &value
+	}
+	if !result.CompletedAt.IsZero() {
+		value := result.CompletedAt.UTC()
+		completedAt = &value
+	}
+	return json.Marshal(struct {
+		resultAlias
+		StartedAt   *time.Time `json:"started_at,omitempty"`
+		CompletedAt *time.Time `json:"completed_at,omitempty"`
+	}{resultAlias: resultAlias(result), StartedAt: startedAt, CompletedAt: completedAt})
 }
 
 type ScanResult struct {

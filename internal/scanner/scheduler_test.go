@@ -2,7 +2,9 @@ package scanner
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -12,6 +14,16 @@ import (
 	"penta/internal/scope"
 )
 
+func TestTaskResultOmitsUnknownTimestampsFromJSON(t *testing.T) {
+	encoded, err := json.Marshal(TaskResult{TaskID: "task-1", ModuleID: "fixture", Status: report.ExecutionCompleted})
+	if err != nil {
+		t.Fatalf("Marshal(TaskResult): %v", err)
+	}
+	if strings.Contains(string(encoded), "0001-01-01T00:00:00Z") || strings.Contains(string(encoded), `"started_at"`) || strings.Contains(string(encoded), `"completed_at"`) {
+		t.Fatalf("task JSON represented unknown times as fabricated timestamps: %s", encoded)
+	}
+}
+
 type adapterFunc func(context.Context, Task) ModuleResult
 
 func (function adapterFunc) Run(ctx context.Context, task Task) ModuleResult {
@@ -19,7 +31,7 @@ func (function adapterFunc) Run(ctx context.Context, task Task) ModuleResult {
 }
 
 func simpleTask(id, module string, dependencies ...string) Task {
-	return Task{ID: id, ModuleID: module, Dependencies: dependencies}
+	return Task{ID: id, ModuleID: module, Dependencies: dependencies, Timeout: 2 * time.Second}
 }
 
 func completedResult(_ Task) ModuleResult {
@@ -61,6 +73,60 @@ func TestSchedulerRunsDependenciesBeforeDependentsAndContinuesIndependentTasks(t
 	defer mu.Unlock()
 	if len(order) != 3 || order[0] != "dns" || order[1] != "independent" || order[2] != "tls" {
 		t.Fatalf("adapter run order = %v", order)
+	}
+}
+
+func TestSchedulerFinalizesDeclaredAndFallbackCheckResults(t *testing.T) {
+	planned := Task{ID: "first", ModuleID: "probe", Timeout: 3 * time.Second}
+	planned.Checks = plannedTaskChecks(planned)
+	skipped := Task{ID: "second", ModuleID: "probe", InitialStatus: report.ExecutionDeniedScope, InitialReason: "outside authorized scope"}
+	result := (Scheduler{}).Run(context.Background(), Plan{
+		MaxConcurrency: 1, MaxRate: 10, Tasks: []Task{planned, skipped},
+	}, map[string]Adapter{"probe": adapterFunc(func(context.Context, Task) ModuleResult {
+		return ModuleResult{Status: report.ExecutionCompleted}
+	})}, SchedulerLimits{}, nil)
+	if len(result.Tasks) != 2 {
+		t.Fatalf("task results = %#v", result.Tasks)
+	}
+	completed := result.Tasks[0].Checks
+	if len(completed) != 1 || completed[0].ID != "probe-task" || completed[0].Status != report.CheckCompleted || completed[0].ConfiguredBudgetMS != 3000 || completed[0].FinishedAt == nil {
+		t.Fatalf("completed task check = %#v", completed)
+	}
+	denied := result.Tasks[1].Checks
+	if len(denied) != 1 || denied[0].Status != report.CheckSkipped || denied[0].SkipReason != "outside authorized scope" || denied[0].StartedAt != nil || denied[0].FinishedAt != nil {
+		t.Fatalf("preflight-denied task check = %#v", denied)
+	}
+}
+
+func TestSchedulerAssignsTypedFailuresToTerminalOutcomes(t *testing.T) {
+	result := (Scheduler{}).Run(context.Background(), Plan{
+		MaxConcurrency: 1,
+		MaxRate:        10,
+		Tasks: []Task{{
+			ID: "denied", ModuleID: "probe", InitialStatus: report.ExecutionDeniedScope,
+			InitialReason: "outside authorized scope",
+		}},
+	}, nil, SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Failure == nil {
+		t.Fatalf("terminal task has no typed failure: %#v", result.Tasks)
+	}
+	failure := result.Tasks[0].Failure
+	if failure.Code != report.ErrorScopeDenied || failure.Component != "probe" || failure.Retryable {
+		t.Fatalf("scope denial failure = %#v", failure)
+	}
+}
+
+func TestSchedulerRejectsMissingTaskBudgetBeforeAdapterStart(t *testing.T) {
+	called := false
+	result := (Scheduler{}).Run(context.Background(), Plan{
+		MaxConcurrency: 1, MaxRate: 10,
+		Tasks: []Task{{ID: "missing-budget", ModuleID: "probe", Action: scope.ActionActive, Rate: 1, Concurrency: 1}},
+	}, map[string]Adapter{"probe": adapterFunc(func(context.Context, Task) ModuleResult {
+		called = true
+		return ModuleResult{Status: report.ExecutionCompleted}
+	})}, SchedulerLimits{}, nil)
+	if called || len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionFailedStart || result.Tasks[0].Failure == nil || result.Tasks[0].Failure.Code != report.ErrorInvalidConfiguration || !strings.Contains(result.Tasks[0].Reason, "positive configured execution budget") {
+		t.Fatalf("missing budget was not rejected before adapter start: called=%t result=%#v", called, result.Tasks)
 	}
 }
 
@@ -107,6 +173,70 @@ func TestSchedulerBoundsConcurrencyAndEmitsProgress(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("scheduler did not finish")
+	}
+}
+
+func TestSchedulerPreservesAdapterResultsAfterParentCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	started := make(chan struct{})
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{ID: "cancelled-partial", ModuleID: "probe", Timeout: time.Second}}}
+	adapter := adapterFunc(func(ctx context.Context, _ Task) ModuleResult {
+		close(started)
+		<-ctx.Done()
+		return ModuleResult{
+			Status: report.ExecutionCancelled, Reason: "connection stopped",
+			Evidence:          []report.Evidence{{ID: "evidence-before-cancel", Kind: "fixture", Content: "completed observation"}},
+			ProcessExecutions: []report.ProcessExecution{{ToolID: "fixture", Status: report.ExecutionCancelled, Cancelled: true}},
+		}
+	})
+	finished := make(chan ScanResult, 1)
+	go func() {
+		finished <- (Scheduler{}).Run(ctx, plan, map[string]Adapter{"probe": adapter}, SchedulerLimits{}, nil)
+	}()
+	<-started
+	cancel()
+	result := <-finished
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionCancelled {
+		t.Fatalf("task result = %#v, want one cancelled task", result.Tasks)
+	}
+	if len(result.Tasks[0].Evidence) != 1 || result.Tasks[0].Evidence[0].ID != "evidence-before-cancel" {
+		t.Fatalf("completed evidence was discarded on parent cancellation: %#v", result.Tasks[0])
+	}
+	if len(result.Tasks[0].ProcessExecutions) != 1 || !result.Tasks[0].ProcessExecutions[0].Cancelled {
+		t.Fatalf("process lifecycle was discarded after cancellation: %#v", result.Tasks[0].ProcessExecutions)
+	}
+}
+
+func TestSchedulerAppliesCentralConfidencePolicyToLegacyAdapterScores(t *testing.T) {
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{ID: "confidence-policy", ModuleID: "fixture-adapter", Timeout: time.Second}}}
+	adapter := adapterFunc(func(context.Context, Task) ModuleResult {
+		return ModuleResult{
+			Status:    report.ExecutionCompleted,
+			Evidence:  []report.Evidence{{ID: "evidence", Kind: "observation", SourceTool: "fixture-tool", Content: "synthetic observation"}},
+			Assets:    []report.Asset{{ID: "asset", Type: "host", Confidence: 0.99, EvidenceIDs: []string{"evidence"}, Services: []report.Service{{ID: "service", Port: 443, Protocol: "tcp", Confidence: 0.98, EvidenceIDs: []string{"evidence"}}}}},
+			Findings:  []report.Finding{{ID: "finding", Title: "Synthetic finding", Severity: "low", Rationale: "Fixture result.", Confidence: 0.97, EvidenceID: "evidence", EvidenceIDs: []string{"evidence"}}},
+			Relations: []report.Relation{{ID: "relation", FromID: "asset", ToID: "service", Type: report.RelationRuns, Confidence: 0.96, EvidenceIDs: []string{"evidence"}}},
+		}
+	})
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"fixture-adapter": adapter}, SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 {
+		t.Fatalf("task results = %#v", result.Tasks)
+	}
+	taskResult := result.Tasks[0]
+	if taskResult.Evidence[0].CollectorID != "fixture-tool" || taskResult.Evidence[0].SourceType != "adapter_observation" || taskResult.Evidence[0].ObservationType != "observation" || taskResult.Evidence[0].ConfidenceClass != report.ConfidenceUnknown {
+		t.Errorf("evidence provenance/assessment = %#v", taskResult.Evidence[0])
+	}
+	if asset := taskResult.Assets[0]; asset.Confidence != 0 || asset.ConfidenceClass != report.ConfidenceUnknown || asset.ConfidenceRationale == "" {
+		t.Errorf("asset retained an uncalibrated score: %#v", asset)
+	}
+	if service := taskResult.Assets[0].Services[0]; service.Confidence != 0 || service.ConfidenceClass != report.ConfidenceUnknown {
+		t.Errorf("service retained an uncalibrated score: %#v", service)
+	}
+	if finding := taskResult.Findings[0]; finding.Confidence != 0 || finding.ConfidenceClass != report.ConfidenceUnknown {
+		t.Errorf("finding retained an uncalibrated score: %#v", finding)
+	}
+	if relation := taskResult.Relations[0]; relation.Confidence != 0 || relation.ConfidenceClass != report.ConfidenceUnknown {
+		t.Errorf("relation retained an uncalibrated score: %#v", relation)
 	}
 }
 
@@ -216,7 +346,7 @@ func TestSchedulerMarksUnstartedTasksCancelled(t *testing.T) {
 }
 
 func TestSchedulerClampsRequestedLimitsAndReportsMissingAdapter(t *testing.T) {
-	plan := Plan{MaxConcurrency: 2, MaxRate: 3, Tasks: []Task{{ID: "one", ModuleID: "missing", Concurrency: 2, Rate: 3}}}
+	plan := Plan{MaxConcurrency: 2, MaxRate: 3, Tasks: []Task{{ID: "one", ModuleID: "missing", Concurrency: 2, Rate: 3, Timeout: 2 * time.Second}}}
 	called := atomic.Int32{}
 	progress := []TaskResult{}
 	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"missing": adapterFunc(func(_ context.Context, task Task) ModuleResult {
@@ -266,7 +396,7 @@ func TestSchedulerEnforcesLowerPerModuleRateAlongsideScanRate(t *testing.T) {
 }
 
 func TestSchedulerHonorsLowerRequestedLimits(t *testing.T) {
-	plan := Plan{MaxConcurrency: 4, MaxRate: 10, Tasks: []Task{{ID: "one", ModuleID: "probe", Concurrency: 4, Rate: 10}}}
+	plan := Plan{MaxConcurrency: 4, MaxRate: 10, Tasks: []Task{{ID: "one", ModuleID: "probe", Concurrency: 4, Rate: 10, Timeout: 2 * time.Second}}}
 	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"probe": adapterFunc(func(_ context.Context, task Task) ModuleResult {
 		if task.Concurrency != 1 || task.Rate != 2 {
 			return ModuleResult{Status: report.ExecutionFailedStart, Reason: "lower scheduler limits were not applied"}

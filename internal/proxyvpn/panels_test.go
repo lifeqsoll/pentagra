@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"penta/internal/autodetect"
+	"penta/internal/report"
 	"penta/internal/target"
 )
 
@@ -38,8 +39,8 @@ func TestClassifyPanelsMatchesAllCuratedProductAliases(t *testing.T) {
 				t.Fatalf("ClassifyPanels() = %#v, want only %q", candidates, test.productID)
 			}
 			candidate := candidates[0]
-			if candidate.Confidence != 25 || candidate.Target != "panel.example.test" {
-				t.Fatalf("candidate confidence/target = %v/%q", candidate.Confidence, candidate.Target)
+			if candidate.ConfidenceClass != report.ConfidenceSelfReported || candidate.VerificationStatus != report.VerificationUnverified || candidate.ConfidenceRationale == "" || candidate.Target != "panel.example.test" {
+				t.Fatalf("candidate assessment/target = %#v/%q", candidate, candidate.Target)
 			}
 			if len(candidate.EvidenceIDs) != 1 || candidate.EvidenceIDs[0] != "ev-header-1" {
 				t.Fatalf("candidate evidence = %v, want linked header evidence", candidate.EvidenceIDs)
@@ -89,8 +90,8 @@ func TestClassifyPanelsReturnsStableUniqueLowConfidenceCandidates(t *testing.T) 
 		t.Fatalf("candidates = %#v, want sorted unique observed candidates", first)
 	}
 	for _, candidate := range first {
-		if candidate.Confidence > 25 || len(candidate.EvidenceIDs) == 0 {
-			t.Errorf("candidate exceeds confidence cap or lacks evidence: %#v", candidate)
+		if candidate.ConfidenceClass != report.ConfidenceSelfReported || len(candidate.EvidenceIDs) == 0 {
+			t.Errorf("candidate lacks self-reported classification or evidence: %#v", candidate)
 		}
 	}
 }

@@ -127,6 +127,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	process := adapter.Runner.Run(ctx, "nuclei", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 16 << 20})
 	records, parseErr := ParseJSONL(process.Stdout)
 	result := Normalize(task, records, version)
+	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
 	if process.Status != report.ExecutionCompleted {
 		result.Status = process.Status
 		result.Reason = security.Redact(process.Reason)
@@ -306,8 +307,8 @@ func Normalize(task scanner.Task, records []Record, templateSetVersion string) s
 		evidenceID := stableID("evidence", "nuclei|"+templateSetVersion+"|"+key+"|"+record.MatcherName)
 		content := fmt.Sprintf("template_id=%s; template_set=%s; matched_at=%s; matcher=%s", record.TemplateID, templateSetVersion, matchedAt, record.MatcherName)
 		result.Assets = append(result.Assets,
-			report.Asset{ID: hostID, Type: "host", Name: host, Address: host, Source: "nuclei", Confidence: 0.95, EvidenceIDs: []string{evidenceID}},
-			report.Asset{ID: endpointID, Type: "web_endpoint", Name: u.Path, Address: matchedAt, Source: "nuclei", Confidence: 0.9, EvidenceIDs: []string{evidenceID}},
+			report.Asset{ID: hostID, Type: "host", Name: host, Address: host, Source: "nuclei", EvidenceIDs: []string{evidenceID}},
+			report.Asset{ID: endpointID, Type: "web_endpoint", Name: u.Path, Address: matchedAt, Source: "nuclei", EvidenceIDs: []string{evidenceID}},
 		)
 		result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "nuclei_match", SourceTool: "nuclei", Summary: "Approved local Nuclei template matched: " + record.Info.Name, Content: security.Redact(content), CollectedAt: time.Now().UTC()})
 		findingID := stableID("finding", "nuclei|"+key)
@@ -315,7 +316,7 @@ func Normalize(task scanner.Task, records []Record, templateSetVersion string) s
 		if description == "" {
 			description = record.Info.Name + " matched an approved read-only template."
 		}
-		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: record.Info.Name, Description: security.Redact(description), Rationale: "A fixed, local, read-only HTTP template matched the endpoint response; this result records the observed condition and does not establish exploitability.", Category: "web-template-check", Severity: reportSeverity(record.Info.Severity), Asset: endpointID, EvidenceID: evidenceID, SourceTool: "nuclei", Confidence: 0.9, Impact: "The matched endpoint or configuration may disclose operational metadata.", Remediation: "Review the endpoint exposure and restrict it to intended users."})
+		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: record.Info.Name, Description: security.Redact(description), Rationale: "A fixed, local, read-only HTTP template matched the endpoint response; this result records the observed condition and does not establish exploitability.", Category: "web-template-check", Severity: reportSeverity(record.Info.Severity), Asset: endpointID, EvidenceID: evidenceID, SourceTool: "nuclei", Impact: "The matched endpoint or configuration may disclose operational metadata.", Remediation: "Review the endpoint exposure and restrict it to intended users."})
 		result.Relations = append(result.Relations,
 			relation(hostID, endpointID, report.RelationConnectsTo, evidenceID),
 			relation(endpointID, findingID, report.RelationExposes, evidenceID),
@@ -517,7 +518,7 @@ func reportSeverity(value string) string {
 }
 
 func relation(from, to string, relationType report.RelationType, evidenceID string) report.Relation {
-	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "nuclei", Confidence: 0.9, EvidenceIDs: []string{evidenceID}}
+	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "nuclei", EvidenceIDs: []string{evidenceID}}
 }
 
 func stableID(kind, value string) string {

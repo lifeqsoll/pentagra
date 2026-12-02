@@ -300,7 +300,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 		Content: content, CollectedAt: time.Now().UTC(), SHA256: digest(content),
 	})
 	if !hasAsset(result, hostID) {
-		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: security.Redact(task.Target.Host), Address: address, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: security.Redact(task.Target.Host), Address: address, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 	} else {
 		appendAssetEvidence(result, hostID, evidenceID)
 	}
@@ -308,7 +308,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 	if task.Target.Kind == target.KindDomain {
 		domainID = stableID("service-api-domain", task.Target.Host)
 		if !hasAsset(result, domainID) {
-			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: security.Redact(task.Target.Host), Address: security.Redact(task.Target.Host), Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: security.Redact(task.Target.Host), Address: security.Redact(task.Target.Host), Source: probeSource, EvidenceIDs: []string{evidenceID}})
 		} else {
 			appendAssetEvidence(result, domainID, evidenceID)
 		}
@@ -318,7 +318,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 	if serviceName == "" {
 		serviceName = moduleSpecs[task.ModuleID].product
 	}
-	service := report.Service{ID: serviceID, Port: task.Port, Protocol: "tcp", State: "open", Name: serviceName, Version: observed.Version, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}}
+	service := report.Service{ID: serviceID, Port: task.Port, Protocol: "tcp", State: "open", Name: serviceName, Version: observed.Version, Source: probeSource, EvidenceIDs: []string{evidenceID}}
 	assetIndex := findAssetIndex(result, hostID)
 	if assetIndex >= 0 {
 		found := false
@@ -347,7 +347,7 @@ func addObservation(result *scanner.ModuleResult, task scanner.Task, observed ob
 	}
 	if !hasAsset(result, endpointID) {
 		endpointAddress := observed.Scheme + "://" + net.JoinHostPort(targetURLHost(task.Target.Host), strconv.Itoa(task.Port)) + endpointName
-		result.Assets = append(result.Assets, report.Asset{ID: endpointID, Type: "api_endpoint", Name: endpointName, Address: security.Redact(endpointAddress), Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: endpointID, Type: "api_endpoint", Name: endpointName, Address: security.Redact(endpointAddress), Source: probeSource, EvidenceIDs: []string{evidenceID}})
 	} else {
 		appendAssetEvidence(result, endpointID, evidenceID)
 	}
@@ -395,7 +395,7 @@ func exposureFinding(task scanner.Task, observed observation, hostID, serviceID,
 		Rationale: "The fixed read-only API operation returned a valid service-specific response without credentials; the assessment does not infer permissions beyond that operation.",
 		Category:  "unauthenticated_api_exposure", Severity: severity,
 		Asset: endpointID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID},
-		SourceTool: probeSource, Confidence: 0.98, Impact: impact,
+		SourceTool: probeSource, Impact: impact,
 		Remediation: "Restrict the API listener to trusted management networks and require the service's supported authentication and transport protections.",
 	}
 }
@@ -649,7 +649,7 @@ func appendRelation(result *scanner.ModuleResult, fromID, toID string, relationT
 			return
 		}
 	}
-	result.Relations = append(result.Relations, report.Relation{ID: id, FromID: fromID, ToID: toID, Type: relationType, Source: probeSource, Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+	result.Relations = append(result.Relations, report.Relation{ID: id, FromID: fromID, ToID: toID, Type: relationType, Source: probeSource, EvidenceIDs: []string{evidenceID}})
 }
 
 func appendUnique(values []string, value string) []string {

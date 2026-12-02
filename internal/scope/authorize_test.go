@@ -1,10 +1,49 @@
 package scope
 
 import (
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestPrefixesOverlapHandlesNestedDisjointAndMixedFamilies(t *testing.T) {
+	prefix := func(value string) netip.Prefix {
+		t.Helper()
+		parsed, err := netip.ParsePrefix(value)
+		if err != nil {
+			t.Fatalf("ParsePrefix(%q): %v", value, err)
+		}
+		return parsed
+	}
+	for _, test := range []struct {
+		name string
+		a    string
+		b    string
+		want bool
+	}{
+		{name: "nested IPv4", a: "10.0.0.0/8", b: "10.2.0.0/16", want: true},
+		{name: "reverse nested IPv4", a: "10.2.0.0/16", b: "10.0.0.0/8", want: true},
+		{name: "disjoint IPv4", a: "10.0.0.0/8", b: "192.0.2.0/24", want: false},
+		{name: "overlapping IPv6", a: "2001:db8::/32", b: "2001:db8:1::/48", want: true},
+		{name: "mixed address families", a: "0.0.0.0/0", b: "::/0", want: false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := prefixesOverlap(prefix(test.a), prefix(test.b)); got != test.want {
+				t.Fatalf("prefixesOverlap(%s, %s)=%t, want %t", test.a, test.b, got, test.want)
+			}
+		})
+	}
+}
+
+func TestDeniedErrorFormatsMissingAndPresentHosts(t *testing.T) {
+	if got := (&DeniedError{Reason: "invalid scope"}).Error(); got != "scope denied: invalid scope" {
+		t.Fatalf("hostless DeniedError=%q", got)
+	}
+	if got := (&DeniedError{Host: "192.0.2.10", Reason: "not authorized"}).Error(); got != "scope denied for 192.0.2.10: not authorized" {
+		t.Fatalf("host DeniedError=%q", got)
+	}
+}
 
 func TestAuthorizeRequiresAuthorizedEngagement(t *testing.T) {
 	scope := testScope()
@@ -82,6 +121,46 @@ func TestAuthorizeRejectsDisallowedPortAndAction(t *testing.T) {
 	request.Action = Action("dos")
 	if err := scope.Authorize(request); err == nil {
 		t.Fatal("unsupported destructive action was authorized")
+	}
+}
+
+func TestAuthorizeEnforcesActionSpecificPoliciesAndExcludedPorts(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*Scope, *Request)
+	}{
+		{name: "active disabled", mutate: func(s *Scope, _ *Request) { s.Policy.ActiveScanning = false }},
+		{name: "authenticated audit disabled", mutate: func(s *Scope, r *Request) { r.Action = ActionAuthenticated }},
+		{name: "excluded port", mutate: func(s *Scope, _ *Request) { s.Exclusions.Ports = []int{443} }},
+		{name: "host count missing", mutate: func(_ *Scope, r *Request) { r.HostsRequested = 0 }},
+		{name: "rate missing", mutate: func(_ *Scope, r *Request) { r.Rate = 0 }},
+		{name: "concurrency missing", mutate: func(_ *Scope, r *Request) { r.Concurrency = 0 }},
+		{name: "passive disabled", mutate: func(s *Scope, r *Request) { s.Policy.Passive = false; r.Action = ActionPassive }},
+		{name: "config read disabled", mutate: func(s *Scope, r *Request) { s.Policy.ActiveScanning = false; r.Action = ActionConfigRead }},
+		{name: "config read multiple hosts", mutate: func(_ *Scope, r *Request) { r.Action = ActionConfigRead; r.HostsRequested = 2 }},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			candidate := testScope()
+			request := activeRequest("example.org")
+			test.mutate(&candidate, &request)
+			if err := candidate.Authorize(request); err == nil {
+				t.Fatal("Authorize() accepted a request outside the action-specific policy")
+			}
+		})
+	}
+
+	passive := activeRequest("example.org")
+	passive.Action = ActionPassive
+	passive.Rate, passive.Concurrency = 0, 0
+	if err := testScope().Authorize(passive); err != nil {
+		t.Fatalf("authorized passive collection incorrectly required active rate limits: %v", err)
+	}
+	configRead := activeRequest("192.0.2.10")
+	configRead.Action = ActionConfigRead
+	configRead.Port = 0
+	if err := testScope().Authorize(configRead); err != nil {
+		t.Fatalf("one-host configuration read was denied: %v", err)
 	}
 }
 

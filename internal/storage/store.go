@@ -9,13 +9,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
 )
 
 type Store struct {
-	db *sql.DB
+	db        *sql.DB
+	path      string
+	lockMu    sync.Mutex
+	scanLocks map[string]*scanFileLock
 }
 
 func Open(path string) (*Store, error) {
@@ -44,6 +48,23 @@ func Open(path string) (*Store, error) {
 	db.SetMaxIdleConns(1)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	var migrationRelease func() error
+	var migrationLockCleanup func() error
+	if localPath != "" {
+		migrationRelease, err = acquireDatabaseMigrationLock(ctx, localPath)
+		if err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("acquire SQLite migration lock: %w", err)
+		}
+		if migrationRelease != nil {
+			migrationLockCleanup = migrationRelease
+			defer func() {
+				if migrationLockCleanup != nil {
+					_ = migrationLockCleanup()
+				}
+			}()
+		}
+	}
 	if err := db.PingContext(ctx); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("connect to SQLite database: %w", err)
@@ -58,7 +79,16 @@ func Open(path string) (*Store, error) {
 			return nil, fmt.Errorf("secure database file permissions: %w", err)
 		}
 	}
-	return &Store{db: db}, nil
+	if migrationRelease != nil {
+		releaseErr := migrationRelease()
+		migrationRelease = nil
+		migrationLockCleanup = nil
+		if releaseErr != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("release SQLite migration lock: %w", releaseErr)
+		}
+	}
+	return &Store{db: db, path: localPath}, nil
 }
 
 // OpenReadOnly opens an existing SQLite database without applying migrations
@@ -94,14 +124,27 @@ func OpenReadOnly(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("connect to read-only SQLite database: %w", err)
 	}
-	return &Store{db: db}, nil
+	return &Store{db: db, path: localPath}, nil
 }
 
 func (s *Store) Close() error {
-	if s == nil || s.db == nil {
+	if s == nil {
 		return nil
 	}
-	return s.db.Close()
+	var closeErr error
+	if s.db != nil {
+		closeErr = s.db.Close()
+	}
+	s.lockMu.Lock()
+	locks := s.scanLocks
+	s.scanLocks = nil
+	s.lockMu.Unlock()
+	for _, lock := range locks {
+		if lock != nil {
+			closeErr = errors.Join(closeErr, releaseScanFileLock(lock))
+		}
+	}
+	return closeErr
 }
 
 func makeDSN(path string) (dsn string, localPath string, err error) {

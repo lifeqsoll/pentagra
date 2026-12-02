@@ -80,7 +80,7 @@ func TestCompareCommandReadsSavedReportsAndPrintsJSON(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &comparison); err != nil {
 		t.Fatalf("compare output is not JSON: %v: %s", err, output.String())
 	}
-	if comparison.BaseScanID != "scan-compare-old" || comparison.CurrentScanID != "scan-compare-new" || len(comparison.Added) != 1 || comparison.Added[0].ID != "service-host" || len(comparison.Changed) != 3 || !appHasComparisonChange(comparison.Changed, "asset", "host-1") || !appHasComparisonChange(comparison.Changed, "scope", "scope") || !appHasComparisonChange(comparison.Changed, "scan_context", "scan_context") {
+	if comparison.BaseScanID != "scan-compare-old" || comparison.CurrentScanID != "scan-compare-new" || len(comparison.Added) != 0 || len(comparison.Indeterminate) != 1 || comparison.Indeterminate[0].ID != "service-host" || len(comparison.Changed) != 3 || !appHasComparisonChange(comparison.Changed, "asset", "host-1") || !appHasComparisonChange(comparison.Changed, "scope", "scope") || !appHasComparisonChange(comparison.Changed, "scan_context", "scan_context") || len(comparison.Warnings) == 0 {
 		t.Fatalf("unexpected scan comparison: %#v", comparison)
 	}
 	var currentContext report.ScanContext
@@ -103,6 +103,24 @@ func TestCompareCommandReadsSavedReportsAndPrintsJSON(t *testing.T) {
 		t.Fatalf("comparison artifact permissions = %04o, want 0600", got)
 	}
 
+	markdownCommand := newCompareCommand()
+	var markdownOutput bytes.Buffer
+	markdownCommand.SetOut(&markdownOutput)
+	markdownCommand.SetErr(&markdownOutput)
+	markdownCommand.SetArgs([]string{"scan-compare-old", "scan-compare-new", "--markdown"})
+	if err := markdownCommand.Execute(); err != nil {
+		t.Fatalf("Markdown compare command: %v; output=%s", err, markdownOutput.String())
+	}
+	if !strings.Contains(markdownOutput.String(), "## Comparability warnings") || !strings.Contains(markdownOutput.String(), "## Indeterminate") {
+		t.Fatalf("Markdown comparison omitted comparability state: %s", markdownOutput.String())
+	}
+
+	conflictingFormats := newCompareCommand()
+	conflictingFormats.SetArgs([]string{"scan-compare-old", "scan-compare-new", "--json", "--markdown"})
+	if err := conflictingFormats.Execute(); err == nil || !strings.Contains(err.Error(), "cannot be used together") {
+		t.Fatalf("conflicting compare formats were accepted: %v", err)
+	}
+
 	threshold := newCompareCommand()
 	var thresholdOutput bytes.Buffer
 	threshold.SetOut(&thresholdOutput)
@@ -111,6 +129,31 @@ func TestCompareCommandReadsSavedReportsAndPrintsJSON(t *testing.T) {
 	err = threshold.Execute()
 	if err == nil || ExitCode(err) != 2 || !strings.Contains(err.Error(), "found changes") {
 		t.Fatalf("--fail-on-change should return exit status 2: err=%v code=%d", err, ExitCode(err))
+	}
+}
+
+func TestWriteComparisonTextEscapesTerminalControls(t *testing.T) {
+	command := NewRootCommand("test")
+	var output bytes.Buffer
+	command.SetOut(&output)
+	comparison := report.ScanComparison{
+		SchemaVersion: 2,
+		BaseScanID:    "scan-old",
+		CurrentScanID: "scan-new",
+		Added:         []report.ComparisonChange{{EntityType: "finding", ID: "finding-1", Name: "unsafe\x1b[2J"}},
+		Warnings:      []string{"scope changed\x1b[2J"},
+	}
+	if err := writeComparisonText(command, comparison); err != nil {
+		t.Fatalf("writeComparisonText(): %v", err)
+	}
+	got := output.String()
+	if strings.ContainsRune(got, '\x1b') {
+		t.Fatalf("comparison text contains a terminal control rune: %q", got)
+	}
+	for _, expected := range []string{`unsafe\u001B[2J`, `scope changed\u001B[2J`} {
+		if !strings.Contains(got, expected) {
+			t.Fatalf("comparison text did not visibly escape %q: %q", expected, got)
+		}
 	}
 }
 

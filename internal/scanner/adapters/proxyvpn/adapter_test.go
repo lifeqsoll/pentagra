@@ -34,7 +34,7 @@ func TestPanelAdapterLinksLowConfidenceCandidateToExactHeaderEvidence(t *testing
 		t.Fatalf("panel graph assets = %#v", got.Assets)
 	}
 	candidate := got.Assets[1]
-	if candidate.Name != "Marzban" || candidate.Confidence != 0.25 || candidate.Source == "" || len(candidate.EvidenceIDs) != 1 {
+	if candidate.Name != "Marzban" || candidate.Confidence != 0 || candidate.ConfidenceClass != report.ConfidenceSelfReported || candidate.VerificationStatus != report.VerificationUnverified || candidate.ConfidenceRationale == "" || candidate.Source == "" || len(candidate.EvidenceIDs) != 1 {
 		t.Fatalf("panel candidate provenance/confidence = %#v", candidate)
 	}
 	if len(got.Evidence) != 2 || got.Evidence[0].Kind != "http_response" || got.Evidence[1].Kind != "http_header" {
@@ -42,6 +42,9 @@ func TestPanelAdapterLinksLowConfidenceCandidateToExactHeaderEvidence(t *testing
 	}
 	if candidate.EvidenceIDs[0] != got.Evidence[1].ID {
 		t.Fatalf("candidate is not linked to its exact header evidence: candidate=%#v evidence=%#v", candidate, got.Evidence)
+	}
+	if got.Evidence[1].SourceType != report.EvidenceSourceSelfReported || got.Evidence[1].CollectorID == "" || got.Evidence[1].ConfidenceClass != report.ConfidenceSelfReported {
+		t.Fatalf("candidate header evidence lacks self-reported provenance: %#v", got.Evidence[1])
 	}
 	if len(got.Relations) < 2 {
 		t.Fatalf("panel graph relations = %#v", got.Relations)

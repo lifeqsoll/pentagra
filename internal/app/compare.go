@@ -8,10 +8,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"penta/internal/report"
 	"penta/internal/scanner"
+	"penta/internal/security"
 	"penta/internal/storage"
 )
 
@@ -20,13 +22,16 @@ func newCompareCommand() *cobra.Command {
 }
 
 func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, error)) *cobra.Command {
-	var jsonOutput, failOnChange bool
+	var jsonOutput, markdownOutput, failOnChange bool
 	var outputPath string
 	command := &cobra.Command{
 		Use:   "compare BASE_SCAN_ID CURRENT_SCAN_ID",
 		Short: "Compare two saved scan reports",
 		Args:  cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if jsonOutput && markdownOutput {
+				return errors.New("--json and --markdown cannot be used together")
+			}
 			if openStore == nil {
 				return errors.New("scan comparison database reader is unavailable")
 			}
@@ -80,38 +85,48 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 			if err != nil {
 				return fmt.Errorf("compare saved scan reports: %w", err)
 			}
-			var jsonArtifact bytes.Buffer
-			if err := writeJSON(&jsonArtifact, comparison); err != nil {
+			var artifact bytes.Buffer
+			if markdownOutput {
+				if err := report.WriteComparisonMarkdown(&artifact, comparison); err != nil {
+					return fmt.Errorf("encode Markdown scan comparison: %w", err)
+				}
+			} else if err := writeJSON(&artifact, comparison); err != nil {
 				return fmt.Errorf("encode scan comparison: %w", err)
 			}
 			if outputPath != "" {
-				written, err := writeWorkspaceArtifact(outputPath, jsonArtifact.Bytes())
+				written, err := writeWorkspaceArtifact(outputPath, artifact.Bytes())
 				if err != nil {
 					return fmt.Errorf("write comparison artifact: %w", err)
 				}
 				if !jsonOutput {
-					if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Comparison artifact: %s\n", written); err != nil {
+					if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Comparison artifact: %s\n", displayTerminalText(written)); err != nil {
 						return err
 					}
 				}
 			}
 			if jsonOutput {
 				err = writeJSON(cmd.OutOrStdout(), comparison)
+			} else if markdownOutput && outputPath == "" {
+				_, err = cmd.OutOrStdout().Write(artifact.Bytes())
 			} else if outputPath == "" {
 				err = writeComparisonText(cmd, comparison)
 			}
 			if err != nil {
 				return err
 			}
-			if failOnChange && (len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed) > 0) {
-				return ComparisonChangesError{Added: len(comparison.Added), Removed: len(comparison.Removed), Changed: len(comparison.Changed)}
+			if failOnChange && (len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed)+len(comparison.NotObserved)+len(comparison.Indeterminate) > 0) {
+				return ComparisonChangesError{
+					Added: len(comparison.Added), Removed: len(comparison.Removed), Changed: len(comparison.Changed),
+					NotObserved: len(comparison.NotObserved), Indeterminate: len(comparison.Indeterminate),
+				}
 			}
 			return nil
 		},
 	}
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Print the structured comparison as JSON")
-	command.Flags().StringVarP(&outputPath, "output", "o", "", "Save a JSON comparison artifact inside the workspace")
-	command.Flags().BoolVar(&failOnChange, "fail-on-change", false, "Exit with status 2 when any added, removed, or changed entity is found")
+	command.Flags().BoolVar(&markdownOutput, "markdown", false, "Print a Markdown comparison with coverage and comparability warnings")
+	command.Flags().StringVarP(&outputPath, "output", "o", "", "Save a private comparison artifact inside the workspace")
+	command.Flags().BoolVar(&failOnChange, "fail-on-change", false, "Exit with status 2 for observed changes, not-observed entities, or indeterminate comparisons")
 	return command
 }
 
@@ -143,13 +158,15 @@ func savedScanContext(scan storage.ScanRecord) (report.ScanContext, error) {
 }
 
 type ComparisonChangesError struct {
-	Added   int
-	Removed int
-	Changed int
+	Added         int
+	Removed       int
+	Changed       int
+	NotObserved   int
+	Indeterminate int
 }
 
 func (err ComparisonChangesError) Error() string {
-	return fmt.Sprintf("scan comparison found changes (added=%d removed=%d changed=%d)", err.Added, err.Removed, err.Changed)
+	return fmt.Sprintf("scan comparison found changes or unresolved results (added=%d removed=%d changed=%d not_observed=%d indeterminate=%d)", err.Added, err.Removed, err.Changed, err.NotObserved, err.Indeterminate)
 }
 
 func (ComparisonChangesError) ExitCode() int { return 2 }
@@ -168,20 +185,27 @@ func ExitCode(err error) int {
 }
 
 func writeComparisonText(cmd *cobra.Command, comparison report.ScanComparison) error {
-	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Scan comparison: %s -> %s\nAdded: %d  Removed: %d  Changed: %d\n",
-		comparison.BaseScanID, comparison.CurrentScanID, len(comparison.Added), len(comparison.Removed), len(comparison.Changed)); err != nil {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Scan comparison: %s -> %s\nAdded: %d  Removed: %d  Changed: %d  Unchanged: %d  Not observed: %d  Indeterminate: %d\n",
+		security.EscapeTerminalControls(comparison.BaseScanID), security.EscapeTerminalControls(comparison.CurrentScanID), len(comparison.Added), len(comparison.Removed), len(comparison.Changed), len(comparison.Unchanged), len(comparison.NotObserved), len(comparison.Indeterminate)); err != nil {
 		return err
+	}
+	for _, warning := range comparison.Warnings {
+		if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Warning: %s\n", security.EscapeTerminalControls(warning)); err != nil {
+			return err
+		}
 	}
 	for _, group := range []struct {
 		label string
 		items []report.ComparisonChange
-	}{{"Added", comparison.Added}, {"Removed", comparison.Removed}, {"Changed", comparison.Changed}} {
+	}{{"Added", comparison.Added}, {"Removed", comparison.Removed}, {"Changed", comparison.Changed}, {"Unchanged", comparison.Unchanged}, {"Not observed", comparison.NotObserved}, {"Indeterminate", comparison.Indeterminate}} {
 		for _, item := range group.items {
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s: %s\n", group.label, item.EntityType, item.ID, item.Name); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s %s %s: %s\n", group.label, security.EscapeTerminalControls(item.EntityType), security.EscapeTerminalControls(item.ID), security.EscapeTerminalControls(item.Name)); err != nil {
 				return err
 			}
 			if len(item.EvidenceAdded)+len(item.EvidenceRemoved) > 0 {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  evidence added: %v; removed: %v\n", item.EvidenceAdded, item.EvidenceRemoved); err != nil {
+				added := security.EscapeTerminalControls(strings.Join(item.EvidenceAdded, ", "))
+				removed := security.EscapeTerminalControls(strings.Join(item.EvidenceRemoved, ", "))
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "  evidence added: %s; removed: %s\n", added, removed); err != nil {
 					return err
 				}
 			}

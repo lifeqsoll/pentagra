@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"penta/internal/profiles"
+	"penta/internal/report"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/target"
@@ -22,34 +23,48 @@ const (
 )
 
 type Evidence struct {
-	ID          string    `json:"id"`
-	Kind        string    `json:"kind"`
-	Target      string    `json:"target"`
-	Source      string    `json:"source"`
-	Summary     string    `json:"summary"`
-	CollectedAt time.Time `json:"collected_at"`
+	ID                  string                    `json:"id"`
+	Kind                string                    `json:"kind"`
+	Target              string                    `json:"target"`
+	Source              string                    `json:"source"`
+	CollectorID         string                    `json:"collector_id,omitempty"`
+	SourceType          string                    `json:"source_type,omitempty"`
+	ObservationType     string                    `json:"observation_type,omitempty"`
+	ObservedValue       string                    `json:"observed_value,omitempty"`
+	Interpretation      string                    `json:"interpretation,omitempty"`
+	ConfidenceClass     report.ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string                    `json:"confidence_rationale,omitempty"`
+	VerificationStatus  report.VerificationStatus `json:"verification_status,omitempty"`
+	Summary             string                    `json:"summary"`
+	CollectedAt         time.Time                 `json:"collected_at"`
 }
 
 type Fingerprint struct {
-	Name        string    `json:"name"`
-	Target      string    `json:"target"`
-	Category    string    `json:"category"`
-	Confidence  float64   `json:"confidence"`
-	EvidenceIDs []string  `json:"evidence_ids"`
-	Source      string    `json:"source"`
-	Timestamp   time.Time `json:"timestamp"`
-	Method      string    `json:"method"`
-	Limitations []string  `json:"limitations"`
+	Name                string                    `json:"name"`
+	Target              string                    `json:"target"`
+	Category            string                    `json:"category"`
+	Confidence          float64                   `json:"confidence,omitempty"`
+	ConfidenceClass     report.ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string                    `json:"confidence_rationale,omitempty"`
+	VerificationStatus  report.VerificationStatus `json:"verification_status,omitempty"`
+	EvidenceIDs         []string                  `json:"evidence_ids"`
+	Source              string                    `json:"source"`
+	Timestamp           time.Time                 `json:"timestamp"`
+	Method              string                    `json:"method"`
+	Limitations         []string                  `json:"limitations"`
 }
 
 type ProfileRecommendation struct {
-	ProfileID   string   `json:"profile_id"`
-	Name        string   `json:"name"`
-	Status      string   `json:"status"`
-	Confidence  float64  `json:"confidence"`
-	Reason      string   `json:"reason"`
-	EvidenceIDs []string `json:"evidence_ids"`
-	Ready       bool     `json:"ready"`
+	ProfileID           string                    `json:"profile_id"`
+	Name                string                    `json:"name"`
+	Status              string                    `json:"status"`
+	Confidence          float64                   `json:"confidence,omitempty"`
+	ConfidenceClass     report.ConfidenceClass    `json:"confidence_class,omitempty"`
+	ConfidenceRationale string                    `json:"confidence_rationale,omitempty"`
+	VerificationStatus  report.VerificationStatus `json:"verification_status,omitempty"`
+	Reason              string                    `json:"reason"`
+	EvidenceIDs         []string                  `json:"evidence_ids"`
+	Ready               bool                      `json:"ready"`
 }
 
 type TargetDetection struct {
@@ -383,9 +398,23 @@ func hasDNSValues(observation *DNSObservation) bool {
 
 func addEvidence(evidence *[]Evidence, kind, host, source, summary string, collectedAt time.Time) string {
 	id := fmt.Sprintf("ev-%04d", len(*evidence)+1)
+	sourceType := "resolver_observation"
+	confidenceClass := report.ConfidenceInferred
+	verificationStatus := report.VerificationUnverified
+	if strings.HasPrefix(kind, "http_header") {
+		sourceType = report.EvidenceSourceSelfReported
+		confidenceClass = report.ConfidenceSelfReported
+	} else if kind == "http_response" || kind == "tls_metadata" {
+		sourceType = "verification"
+		confidenceClass = report.ConfidenceVerified
+		verificationStatus = report.VerificationVerified
+	}
 	*evidence = append(*evidence, Evidence{
 		ID: id, Kind: security.Redact(kind), Target: security.Redact(host), Source: security.Redact(source),
-		Summary: boundedHeader(summary), CollectedAt: collectedAt.UTC(),
+		CollectorID: "penta-autodetect", SourceType: sourceType, ObservationType: security.Redact(kind),
+		ObservedValue: boundedHeader(summary), Interpretation: boundedHeader(summary),
+		ConfidenceClass: confidenceClass, ConfidenceRationale: report.ConfidenceRationale(confidenceClass),
+		VerificationStatus: verificationStatus, Summary: boundedHeader(summary), CollectedAt: collectedAt.UTC(),
 	})
 	return id
 }

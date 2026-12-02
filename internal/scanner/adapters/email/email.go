@@ -248,7 +248,7 @@ func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.Mod
 		return scanner.ModuleResult{Status: report.ExecutionFailedParse, Reason: "mail DNS target is empty"}
 	}
 	domainID := stableID("domain", host)
-	domainAsset := report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "penta-email-dns", Confidence: 1}
+	domainAsset := report.Asset{ID: domainID, Type: "domain", Name: host, Address: host, Source: "penta-email-dns"}
 	result.Assets = append(result.Assets, domainAsset)
 	addEvidence := func(key, kind, raw string) string {
 		content := redactMailAddresses(security.Redact(strings.TrimSpace(raw)))
@@ -266,8 +266,8 @@ func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.Mod
 	for _, server := range cleanMX {
 		evidenceID := addEvidence("mx|"+server, "mx_record", "MX="+server)
 		serverID := stableID("mail-server", server)
-		result.Assets = append(result.Assets, report.Asset{ID: serverID, Type: "host", Name: server, Address: server, Source: "penta-email-dns", Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
-		result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", domainID+"|"+serverID+"|CONNECTS_TO"), FromID: domainID, ToID: serverID, Type: report.RelationConnectsTo, Source: "penta-email-dns", Confidence: 0.95, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: serverID, Type: "host", Name: server, Address: server, Source: "penta-email-dns", EvidenceIDs: []string{evidenceID}})
+		result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", domainID+"|"+serverID+"|CONNECTS_TO"), FromID: domainID, ToID: serverID, Type: report.RelationConnectsTo, Source: "penta-email-dns", EvidenceIDs: []string{evidenceID}})
 	}
 	spfRecords := prefixedTXT(rootTXT, "v=spf1")
 	dmarcRecords := prefixedTXT(dmarcTXT, "v=dmarc1")
@@ -281,10 +281,10 @@ func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.Mod
 	if mailRouted {
 		if len(spfRecords) == 0 {
 			id := addEvidence("spf|absent", "spf_check", "No v=spf1 TXT policy was returned for the mail domain.")
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "SPF policy not found", "low", "MX records route mail for this domain, but no SPF policy was returned.", "If this domain sends mail, publish one SPF record that lists approved senders and ends with an intentional policy.", 0.9))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "SPF policy not found", "low", "MX records route mail for this domain, but no SPF policy was returned.", "If this domain sends mail, publish one SPF record that lists approved senders and ends with an intentional policy."))
 		} else if len(spfRecords) > 1 {
 			id := addEvidence("spf|multiple", "spf_check", fmt.Sprintf("%d v=spf1 TXT policies were returned; multiple SPF policies are not valid for one DNS owner.", len(spfRecords)))
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "Multiple SPF policies are published", "medium", "More than one SPF record was returned for the same domain; receivers can treat the SPF result as permerror.", "Merge the authorized sender mechanisms into one SPF record and remove duplicate policies.", 0.98))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "Multiple SPF policies are published", "medium", "More than one SPF record was returned for the same domain; receivers can treat the SPF result as permerror.", "Merge the authorized sender mechanisms into one SPF record and remove duplicate policies."))
 		} else if qualifier := spfAllQualifier(spfRecords[0]); qualifier != "-" {
 			id := addEvidence("spf|policy", "spf_check", "Observed SPF policy: "+spfRecords[0])
 			title, severity, rationale := "SPF policy is permissive", "low", "The SPF policy does not use a hard-fail all mechanism; unauthorized senders may receive a soft-fail or neutral result."
@@ -295,14 +295,14 @@ func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.Mod
 			} else if qualifier == "" {
 				title, severity, rationale = "SPF policy has no all mechanism", "low", "The SPF record has no all mechanism, so unmatched senders receive the SPF default result rather than an explicit policy."
 			}
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, title, severity, rationale, "Review legitimate senders and publish one SPF policy ending in the strictest behavior compatible with mail operations.", 0.96))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, title, severity, rationale, "Review legitimate senders and publish one SPF policy ending in the strictest behavior compatible with mail operations."))
 		}
 		if len(dmarcRecords) == 0 {
 			id := addEvidence("dmarc|absent", "dmarc_check", "No v=DMARC1 TXT policy was returned at _dmarc."+host+".")
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "DMARC policy not found", "low", "MX records route mail for this domain, but no DMARC policy was returned at the standard _dmarc owner.", "Publish a DMARC record, begin with aggregate reporting if needed, and move to quarantine or reject after validating legitimate senders.", 0.9))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "DMARC policy not found", "low", "MX records route mail for this domain, but no DMARC policy was returned at the standard _dmarc owner.", "Publish a DMARC record, begin with aggregate reporting if needed, and move to quarantine or reject after validating legitimate senders."))
 		} else if len(dmarcRecords) > 1 {
 			id := addEvidence("dmarc|multiple", "dmarc_check", fmt.Sprintf("%d v=DMARC1 TXT policies were returned at _dmarc.", len(dmarcRecords)))
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "Multiple DMARC policies are published", "medium", "More than one DMARC policy was returned for the same _dmarc owner, making receiver behavior ambiguous.", "Keep one DMARC record and combine reporting options into it.", 0.98))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, "Multiple DMARC policies are published", "medium", "More than one DMARC policy was returned for the same _dmarc owner, making receiver behavior ambiguous.", "Keep one DMARC record and combine reporting options into it."))
 		} else if policy := dmarcPolicy(dmarcRecords[0]); policy != "quarantine" && policy != "reject" {
 			id := addEvidence("dmarc|policy", "dmarc_check", "Observed DMARC policy: "+dmarcRecords[0])
 			title := "DMARC policy does not enforce quarantine or rejection"
@@ -313,7 +313,7 @@ func NormalizeDNS(task scanner.Task, mx, rootTXT, dmarcTXT []string) scanner.Mod
 				rationale = "The DMARC record did not include a recognized p=none, p=quarantine, or p=reject policy value."
 				severity = "medium"
 			}
-			result.Findings = append(result.Findings, mailFinding(host, domainID, id, title, severity, rationale, "Validate SPF and DKIM alignment, then publish one recognized DMARC policy compatible with mail operations.", 0.93))
+			result.Findings = append(result.Findings, mailFinding(host, domainID, id, title, severity, rationale, "Validate SPF and DKIM alignment, then publish one recognized DMARC policy compatible with mail operations."))
 		}
 	}
 	if len(result.Evidence) == 0 {
@@ -353,7 +353,7 @@ func (adapter MailTLSAdapter) Run(ctx context.Context, task scanner.Task) scanne
 		evidenceID := stableID("evidence", "null-mx|"+task.Target.Host)
 		return scanner.ModuleResult{
 			Status: report.ExecutionCompleted, Reason: "the authorized domain publishes Null MX and has no SMTP destination",
-			Assets:   []report.Asset{{ID: stableID("domain", task.Target.Host), Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: "penta-mail", Confidence: 1, EvidenceIDs: []string{evidenceID}}},
+			Assets:   []report.Asset{{ID: stableID("domain", task.Target.Host), Type: "domain", Name: task.Target.Host, Address: task.Target.Host, Source: "penta-mail", EvidenceIDs: []string{evidenceID}}},
 			Evidence: []report.Evidence{{ID: evidenceID, Kind: "mail_mx_route", SourceTool: "penta-mail", Summary: "The domain publishes Null MX; no SMTP host was probed.", Content: content, CollectedAt: time.Now().UTC(), SHA256: digestMail(content)}},
 		}
 	}
@@ -739,13 +739,13 @@ func mailResult(task scanner.Task, address netip.Addr, protocol, metadata string
 	serviceID := stableID("service", fmt.Sprintf("%s|%s|%d|%s", task.Target.Host, address, task.Port, protocol))
 	evidenceID := stableID("evidence", fmt.Sprintf("mail|%s|%d|%s|%s", address, task.Port, protocol, metadata))
 	result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "mail_tls_metadata", SourceTool: "penta-mail", Summary: "Mail transport greeting and TLS negotiation metadata", Content: redactMailAddresses(security.Redact(metadata)), CollectedAt: time.Now().UTC()})
-	service := report.Service{ID: serviceID, Port: task.Port, Protocol: "tcp", State: "open", Name: protocol, Source: "penta-mail", Confidence: 0.98, EvidenceIDs: []string{evidenceID}}
-	result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: address.String(), Source: "penta-mail", Confidence: 0.98, EvidenceIDs: []string{evidenceID}, Services: []report.Service{service}})
-	result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", hostID+"|"+serviceID+"|EXPOSES"), FromID: hostID, ToID: serviceID, Type: report.RelationExposes, Source: "penta-mail", Confidence: 0.98, EvidenceIDs: []string{evidenceID}})
+	service := report.Service{ID: serviceID, Port: task.Port, Protocol: "tcp", State: "open", Name: protocol, Source: "penta-mail", EvidenceIDs: []string{evidenceID}}
+	result.Assets = append(result.Assets, report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: address.String(), Source: "penta-mail", EvidenceIDs: []string{evidenceID}, Services: []report.Service{service}})
+	result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", hostID+"|"+serviceID+"|EXPOSES"), FromID: hostID, ToID: serviceID, Type: report.RelationExposes, Source: "penta-mail", EvidenceIDs: []string{evidenceID}})
 	if !tlsObserved {
 		findingID := stableID("finding", "missing-starttls|"+address.String()+"|"+strconv.Itoa(task.Port))
 		rationale := "The authorized mail endpoint did not advertise or accept a STARTTLS upgrade, so this probe could not confirm encrypted transport. This observation does not establish how other delivery paths behave."
-		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Mail endpoint did not offer STARTTLS", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "informational", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Confidence: 0.95, Impact: "Mail clients or peer servers may fall back to plaintext transport on this endpoint.", Remediation: "Confirm the service role and enable STARTTLS where encrypted transport is required."})
+		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Mail endpoint did not offer STARTTLS", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "informational", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Impact: "Mail clients or peer servers may fall back to plaintext transport on this endpoint.", Remediation: "Confirm the service role and enable STARTTLS where encrypted transport is required."})
 		return result
 	}
 	certID := stableID("certificate", serviceID+"|"+metadata)
@@ -753,24 +753,24 @@ func mailResult(task scanner.Task, address netip.Addr, protocol, metadata string
 		certificate := state.PeerCertificates[0]
 		keyDigest := sha256.Sum256(certificate.RawSubjectPublicKeyInfo)
 		certID = "certificate-" + hex.EncodeToString(keyDigest[:10])
-		result.Assets = append(result.Assets, report.Asset{ID: certID, Type: "certificate", Name: redactMailAddresses(security.Redact(certificate.Subject.String())), Source: "penta-mail", Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"not_after": certificate.NotAfter.UTC().Format(time.RFC3339), "dns_names": certificate.DNSNames}})
-		result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", serviceID+"|"+certID+"|TERMINATES_TLS"), FromID: serviceID, ToID: certID, Type: report.RelationTerminatesTLS, Source: "penta-mail", Confidence: 0.99, EvidenceIDs: []string{evidenceID}})
+		result.Assets = append(result.Assets, report.Asset{ID: certID, Type: "certificate", Name: redactMailAddresses(security.Redact(certificate.Subject.String())), Source: "penta-mail", EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"not_after": certificate.NotAfter.UTC().Format(time.RFC3339), "dns_names": certificate.DNSNames}})
+		result.Relations = append(result.Relations, report.Relation{ID: stableID("relation", serviceID+"|"+certID+"|TERMINATES_TLS"), FromID: serviceID, ToID: certID, Type: report.RelationTerminatesTLS, Source: "penta-mail", EvidenceIDs: []string{evidenceID}})
 		if !certificateNameValid {
 			rationale := "The presented certificate does not match the authorized mail-service hostname."
-			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-name|"+serviceID), Title: "Mail TLS certificate hostname mismatch", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Confidence: 0.99, Impact: "Mail clients may reject the connection or fail to authenticate the service identity.", Remediation: "Install a certificate whose SAN covers the authorized mail-service hostname."})
+			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-name|"+serviceID), Title: "Mail TLS certificate hostname mismatch", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Impact: "Mail clients may reject the connection or fail to authenticate the service identity.", Remediation: "Install a certificate whose SAN covers the authorized mail-service hostname."})
 		}
 		if !certificateTimeValid {
 			rationale := "The presented certificate is outside its validity period at collection time."
-			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-time|"+serviceID), Title: "Mail TLS certificate is not currently valid", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Confidence: 0.99, Impact: "Mail clients can reject an expired or not-yet-valid certificate.", Remediation: "Renew or replace the certificate and verify the service clock and deployment."})
+			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-time|"+serviceID), Title: "Mail TLS certificate is not currently valid", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Impact: "Mail clients can reject an expired or not-yet-valid certificate.", Remediation: "Renew or replace the certificate and verify the service clock and deployment."})
 		}
 		if !certificateTrusted {
 			rationale := "The certificate chain was not trusted by the audit host trust store; private organizational trust stores may produce a different result."
-			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-chain|"+serviceID), Title: "Mail TLS certificate chain is not trusted by the audit host", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "low", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Confidence: 0.9, Impact: "Clients without the required trust anchor may reject the mail service certificate.", Remediation: "Deploy a publicly trusted certificate or distribute the approved organizational trust anchor to clients."})
+			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "mail-certificate-chain|"+serviceID), Title: "Mail TLS certificate chain is not trusted by the audit host", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "low", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Impact: "Clients without the required trust anchor may reject the mail service certificate.", Remediation: "Deploy a publicly trusted certificate or distribute the approved organizational trust anchor to clients."})
 		}
 	}
 	if state != nil && state.Version < tls.VersionTLS12 {
 		rationale := "The mail endpoint negotiated a TLS version older than TLS 1.2, which lacks modern protocol-level protections."
-		result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "weak-mail-tls|"+serviceID), Title: "Mail service negotiated an outdated TLS version", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Confidence: 0.99, Impact: "Older TLS versions can expose mail transport to deprecated cryptographic protections.", Remediation: "Disable TLS versions below 1.2 and validate compatibility with mail clients and peer servers."})
+		result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "weak-mail-tls|"+serviceID), Title: "Mail service negotiated an outdated TLS version", Description: rationale, Rationale: rationale, Category: "email-transport", Severity: "medium", Asset: hostID, Service: serviceID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-mail", Impact: "Older TLS versions can expose mail transport to deprecated cryptographic protections.", Remediation: "Disable TLS versions below 1.2 and validate compatibility with mail clients and peer servers."})
 	}
 	return result
 }
@@ -998,13 +998,12 @@ func appendMailMXRelation(result *scanner.ModuleResult, domain, mxHost string, o
 			}
 		}
 		if !found {
-			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: domain, Address: domain, Source: "penta-mail", Confidence: 0.99, EvidenceIDs: append([]string(nil), asset.EvidenceIDs...)})
+			result.Assets = append(result.Assets, report.Asset{ID: domainID, Type: "domain", Name: domain, Address: domain, Source: "penta-mail", EvidenceIDs: append([]string(nil), asset.EvidenceIDs...)})
 		}
 		for _, evidenceID := range asset.EvidenceIDs {
 			relation := report.Relation{
 				ID:     stableID("relation", domainID+"|"+asset.ID+"|MX|"+evidenceID),
-				FromID: domainID, ToID: asset.ID, Type: report.RelationConnectsTo, Source: "penta-mail",
-				Confidence: 0.99, EvidenceIDs: []string{evidenceID},
+				FromID: domainID, ToID: asset.ID, Type: report.RelationConnectsTo, Source: "penta-mail", EvidenceIDs: []string{evidenceID},
 			}
 			duplicate := false
 			for _, existing := range result.Relations {
@@ -1056,8 +1055,8 @@ func classifyNetworkError(ctx context.Context, action string, err error) scanner
 	return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: action + " failed"}
 }
 
-func mailFinding(host, assetID, evidenceID, title, severity, rationale, remediation string, confidence float64) report.Finding {
-	return report.Finding{ID: stableID("finding", host+"|"+title), Title: title, Description: rationale, Rationale: rationale, Category: "email-authentication", Severity: severity, Asset: assetID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-email-dns", Confidence: confidence, Impact: rationale, Remediation: remediation}
+func mailFinding(host, assetID, evidenceID, title, severity, rationale, remediation string) report.Finding {
+	return report.Finding{ID: stableID("finding", host+"|"+title), Title: title, Description: rationale, Rationale: rationale, Category: "email-authentication", Severity: severity, Asset: assetID, EvidenceID: evidenceID, EvidenceIDs: []string{evidenceID}, SourceTool: "penta-email-dns", Impact: rationale, Remediation: remediation}
 }
 
 func prefixedTXT(records []string, prefix string) []string {

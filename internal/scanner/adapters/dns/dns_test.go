@@ -10,8 +10,8 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
-	"penta/internal/tools"
 	"penta/internal/target"
+	"penta/internal/tools"
 )
 
 const dnsxFixture = `{"host":"example.org","a":["192.0.2.10"],"aaaa":["2001:db8::10"],"cname":[],"ns":["ns1.example.org"],"mx":["10 mail.example.org"],"txt":["v=spf1 -all"],"soa":["ns1.example.org hostmaster.example.org 1 3600 600 604800 300"],"caa":["0 issue letsencrypt.org"]}`
@@ -48,7 +48,7 @@ func TestDNSXBuildArgsUsesStructuredSafeQueries(t *testing.T) {
 func TestDNSAdaptersPropagatePerToolMissingStatus(t *testing.T) {
 	for _, adapterCase := range []struct {
 		name, module, method, tool string
-		adapter                   scanner.Adapter
+		adapter                    scanner.Adapter
 	}{
 		{"dnsx", "dns-inventory", "DNS_QUERY", "dnsx", DNSXAdapter{Runner: missingToolRunner(t, "dnsx")}},
 		{"subfinder", "passive-subdomain-discovery", "SUBDOMAIN_DISCOVERY", "subfinder", SubfinderAdapter{Runner: missingToolRunner(t, "subfinder")}},

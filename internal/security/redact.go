@@ -1,17 +1,37 @@
 package security
 
 import (
+	"fmt"
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 const redacted = "[REDACTED]"
 
+// EscapeTerminalControls renders terminal control runes as visible escape
+// notation before text is written to an interactive terminal.
+func EscapeTerminalControls(value string) string {
+	if value == "" {
+		return value
+	}
+	var out strings.Builder
+	for _, char := range value {
+		if unicode.IsControl(char) {
+			fmt.Fprintf(&out, "\\u%04X", char)
+			continue
+		}
+		out.WriteRune(char)
+	}
+	return out.String()
+}
+
 var (
 	privateKeyBlockRE  = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
 	urlRE              = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]{1,15}://[^\s"'<>]+`)
-	credentialRE       = regexp.MustCompile(`(?i)(["']?(?:password|passwd|passphrase|secret|token|api_token|access_token|refresh_token|api_key|apikey|client_id|clientid|client_secret|private_key|privatekey|uuid|credentials|credential|subscription_url|subscription|authorization|auth_token)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|Basic\s+[A-Za-z0-9+/]+=*|[^,;\s}&]+)`)
+	cookieHeaderRE     = regexp.MustCompile(`(?im)\b(set-cookie|cookie)\s*:\s*[^\r\n]*`)
+	credentialRE       = regexp.MustCompile(`(?i)(["']?(?:password|passwd|passphrase|secret|token|api_token|access_token|refresh_token|api_key|apikey|client_id|clientid|client_secret|private_key|privatekey|uuid|credentials|credential|subscription_url|subscription|authorization|auth_token|cookie|set[-_.]?cookie|session(?:[-_.]?(?:id|token))?|sid)["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|Basic\s+[A-Za-z0-9+/]+=*|[^,;\s}&]+)`)
 	bearerRE           = regexp.MustCompile(`(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*`)
 	jwtRE              = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\b`)
 	uuidRE             = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b`)
@@ -23,7 +43,8 @@ var sensitiveMapKeys = map[string]struct{}{
 	"accesstoken": {}, "refreshtoken": {}, "apikey": {}, "clientid": {},
 	"clientsecret": {}, "privatekey": {}, "uuid": {}, "credentials": {},
 	"credential": {}, "subscription": {}, "subscriptionurl": {}, "authorization": {},
-	"auth": {}, "authtoken": {},
+	"auth": {}, "authtoken": {}, "cookie": {}, "setcookie": {}, "session": {},
+	"sessionid": {}, "sessiontoken": {}, "sid": {},
 }
 
 // Redact removes common credential forms from text before logging, persistence,
@@ -32,12 +53,28 @@ func Redact(value string) string {
 	if value == "" {
 		return value
 	}
-	value = privateKeyBlockRE.ReplaceAllString(value, "[REDACTED PRIVATE KEY]")
-	value = urlRE.ReplaceAllStringFunc(value, redactURL)
-	value = bearerRE.ReplaceAllString(value, "Bearer "+redacted)
-	value = jwtRE.ReplaceAllString(value, redacted)
-	value = redactCredentialFields(value)
-	value = uuidRE.ReplaceAllString(value, redacted)
+	lower := strings.ToLower(value)
+	if strings.Contains(value, "-----BEGIN ") {
+		value = privateKeyBlockRE.ReplaceAllString(value, "[REDACTED PRIVATE KEY]")
+	}
+	if strings.Contains(lower, "cookie") {
+		value = cookieHeaderRE.ReplaceAllString(value, "$1: "+redacted)
+	}
+	if strings.Contains(value, "://") {
+		value = urlRE.ReplaceAllStringFunc(value, redactURL)
+	}
+	if strings.Contains(lower, "bearer") {
+		value = bearerRE.ReplaceAllString(value, "Bearer "+redacted)
+	}
+	if strings.Contains(value, "eyJ") {
+		value = jwtRE.ReplaceAllString(value, redacted)
+	}
+	if hasCredentialFieldHint(lower) {
+		value = redactCredentialFields(value)
+	}
+	if len(value) >= 36 && strings.Contains(value, "-") {
+		value = uuidRE.ReplaceAllString(value, redacted)
+	}
 	return value
 }
 
@@ -99,7 +136,7 @@ func isSensitiveKey(key string) bool {
 	if _, ok := sensitiveMapKeys[normalized]; ok {
 		return true
 	}
-	for _, suffix := range []string{"password", "passwd", "passphrase", "secret", "token", "apikey", "clientid", "privatekey", "credential", "uuid"} {
+	for _, suffix := range []string{"password", "passwd", "passphrase", "secret", "token", "apikey", "clientid", "privatekey", "credential", "uuid", "cookie", "session", "sid"} {
 		if strings.HasSuffix(normalized, suffix) {
 			return true
 		}
@@ -121,6 +158,18 @@ func redactCredentialFields(value string) string {
 		}
 		return prefix + redacted
 	})
+}
+
+func hasCredentialFieldHint(lower string) bool {
+	for _, hint := range []string{
+		"password", "passwd", "passphrase", "secret", "token", "api", "client", "private",
+		"uuid", "credential", "subscription", "authorization", "cookie", "session", "sid",
+	} {
+		if strings.Contains(lower, hint) {
+			return true
+		}
+	}
+	return false
 }
 
 func redactURL(raw string) string {

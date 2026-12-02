@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"penta/internal/report"
 	"penta/internal/security"
 )
 
@@ -51,6 +52,7 @@ type DashboardOverview struct {
 
 type ScanSummary struct {
 	ID          string     `json:"id"`
+	Engagement  string     `json:"engagement,omitempty"`
 	Profile     string     `json:"profile"`
 	Preset      string     `json:"preset,omitempty"`
 	Status      string     `json:"status"`
@@ -80,6 +82,7 @@ type DashboardNode struct {
 	Label      string         `json:"label"`
 	Confidence *float64       `json:"confidence,omitempty"`
 	Severity   string         `json:"severity,omitempty"`
+	Status     string         `json:"status,omitempty"`
 	CVSS       *float64       `json:"cvss,omitempty"`
 	SourceTool string         `json:"source_tool,omitempty"`
 	Metadata   map[string]any `json:"metadata,omitempty"`
@@ -98,15 +101,16 @@ type DashboardEdge struct {
 }
 
 type DashboardEvidence struct {
-	ID        string    `json:"id"`
-	ScanID    string    `json:"scan_id"`
-	HostID    string    `json:"host_id,omitempty"`
-	ServiceID string    `json:"service_id,omitempty"`
-	Kind      string    `json:"kind"`
-	Source    string    `json:"source_tool,omitempty"`
-	Content   string    `json:"content,omitempty"`
-	SHA256    string    `json:"sha256,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
+	ID        string         `json:"id"`
+	ScanID    string         `json:"scan_id"`
+	HostID    string         `json:"host_id,omitempty"`
+	ServiceID string         `json:"service_id,omitempty"`
+	Kind      string         `json:"kind"`
+	Source    string         `json:"source_tool,omitempty"`
+	Content   string         `json:"content,omitempty"`
+	SHA256    string         `json:"sha256,omitempty"`
+	Metadata  map[string]any `json:"metadata,omitempty"`
+	CreatedAt time.Time      `json:"created_at"`
 }
 
 type DashboardNote struct {
@@ -130,14 +134,14 @@ type DashboardNoteVersion struct {
 }
 
 type DashboardTimelineEvent struct {
-	ID         string    `json:"id"`
-	Timestamp  time.Time `json:"timestamp"`
-	EventType  string    `json:"event_type"`
-	EntityType string    `json:"entity_type"`
-	EntityID   string    `json:"entity_id"`
-	Label      string    `json:"label"`
-	ScanID     string    `json:"scan_id,omitempty"`
-	Details    string    `json:"details,omitempty"`
+	ID         string     `json:"id"`
+	Timestamp  *time.Time `json:"timestamp,omitempty"`
+	EventType  string     `json:"event_type"`
+	EntityType string     `json:"entity_type"`
+	EntityID   string     `json:"entity_id"`
+	Label      string     `json:"label"`
+	ScanID     string     `json:"scan_id,omitempty"`
+	Details    string     `json:"details,omitempty"`
 }
 
 func (store *Store) GetDashboardOverview(ctx context.Context) (DashboardOverview, error) {
@@ -208,7 +212,7 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 	nodeRows, err := store.db.QueryContext(ctx, `WITH visible AS (
 		SELECT id FROM graph_nodes n `+where+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
 	) SELECT n.id, COALESCE(n.scan_id,''), n.type, n.label, n.confidence, n.metadata, COALESCE(n.first_seen,''), COALESCE(n.last_seen,''),
-		COALESCE(f.severity,''), f.cvss, COALESCE(f.source_tool,'')
+		COALESCE(f.severity,''), COALESCE(f.status,''), f.cvss, COALESCE(f.source_tool,'')
 		FROM graph_nodes n LEFT JOIN findings f ON f.id=n.id WHERE n.id IN (SELECT id FROM visible) ORDER BY lower(n.type), lower(n.label), n.id`, append(append([]any(nil), args...), query.Limit+1, query.Offset)...)
 	if err != nil {
 		return DashboardGraph{}, fmt.Errorf("query dashboard graph nodes: %w", err)
@@ -219,7 +223,7 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 		var node DashboardNode
 		var confidence, cvss sql.NullFloat64
 		var metadata string
-		if err := nodeRows.Scan(&node.ID, &node.ScanID, &node.Type, &node.Label, &confidence, &metadata, &node.FirstSeen, &node.LastSeen, &node.Severity, &cvss, &node.SourceTool); err != nil {
+		if err := nodeRows.Scan(&node.ID, &node.ScanID, &node.Type, &node.Label, &confidence, &metadata, &node.FirstSeen, &node.LastSeen, &node.Severity, &node.Status, &cvss, &node.SourceTool); err != nil {
 			nodeRows.Close()
 			return DashboardGraph{}, fmt.Errorf("read dashboard graph node: %w", err)
 		}
@@ -236,6 +240,9 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 			node.CVSS = &value
 		}
 		node.Label = security.Redact(node.Label)
+		if node.Type == "finding" {
+			node.Status = report.NormalizeFindingLifecycleStatus(node.Status)
+		}
 		node.Metadata = decodeSafeMetadata(metadata)
 		result.Nodes = append(result.Nodes, node)
 		visibleIDs[node.ID] = struct{}{}
@@ -327,7 +334,7 @@ func (store *Store) ListDashboardScans(ctx context.Context, limit int) ([]ScanSu
 	if limit < 1 || limit > maxDashboardScans {
 		return nil, fmt.Errorf("scan list limit must be 1..%d", maxDashboardScans)
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT id, profile_id, COALESCE(preset,''), status, targets_json, started_at, completed_at FROM scans ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
+	rows, err := store.db.QueryContext(ctx, `SELECT s.id, COALESCE(e.name,''), s.profile_id, COALESCE(s.preset,''), s.status, s.targets_json, s.started_at, s.completed_at FROM scans s LEFT JOIN engagements e ON e.id=s.engagement_id ORDER BY s.started_at DESC, s.id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, fmt.Errorf("query dashboard scan history: %w", err)
 	}
@@ -337,9 +344,10 @@ func (store *Store) ListDashboardScans(ctx context.Context, limit int) ([]ScanSu
 		var item ScanSummary
 		var targets, started string
 		var completed sql.NullString
-		if err := rows.Scan(&item.ID, &item.Profile, &item.Preset, &item.Status, &targets, &started, &completed); err != nil {
+		if err := rows.Scan(&item.ID, &item.Engagement, &item.Profile, &item.Preset, &item.Status, &targets, &started, &completed); err != nil {
 			return nil, fmt.Errorf("read dashboard scan: %w", err)
 		}
+		item.Engagement = security.Redact(item.Engagement)
 		if err := json.Unmarshal([]byte(targets), &item.Targets); err != nil {
 			return nil, fmt.Errorf("decode dashboard scan targets")
 		}
@@ -375,7 +383,9 @@ func (store *Store) ListDashboardTimeline(ctx context.Context, limit int) ([]Das
 	query := `SELECT id, event_at, event_type, entity_type, entity_id, label, scan_id, details FROM (
 		SELECT id, started_at AS event_at, 'scan' AS event_type, 'scan' AS entity_type, id AS entity_id, profile_id AS label, id AS scan_id, status AS details FROM scans
 		UNION ALL
-		SELECT id || ':first', first_seen AS event_at, CASE WHEN lower(type)='finding' THEN 'finding' ELSE 'asset' END AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'First observed' AS details FROM graph_nodes WHERE first_seen IS NOT NULL
+		SELECT id || ':first', first_seen AS event_at, 'asset' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'First observed' AS details FROM graph_nodes WHERE first_seen IS NOT NULL AND (lower(type)<>'finding' OR json_extract(metadata, '$.canonical_id') IS NULL)
+		UNION ALL
+		SELECT h.id, h.observed_at AS event_at, 'finding' AS event_type, 'finding' AS entity_type, h.identity_id AS entity_id, COALESCE(json_extract(h.snapshot_json, '$.title'), h.identity_id) AS label, h.scan_id, 'Status: ' || h.status AS details FROM finding_history h
 		UNION ALL
 		SELECT id || ':last', last_seen AS event_at, 'changed' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'Last observed' AS details FROM graph_nodes WHERE last_seen IS NOT NULL AND last_seen<>first_seen
 		UNION ALL
@@ -389,13 +399,16 @@ func (store *Store) ListDashboardTimeline(ctx context.Context, limit int) ([]Das
 	result := make([]DashboardTimelineEvent, 0)
 	for rows.Next() {
 		var item DashboardTimelineEvent
-		var timestamp string
+		var timestamp sql.NullString
 		if err := rows.Scan(&item.ID, &timestamp, &item.EventType, &item.EntityType, &item.EntityID, &item.Label, &item.ScanID, &item.Details); err != nil {
 			return nil, fmt.Errorf("read dashboard timeline event: %w", err)
 		}
-		item.Timestamp, err = parseTime(timestamp)
-		if err != nil {
-			return nil, fmt.Errorf("parse dashboard timeline timestamp: %w", err)
+		if timestamp.Valid && timestamp.String != "" {
+			parsed, parseErr := parseTime(timestamp.String)
+			if parseErr != nil {
+				return nil, fmt.Errorf("parse dashboard timeline timestamp: %w", parseErr)
+			}
+			item.Timestamp = &parsed
 		}
 		item.Label, item.Details = security.Redact(item.Label), security.Redact(item.Details)
 		result = append(result, item)
@@ -413,8 +426,10 @@ func (store *Store) GetDashboardEvidence(ctx context.Context, id string) (Dashbo
 	var item DashboardEvidence
 	var hostID, serviceID, source, content, hash sql.NullString
 	var created string
-	err := store.db.QueryRowContext(ctx, `SELECT id, scan_id, host_id, service_id, kind, source_tool, content, sha256, created_at FROM evidence WHERE id=?`, id).
-		Scan(&item.ID, &item.ScanID, &hostID, &serviceID, &item.Kind, &source, &content, &hash, &created)
+	var metadata string
+	err := store.db.QueryRowContext(ctx, `SELECT e.id, e.scan_id, e.host_id, e.service_id, e.kind, e.source_tool, e.content, e.sha256, e.created_at, COALESCE(n.metadata,'{}')
+		FROM evidence e LEFT JOIN graph_nodes n ON n.id=e.id AND n.type='evidence' WHERE e.id=?`, id).
+		Scan(&item.ID, &item.ScanID, &hostID, &serviceID, &item.Kind, &source, &content, &hash, &created, &metadata)
 	if err != nil {
 		return DashboardEvidence{}, err
 	}
@@ -422,6 +437,7 @@ func (store *Store) GetDashboardEvidence(ctx context.Context, id string) (Dashbo
 	item.Source, item.Content, item.SHA256 = source.String, content.String, hash.String
 	item.Content = security.Redact(item.Content)
 	item.Source = security.Redact(item.Source)
+	item.Metadata = decodeSafeMetadata(metadata)
 	item.CreatedAt, err = parseTime(created)
 	if err != nil {
 		return DashboardEvidence{}, fmt.Errorf("parse evidence created_at: %w", err)

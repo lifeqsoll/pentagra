@@ -60,31 +60,39 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	checks := initialHTTPChecks(task)
 	if adapter.Runner == nil {
-		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "Tool Manager process runner is unavailable"}
+		return preflightHTTPFailure(checks, report.ExecutionFailedStart, "Tool Manager process runner is unavailable", "dependency_unavailable")
 	}
 	if task.Action != scope.ActionActive || task.Category != "http" || task.Method != "HEAD" || !task.Target.Networkable() {
-		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "httpx requires a scoped active HEAD request"}
+		return preflightHTTPFailure(checks, report.ExecutionDeniedScope, "httpx requires a scoped active HEAD request", "scope_denied")
+	}
+	if task.Timeout <= 0 {
+		return preflightHTTPFailure(checks, report.ExecutionFailedStart, "HTTP checks require a positive configured execution budget", "invalid_configuration")
 	}
 	baseURL, err := taskURL(task, task.Target.Host, task.Port, "/")
 	if err != nil {
-		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
+		return preflightHTTPFailure(checks, report.ExecutionFailedStart, security.Redact(err.Error()), "invalid_configuration")
 	}
 	addressBudget := newHTTPAddressBudget(task)
 	ips, status, reason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "HEAD", addressBudget)
 	if status != "" {
-		return scanner.ModuleResult{Status: status, Reason: reason}
+		return preflightHTTPFailure(checks, status, reason, httpCheckErrorCode(status))
 	}
 	args, err := HTTPXArgs(task, baseURL, ips)
 	if err != nil {
-		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
+		return preflightHTTPFailure(checks, report.ExecutionFailedStart, security.Redact(err.Error()), "invalid_configuration")
 	}
 	process := adapter.Runner.Run(ctx, "httpx", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 16 << 20})
 	records, parseErr := ParseJSONL(process.Stdout)
 	result := Normalize(task, records)
+	result.Checks = checks
+	recordHTTPCheckBatch(&result, task, httpCheckIDsForMethod(checks, "HEAD"), "HEAD", records, process, parseErr)
+	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
 	if process.Status != report.ExecutionCompleted {
 		result.Status = process.Status
 		result.Reason = security.Redact(process.Reason)
+		setHTTPPendingChecks(&result, task, process.Status, process.Reason)
 		if parseErr != nil && len(records) > 0 {
 			result.Reason += "; valid structured records were retained"
 		}
@@ -93,79 +101,125 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if parseErr != nil {
 		result.Status = report.ExecutionFailedParse
 		result.Reason = security.Redact(parseErr.Error()) + "; valid structured records were retained"
+		setHTTPPendingChecks(&result, task, report.ExecutionFailedParse, parseErr.Error())
 		return result
 	}
+	if missingRequiredHTTPChecks(result.Checks) > 0 {
+		markPartial(&result, fmt.Sprintf("%d required HTTP checks returned no structured result", missingRequiredHTTPChecks(result.Checks)))
+	}
 	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "OPTIONS"); err != nil {
+		setHTTPCheckSkipped(&result, "http-options-cors", "CORS preflight skipped because OPTIONS is outside the authorized scope")
 		appendReason(&result, "CORS preflight skipped because OPTIONS is outside the authorized scope")
 	} else {
+		optionsCheckIDs := []string{"http-options-cors"}
 		optionsIPs, optionsStatus, optionsReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "OPTIONS", addressBudget)
 		if optionsStatus != "" {
+			setHTTPChecksWithoutProcess(&result, optionsCheckIDs, optionsStatus, optionsReason)
 			if optionsStatus == report.ExecutionCancelled || optionsStatus == report.ExecutionFailedTimeout {
 				result.Status = optionsStatus
 				appendReason(&result, optionsReason)
+				setHTTPPendingChecks(&result, task, optionsStatus, optionsReason)
 				return result
 			}
 			markPartial(&result, "CORS preflight unavailable: "+security.Redact(optionsReason))
 		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting CORS preflight"
+			status := httpContextStatus(ctx, err)
+			setHTTPChecksWithoutProcess(&result, optionsCheckIDs, status, "execution stopped while rate limiting CORS preflight")
+			result.Status, result.Reason = status, "execution stopped while rate limiting CORS preflight"
+			setHTTPPendingChecks(&result, task, status, result.Reason)
 			return result
 		} else {
 			optionsArgs, argsErr := HTTPXOptionsArgs(task, baseURL, optionsIPs)
 			if argsErr != nil {
+				setHTTPChecksWithoutProcess(&result, optionsCheckIDs, report.ExecutionFailedStart, argsErr.Error())
 				markPartial(&result, "CORS preflight could not be prepared: "+security.Redact(argsErr.Error()))
 			} else {
 				optionsProcess := adapter.Runner.Run(ctx, "httpx", optionsArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
+				optionsRecords, optionsParseErr := ParseJSONL(optionsProcess.Stdout)
+				result.ProcessExecutions = append(result.ProcessExecutions, optionsProcess.ReportExecution(scanner.ProcessParseStatus(optionsParseErr, len(optionsRecords))))
 				if optionsProcess.Status != report.ExecutionCompleted {
+					if len(optionsRecords) > 0 {
+						result = mergeResults(result, Normalize(task, optionsRecords))
+					}
+					recordHTTPCheckBatch(&result, task, optionsCheckIDs, "OPTIONS", optionsRecords, optionsProcess, optionsParseErr)
 					if optionsProcess.Status == report.ExecutionCancelled {
 						result.Status = optionsProcess.Status
 						appendReason(&result, "CORS preflight cancelled: "+security.Redact(optionsProcess.Reason))
+						setHTTPPendingChecks(&result, task, optionsProcess.Status, optionsProcess.Reason)
 						return result
 					}
 					markPartial(&result, fmt.Sprintf("CORS preflight failed (%s): %s", optionsProcess.Status, security.Redact(optionsProcess.Reason)))
 				} else {
-					optionsRecords, optionsParseErr := ParseJSONL(optionsProcess.Stdout)
 					result = mergeResults(result, Normalize(task, optionsRecords))
+					recordHTTPCheckBatch(&result, task, optionsCheckIDs, "OPTIONS", optionsRecords, optionsProcess, optionsParseErr)
 					if optionsParseErr != nil {
 						markPartial(&result, "CORS preflight output could not be parsed: "+security.Redact(optionsParseErr.Error()))
+					} else if failedHTTPChecks(result.Checks, optionsCheckIDs) > 0 {
+						markPartial(&result, "CORS preflight returned no structured result")
 					}
 				}
 			}
 		}
 	}
 	if err := authorizeHTTPMethod(task, task.Target.Host, task.Port, "GET"); err != nil {
+		for _, id := range httpCheckIDsForMethod(result.Checks, "GET") {
+			setHTTPCheckSkipped(&result, id, "diagnostic GET skipped because GET is outside the authorized scope")
+		}
 		appendReason(&result, "diagnostic GET checks skipped because GET is outside the authorized scope")
 	} else {
+		getCheckIDs := httpCheckIDsForMethod(result.Checks, "GET")
 		getIPs, getStatus, getReason := adapter.authorizedIPs(ctx, task, task.Target.Host, task.Port, "GET", addressBudget)
 		if getStatus == report.ExecutionCancelled || getStatus == report.ExecutionFailedTimeout {
+			setHTTPChecksWithoutProcess(&result, getCheckIDs, getStatus, getReason)
 			result.Status = getStatus
 			appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getReason))
 			return result
 		}
 		if getStatus == report.ExecutionDeniedScope {
+			for _, id := range getCheckIDs {
+				setHTTPCheckSkipped(&result, id, "diagnostic GET target was outside the authorized scope")
+			}
 			appendReason(&result, "diagnostic GET skipped: "+security.Redact(getReason))
 		} else if getStatus != "" {
+			setHTTPChecksWithoutProcess(&result, getCheckIDs, getStatus, getReason)
 			markPartial(&result, "diagnostic GET target resolution failed: "+security.Redact(getReason))
 		} else if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting diagnostic GET checks"
+			status := httpContextStatus(ctx, err)
+			setHTTPChecksWithoutProcess(&result, getCheckIDs, status, "execution stopped while rate limiting diagnostic GET checks")
+			result.Status, result.Reason = status, "execution stopped while rate limiting diagnostic GET checks"
 			return result
 		} else {
 			getArgs, argsErr := HTTPXDiagnosticGETArgs(task, baseURL, getIPs)
 			if argsErr != nil {
+				setHTTPChecksWithoutProcess(&result, getCheckIDs, report.ExecutionFailedStart, argsErr.Error())
 				markPartial(&result, "diagnostic GET could not be prepared: "+security.Redact(argsErr.Error()))
 			} else {
 				getProcess := adapter.Runner.Run(ctx, "httpx", getArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
+				getRecords, getParseErr := ParseJSONL(getProcess.Stdout)
+				result.ProcessExecutions = append(result.ProcessExecutions, getProcess.ReportExecution(scanner.ProcessParseStatus(getParseErr, len(getRecords))))
 				if getProcess.Status == report.ExecutionCancelled {
+					if len(getRecords) > 0 {
+						result = mergeResults(result, Normalize(task, getRecords))
+					}
+					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					result.Status = getProcess.Status
 					appendReason(&result, "diagnostic GET cancelled: "+security.Redact(getProcess.Reason))
+					setHTTPPendingChecks(&result, task, getProcess.Status, getProcess.Reason)
 					return result
 				}
 				if getProcess.Status != report.ExecutionCompleted {
+					if len(getRecords) > 0 {
+						result = mergeResults(result, Normalize(task, getRecords))
+					}
+					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					markPartial(&result, fmt.Sprintf("diagnostic GET failed (%s): %s", getProcess.Status, security.Redact(getProcess.Reason)))
 				} else {
-					getRecords, getParseErr := ParseJSONL(getProcess.Stdout)
 					result = mergeResults(result, Normalize(task, getRecords))
+					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					if getParseErr != nil {
 						markPartial(&result, "diagnostic GET output could not be parsed: "+security.Redact(getParseErr.Error()))
+					} else if failedHTTPChecks(result.Checks, getCheckIDs) > 0 {
+						markPartial(&result, "diagnostic GET checks returned no structured results")
 					}
 				}
 			}
@@ -183,12 +237,16 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	visited := map[string]struct{}{cleanURL(baseURL): {}}
 	redirectsFollowed := 0
 	for hop := 0; hop < maxRedirects && location != ""; hop++ {
+		checkID := fmt.Sprintf("http-redirect-hop-%d", hop+1)
+		result.Checks = append(result.Checks, newHTTPCheck(task, checkID, fmt.Sprintf("redirect hop %d", hop+1), false))
 		nextURL, redirectErr := ScopedRedirect(task, currentURL, location)
 		if redirectErr != nil {
+			setHTTPCheckSkipped(&result, checkID, "redirect destination was unsafe or outside the authorized scope; no request was made")
 			markPartial(&result, "redirect chain stopped at an out-of-scope or unsafe destination")
 			break
 		}
 		if _, exists := visited[nextURL]; exists {
+			setHTTPCheckSkipped(&result, checkID, "redirect destination repeated an earlier URL; no request was made")
 			markPartial(&result, "redirect loop detected; repeated destination was not requested")
 			break
 		}
@@ -198,6 +256,11 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		port := effectivePort(parsed)
 		hopIPs, hopStatus, hopReason := adapter.authorizedIPs(ctx, task, host, port, "HEAD", addressBudget)
 		if hopStatus != "" {
+			if hopStatus == report.ExecutionDeniedScope {
+				setHTTPCheckSkipped(&result, checkID, "redirect destination was outside the authorized scope; no request was made")
+			} else {
+				setHTTPChecksWithoutProcess(&result, []string{checkID}, hopStatus, hopReason)
+			}
 			if hopStatus == report.ExecutionCancelled || hopStatus == report.ExecutionFailedTimeout {
 				result.Status = hopStatus
 				appendReason(&result, "redirect processing stopped: "+security.Redact(hopReason))
@@ -207,27 +270,35 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 			break
 		}
 		if err := waitForRequestRate(ctx, task.Rate); err != nil {
-			result.Status, result.Reason = httpContextStatus(ctx, err), "execution stopped while rate limiting redirect checks"
+			status := httpContextStatus(ctx, err)
+			setHTTPChecksWithoutProcess(&result, []string{checkID}, status, "execution stopped while rate limiting redirect checks")
+			result.Status, result.Reason = status, "execution stopped while rate limiting redirect checks"
 			return result
 		}
 		hopArgs, argsErr := httpxArgs(task, nextURL, hopIPs, "HEAD", false, false)
 		if argsErr != nil {
+			setHTTPChecksWithoutProcess(&result, []string{checkID}, report.ExecutionFailedStart, "redirect request could not be prepared")
 			appendReason(&result, "redirect chain stopped because its destination was invalid")
 			break
 		}
 		hopProcess := adapter.Runner.Run(ctx, "httpx", hopArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
+		hopRecords, hopParseErr := ParseJSONL(hopProcess.Stdout)
+		result.ProcessExecutions = append(result.ProcessExecutions, hopProcess.ReportExecution(scanner.ProcessParseStatus(hopParseErr, len(hopRecords))))
+		if len(hopRecords) > 0 {
+			result = mergeResults(result, Normalize(task, hopRecords))
+		}
+		recordHTTPCheckBatch(&result, task, []string{checkID}, "HEAD", hopRecords, hopProcess, hopParseErr)
 		if hopProcess.Status != report.ExecutionCompleted {
 			result.Status, result.Reason = hopProcess.Status, security.Redact(hopProcess.Reason)
 			return result
 		}
-		hopRecords, hopParseErr := ParseJSONL(hopProcess.Stdout)
-		result = mergeResults(result, Normalize(task, hopRecords))
 		if hopParseErr != nil {
 			result.Status = report.ExecutionFailedParse
 			result.Reason = security.Redact(hopParseErr.Error())
 			return result
 		}
 		if len(hopRecords) == 0 {
+			markPartial(&result, "redirect hop returned no structured result")
 			location = ""
 			break
 		}
@@ -236,6 +307,8 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		redirectsFollowed++
 	}
 	if location != "" && redirectsFollowed >= maxRedirects {
+		result.Checks = append(result.Checks, newHTTPCheck(task, "http-redirect-limit", "redirect beyond configured hop limit", false))
+		setHTTPCheckSkipped(&result, "http-redirect-limit", "redirect hop limit reached; no additional request was made")
 		markPartial(&result, fmt.Sprintf("redirect chain reached the %d-hop limit", maxRedirects))
 	}
 	return result
@@ -457,7 +530,7 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		if method == "" {
 			method = "HEAD"
 		}
-		evidenceID := stableID("evidence", fmt.Sprintf("httpx|%s|%s|%d|%d|%s|%s", host, scheme, port, record.StatusCode, path, method))
+		evidenceID := httpEvidenceID(task, record)
 		content := fmt.Sprintf("method=%s; status=%d; url=%s", method, record.StatusCode, safeURL)
 		webServer, tech, location := record.WebServer, record.Tech, record.Location
 		if method == "GET" {
@@ -482,9 +555,9 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 		}
 		result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "http_response_metadata", SourceTool: "httpx", Summary: fmt.Sprintf("HTTP %s returned status %d for %s", method, record.StatusCode, safeURL), Content: security.Redact(content), CollectedAt: time.Now().UTC()})
 		result.Assets = append(result.Assets,
-			report.Asset{ID: hostID, Type: "host", Name: host, Address: host, Source: "httpx", Confidence: 0.99, EvidenceIDs: []string{evidenceID}},
-			report.Asset{ID: serviceID, Type: "web_service", Name: scheme, Address: net.JoinHostPort(host, strconv.Itoa(port)), Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"status_code": record.StatusCode, "server": security.Redact(webServer)}},
-			report.Asset{ID: endpointID, Type: "web_endpoint", Name: path, Address: safeURL, Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}},
+			report.Asset{ID: hostID, Type: "host", Name: host, Address: host, Source: "httpx", EvidenceIDs: []string{evidenceID}},
+			report.Asset{ID: serviceID, Type: "web_service", Name: scheme, Address: net.JoinHostPort(host, strconv.Itoa(port)), Source: "httpx", EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"status_code": record.StatusCode, "server": security.Redact(webServer)}},
+			report.Asset{ID: endpointID, Type: "web_endpoint", Name: path, Address: safeURL, Source: "httpx", EvidenceIDs: []string{evidenceID}},
 		)
 		result.Relations = append(result.Relations, relation(hostID, serviceID, report.RelationExposes, evidenceID), relation(serviceID, endpointID, report.RelationRuns, evidenceID))
 		if path == "/" && method == "HEAD" {
@@ -493,9 +566,9 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 			result.Findings = append(result.Findings, corsFinding(endpointID, evidenceID, record.Header, true)...)
 		}
 		if fixedDiagnosticPath(path) && (method == "HEAD" || method == "GET") && record.StatusCode >= 200 && record.StatusCode < 400 {
-			severity, confidence := "low", 0.7
+			severity := "low"
 			if path == "/.env" || path == "/.git/HEAD" {
-				severity, confidence = "medium", 0.8
+				severity = "medium"
 			}
 			title := "Public diagnostic endpoint responds to HEAD"
 			description := "A fixed diagnostic or sensitive-path check returned a successful HTTP status. The response body was not collected."
@@ -506,14 +579,11 @@ func Normalize(task scanner.Task, records []Record) scanner.ModuleResult {
 				description = "A fixed diagnostic or sensitive-path GET request returned a successful HTTP status. The response body was deliberately not retained."
 				rationale = "An unauthenticated GET request reached a fixed diagnostic or sensitive path. Status and allowlisted headers were recorded, but the response body was not retained, so sensitive content exposure is not confirmed."
 				impact = "The route responds to GET; disclosure of sensitive content remains unconfirmed because the response body was not inspected."
-				if confidence > 0.7 {
-					confidence = 0.7
-				}
 				if severity == "medium" {
 					severity = "low"
 				}
 			}
-			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "diagnostic|"+host+"|"+path+"|"+method), Title: title, Description: description, Rationale: rationale, Category: "web-exposure", Severity: severity, Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: confidence, Impact: impact, Remediation: "Restrict diagnostic endpoints to trusted operators and verify sensitive paths are not served."})
+			result.Findings = append(result.Findings, report.Finding{ID: stableID("finding", "diagnostic|"+host+"|"+path+"|"+method), Title: title, Description: description, Rationale: rationale, Category: "web-exposure", Severity: severity, Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Impact: impact, Remediation: "Restrict diagnostic endpoints to trusted operators and verify sensitive paths are not served."})
 		}
 		for i := range result.Findings {
 			if result.Findings[i].Asset == endpointID && result.Findings[i].EvidenceID == evidenceID {
@@ -528,7 +598,7 @@ func headerFindings(endpointID, evidenceID string, record Record, scheme string)
 	values := lowerHeaders(record.Header)
 	var findings []report.Finding
 	add := func(id, title, rationale, severity string) {
-		findings = append(findings, report.Finding{ID: stableID("finding", id+"|"+endpointID), Title: title, Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: reportSeverity(severity), Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.9, Remediation: "Set the header at the application or reverse-proxy boundary after reviewing application compatibility."})
+		findings = append(findings, report.Finding{ID: stableID("finding", id+"|"+endpointID), Title: title, Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: reportSeverity(severity), Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Remediation: "Set the header at the application or reverse-proxy boundary after reviewing application compatibility."})
 	}
 	if scheme == "https" && strings.TrimSpace(values["strict-transport-security"]) == "" {
 		add("missing-hsts", "Missing HTTP Strict Transport Security", "The HTTPS response did not include Strict-Transport-Security, so browsers are not instructed to require HTTPS on future visits.", "low")
@@ -574,13 +644,13 @@ func corsFinding(endpointID, evidenceID string, headers map[string]string, isPre
 	}
 	if allowOrigin == "*" {
 		rationale := "The response combines Access-Control-Allow-Origin: * with credentials. Browsers reject credentialed CORS responses with a wildcard origin, so this is a contradictory policy rather than proof of cross-origin access."
-		return []report.Finding{{ID: stableID("finding", "cors-wildcard-credentials|"+endpointID), Title: "CORS wildcard conflicts with credentials", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "informational", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.9, Remediation: "Use an explicit allowlist of trusted origins when credentialed cross-origin access is required."}}
+		return []report.Finding{{ID: stableID("finding", "cors-wildcard-credentials|"+endpointID), Title: "CORS wildcard conflicts with credentials", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "informational", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Remediation: "Use an explicit allowlist of trusted origins when credentialed cross-origin access is required."}}
 	}
 	if !isPreflight || allowOrigin != corsProbeOrigin || !allowsCORSMethod(values["access-control-allow-methods"], "GET") {
 		return nil
 	}
 	rationale := "The OPTIONS response reflected the audit's supplied Origin, enabled credentials, and allowed GET. This confirms a credentialed CORS policy for an origin that was not configured as a PENTAGRA asset; verify that the application's origin allowlist is intentional."
-	return []report.Finding{{ID: stableID("finding", "cors-reflected-credentialed-origin|"+endpointID), Title: "CORS reflects an origin with credentials enabled", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "medium", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Confidence: 0.85, Impact: "A browser at an origin accepted by the server may be able to read responses using the visitor's credentials.", Remediation: "Validate Origin against a fixed trusted-origin allowlist and return Access-Control-Allow-Credentials only where required."}}
+	return []report.Finding{{ID: stableID("finding", "cors-reflected-credentialed-origin|"+endpointID), Title: "CORS reflects an origin with credentials enabled", Description: rationale, Rationale: rationale, Category: "web-configuration", Severity: "medium", Asset: endpointID, EvidenceID: evidenceID, SourceTool: "httpx", Impact: "A browser at an origin accepted by the server may be able to read responses using the visitor's credentials.", Remediation: "Validate Origin against a fixed trusted-origin allowlist and return Access-Control-Allow-Credentials only where required."}}
 }
 
 func allowsCORSMethod(value, wanted string) bool {
@@ -817,7 +887,296 @@ func mergeResults(first, next scanner.ModuleResult) scanner.ModuleResult {
 	first.Findings = append(first.Findings, next.Findings...)
 	first.Evidence = append(first.Evidence, next.Evidence...)
 	first.Relations = append(first.Relations, next.Relations...)
+	first.ProcessExecutions = append(first.ProcessExecutions, next.ProcessExecutions...)
+	first.Checks = append(first.Checks, next.Checks...)
 	return deduplicate(first)
+}
+
+func initialHTTPChecks(task scanner.Task) []report.CheckResult {
+	checks := make([]report.CheckResult, 0, len(fixedPaths)+1+len(diagnosticGETPaths))
+	for _, path := range fixedPaths {
+		checks = append(checks, newHTTPCheck(task, checkIDForPath("HEAD", path), "HEAD "+path, true))
+	}
+	checks = append(checks, newHTTPCheck(task, "http-options-cors", "CORS OPTIONS preflight at /", false))
+	for _, path := range diagnosticGETPaths {
+		checks = append(checks, newHTTPCheck(task, checkIDForPath("GET", path), "diagnostic GET "+path, false))
+	}
+	return checks
+}
+
+func newHTTPCheck(task scanner.Task, id, name string, required bool) report.CheckResult {
+	budget := task.Timeout.Milliseconds()
+	if budget < 0 {
+		budget = 0
+	}
+	return report.CheckResult{ID: id, Name: name, ModuleID: task.ModuleID, Required: required, ConfiguredBudgetMS: budget, Status: report.CheckPending}
+}
+
+func checkIDForPath(method, path string) string {
+	slug := strings.ToLower(strings.Trim(path, "/"))
+	if slug == "" {
+		slug = "root"
+	}
+	var normalized strings.Builder
+	lastDash := false
+	for _, char := range slug {
+		if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
+			normalized.WriteRune(char)
+			lastDash = false
+		} else if !lastDash && normalized.Len() > 0 {
+			normalized.WriteByte('-')
+			lastDash = true
+		}
+	}
+	value := strings.Trim(normalized.String(), "-")
+	if value == "" {
+		value = "root"
+	}
+	return "http-" + strings.ToLower(method) + "-" + value
+}
+
+func httpCheckIDsForMethod(checks []report.CheckResult, method string) []string {
+	prefix := "http-" + strings.ToLower(method) + "-"
+	ids := make([]string, 0)
+	for _, check := range checks {
+		if strings.HasPrefix(check.ID, prefix) {
+			ids = append(ids, check.ID)
+		}
+	}
+	return ids
+}
+
+func preflightHTTPFailure(checks []report.CheckResult, status report.ExecutionStatus, reason, code string) scanner.ModuleResult {
+	result := scanner.ModuleResult{Status: status, Reason: security.Redact(reason), Checks: checks}
+	ids := make([]string, 0, len(checks))
+	for _, check := range checks {
+		ids = append(ids, check.ID)
+	}
+	setHTTPChecksWithoutProcess(&result, ids, status, reason)
+	for index := range result.Checks {
+		if result.Checks[index].Status == report.CheckFailed {
+			result.Checks[index].ErrorCode = code
+		}
+	}
+	return result
+}
+
+func recordHTTPCheckBatch(result *scanner.ModuleResult, task scanner.Task, checkIDs []string, method string, records []Record, process scanner.ProcessResult, parseErr error) {
+	if result == nil {
+		return
+	}
+	checks := make(map[string]int, len(result.Checks))
+	for index, check := range result.Checks {
+		checks[check.ID] = index
+	}
+	recordIDs := make(map[string][]string, len(checkIDs))
+	for _, record := range records {
+		recordMethod := strings.ToUpper(strings.TrimSpace(record.Method))
+		if recordMethod == "" {
+			recordMethod = "HEAD"
+		}
+		if recordMethod != method {
+			continue
+		}
+		checkID := ""
+		if method == "OPTIONS" || len(checkIDs) == 1 && strings.HasPrefix(checkIDs[0], "http-redirect-hop-") {
+			if len(checkIDs) == 1 {
+				checkID = checkIDs[0]
+			}
+		} else {
+			checkID = checkIDForPath(method, record.Path)
+		}
+		if _, exists := checks[checkID]; !exists {
+			continue
+		}
+		evidenceID := httpEvidenceID(task, record)
+		if evidenceID == "" {
+			continue
+		}
+		recordIDs[checkID] = appendUnique(recordIDs[checkID], evidenceID)
+	}
+	startedAt := optionalHTTPTime(process.ProcessStartedAt)
+	finishedAt := optionalHTTPTime(process.CompletedAt)
+	for _, checkID := range checkIDs {
+		index, exists := checks[checkID]
+		if !exists {
+			continue
+		}
+		check := &result.Checks[index]
+		if evidenceIDs := recordIDs[checkID]; len(evidenceIDs) > 0 {
+			check.Status = report.CheckCompleted
+			check.StartedAt = startedAt
+			check.FinishedAt = finishedAt
+			check.EvidenceIDs = appendUnique(check.EvidenceIDs, evidenceIDs...)
+			continue
+		}
+		setHTTPCheckOutcome(check, process.Status, process.Reason, parseErr, startedAt, finishedAt)
+	}
+}
+
+func httpEvidenceID(task scanner.Task, record Record) string {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(record.Host), "."))
+	if host == "" {
+		return ""
+	}
+	port := record.Port
+	if port == 0 {
+		port = task.Port
+	}
+	path := record.Path
+	if path == "" {
+		path = "/"
+	}
+	scheme := record.Scheme
+	if scheme == "" {
+		scheme = schemeForPort(port)
+	}
+	method := strings.ToUpper(record.Method)
+	if method == "" {
+		method = "HEAD"
+	}
+	return stableID("evidence", fmt.Sprintf("httpx|%s|%s|%d|%d|%s|%s", host, scheme, port, record.StatusCode, path, method))
+}
+
+func optionalHTTPTime(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	value = value.UTC()
+	return &value
+}
+
+func setHTTPChecksWithoutProcess(result *scanner.ModuleResult, ids []string, status report.ExecutionStatus, reason string) {
+	if result == nil {
+		return
+	}
+	indexByID := make(map[string]int, len(result.Checks))
+	for index, check := range result.Checks {
+		indexByID[check.ID] = index
+	}
+	for _, id := range ids {
+		index, exists := indexByID[id]
+		if !exists {
+			continue
+		}
+		setHTTPCheckOutcome(&result.Checks[index], status, reason, nil, nil, nil)
+	}
+}
+
+func setHTTPPendingChecks(result *scanner.ModuleResult, task scanner.Task, status report.ExecutionStatus, reason string) {
+	if result == nil {
+		return
+	}
+	for index := range result.Checks {
+		check := &result.Checks[index]
+		if check.Status != report.CheckPending && check.Status != report.CheckRunning {
+			continue
+		}
+		if check.ID == "http-options-cors" && authorizeHTTPMethod(task, task.Target.Host, task.Port, "OPTIONS") != nil {
+			setHTTPCheckSkipped(result, check.ID, "CORS preflight skipped because OPTIONS is outside the authorized scope")
+			continue
+		}
+		if strings.HasPrefix(check.ID, "http-get-") && authorizeHTTPMethod(task, task.Target.Host, task.Port, "GET") != nil {
+			setHTTPCheckSkipped(result, check.ID, "diagnostic GET skipped because GET is outside the authorized scope")
+			continue
+		}
+		setHTTPCheckOutcome(check, status, reason, nil, nil, nil)
+	}
+}
+
+func setHTTPCheckOutcome(check *report.CheckResult, status report.ExecutionStatus, reason string, parseErr error, startedAt, finishedAt *time.Time) {
+	if check == nil || check.Status == report.CheckCompleted {
+		return
+	}
+	check.StartedAt, check.FinishedAt = startedAt, finishedAt
+	reason = security.Redact(strings.TrimSpace(reason))
+	switch status {
+	case report.ExecutionDeniedScope, report.ExecutionSkippedConfiguration, report.ExecutionSkippedMissingTool,
+		report.ExecutionSkippedUnverifiedTool, report.ExecutionBlockedDependency:
+		check.Status = report.CheckSkipped
+		check.SkipReason = reason
+		if check.SkipReason == "" {
+			check.SkipReason = "required execution prerequisite was unavailable"
+		}
+	case report.ExecutionFailedTimeout:
+		check.Status = report.CheckTimedOut
+		check.ErrorCode = "deadline_exceeded"
+	case report.ExecutionCancelled:
+		check.Status = report.CheckCancelled
+		check.ErrorCode = "cancelled"
+	default:
+		check.Status = report.CheckFailed
+		check.ErrorCode = httpCheckErrorCode(status)
+	}
+	if parseErr != nil {
+		check.ErrorCode = "output_invalid"
+		check.ErrorMessage = "the tool output contained invalid structured records"
+	} else if reason != "" {
+		check.ErrorMessage = reason
+	} else if check.Status == report.CheckFailed {
+		check.ErrorMessage = "no structured result was received for this check"
+	}
+}
+
+func setHTTPCheckSkipped(result *scanner.ModuleResult, id, reason string) {
+	setHTTPChecksWithoutProcess(result, []string{id}, report.ExecutionSkippedConfiguration, reason)
+}
+
+func httpCheckErrorCode(status report.ExecutionStatus) string {
+	switch status {
+	case report.ExecutionFailedTimeout:
+		return "deadline_exceeded"
+	case report.ExecutionCancelled:
+		return "cancelled"
+	case report.ExecutionDeniedScope:
+		return "scope_denied"
+	case report.ExecutionSkippedMissingTool, report.ExecutionSkippedUnverifiedTool, report.ExecutionBlockedDependency:
+		return "dependency_unavailable"
+	case report.ExecutionFailedParse:
+		return "output_invalid"
+	default:
+		return "execution_failed"
+	}
+}
+
+func missingRequiredHTTPChecks(checks []report.CheckResult) int {
+	missing := 0
+	for _, check := range checks {
+		if check.Required && check.Status != report.CheckCompleted {
+			missing++
+		}
+	}
+	return missing
+}
+
+func failedHTTPChecks(checks []report.CheckResult, ids []string) int {
+	failed := 0
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	for _, check := range checks {
+		if _, exists := wanted[check.ID]; exists && check.Status != report.CheckCompleted && check.Status != report.CheckSkipped {
+			failed++
+		}
+	}
+	return failed
+}
+
+func appendUnique(existing []string, incoming ...string) []string {
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	result := make([]string, 0, len(existing)+len(incoming))
+	for _, value := range append(append([]string(nil), existing...), incoming...) {
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 func appendReason(result *scanner.ModuleResult, reason string) {
@@ -903,7 +1262,7 @@ func mergeEvidenceIDs(existing, incoming []string) []string {
 }
 
 func relation(from, to string, relationType report.RelationType, evidenceID string) report.Relation {
-	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "httpx", Confidence: 0.95, EvidenceIDs: []string{evidenceID}}
+	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "httpx", EvidenceIDs: []string{evidenceID}}
 }
 
 func findRootRecord(records []Record) *Record {

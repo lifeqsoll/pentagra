@@ -50,27 +50,109 @@ type ProcessRunner struct {
 }
 
 type ProcessResult struct {
-	ToolID      string
-	Status      report.ExecutionStatus
-	Reason      string
-	Stdout      []byte
-	Stderr      []byte
-	ExitCode    *int
-	StartedAt   time.Time
-	CompletedAt time.Time
-	Duration    time.Duration
+	ToolID                   string
+	ToolName                 string
+	ToolVersion              string
+	VersionDetectionStatus   string
+	Availability             string
+	DetectionError           string
+	UsageStatus              string
+	Status                   report.ExecutionStatus
+	Reason                   string
+	TerminationReason        string
+	Stdout                   []byte
+	Stderr                   []byte
+	ExitCode                 *int
+	StartedAt                time.Time
+	ProcessStartedAt         time.Time
+	CompletedAt              time.Time
+	Duration                 time.Duration
+	ToolResolutionDuration   time.Duration
+	PreparationDuration      time.Duration
+	StartupDuration          time.Duration
+	ExecutionDuration        time.Duration
+	OutputCollectionDuration time.Duration
+	TimedOut                 bool
+	Cancelled                bool
+	OutputAvailable          bool
+	OutputTruncated          bool
+}
+
+// ReportExecution converts process lifecycle data to a report-safe snapshot.
+// Raw output and arguments are never included in that snapshot.
+func (result ProcessResult) ReportExecution(parseStatus string) report.ProcessExecution {
+	toolName := strings.TrimSpace(result.ToolName)
+	if toolName == "" {
+		toolName = result.ToolID
+	}
+	version := strings.TrimSpace(result.ToolVersion)
+	if version == "" {
+		version = "unknown"
+	}
+	versionStatus := result.VersionDetectionStatus
+	if versionStatus == "" {
+		versionStatus = report.VersionDetectionUnknown
+	}
+	availability := result.Availability
+	if availability == "" {
+		availability = report.ToolAvailabilityUnknown
+	}
+	usage := result.UsageStatus
+	if usage == "" {
+		usage = report.ToolUsageNotUsed
+		if !result.ProcessStartedAt.IsZero() {
+			usage = report.ToolUsageUsed
+		}
+	}
+	return report.ProcessExecution{
+		ToolID: result.ToolID, ToolName: toolName, ToolVersion: version,
+		VersionDetectionStatus: versionStatus, Availability: availability, DetectionError: result.DetectionError, UsageStatus: usage, Status: result.Status,
+		StartedAt: optionalProcessTime(result.StartedAt), ProcessStartedAt: optionalProcessTime(result.ProcessStartedAt),
+		CompletedAt: optionalProcessTime(result.CompletedAt), DurationMS: result.Duration.Milliseconds(),
+		ToolResolutionDurationMS: result.ToolResolutionDuration.Milliseconds(),
+		PreparationDurationMS:    result.PreparationDuration.Milliseconds(),
+		StartupDurationMS:        result.StartupDuration.Milliseconds(), ExecutionDurationMS: result.ExecutionDuration.Milliseconds(),
+		OutputCollectionDurationMS: result.OutputCollectionDuration.Milliseconds(), ExitCode: result.ExitCode,
+		TerminationReason: result.TerminationReason, TimedOut: result.TimedOut, Cancelled: result.Cancelled,
+		OutputAvailable: result.OutputAvailable, OutputTruncated: result.OutputTruncated, ParsingStatus: parseStatus,
+	}
+}
+
+func optionalProcessTime(value time.Time) *time.Time {
+	if value.IsZero() {
+		return nil
+	}
+	utc := value.UTC()
+	return &utc
+}
+
+// ProcessParseStatus keeps successful, partial, and invalid structured output
+// distinct without treating a nonzero process result as proof that all output
+// is unusable.
+func ProcessParseStatus(parseErr error, validRecords int) string {
+	if parseErr == nil {
+		return "valid"
+	}
+	if validRecords > 0 {
+		return "partial"
+	}
+	return "failed"
 }
 
 var environmentName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []string, limits ProcessLimits) ProcessResult {
-	started := time.Now().UTC()
-	result := ProcessResult{ToolID: toolID, StartedAt: started}
+	monotonicStarted := time.Now()
+	result := ProcessResult{
+		ToolID: toolID, ToolName: toolID, StartedAt: monotonicStarted.UTC(),
+		VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnknown, UsageStatus: report.ToolUsageNotUsed,
+	}
 	finish := func(status report.ExecutionStatus, reason string) ProcessResult {
 		result.Status = status
 		result.Reason = security.Redact(reason)
+		result.TerminationReason = result.Reason
 		result.CompletedAt = time.Now().UTC()
-		result.Duration = result.CompletedAt.Sub(started)
+		result.Duration = time.Since(monotonicStarted)
 		result.Stdout = redactOutput(result.Stdout)
 		result.Stderr = redactOutput(result.Stderr)
 		return result
@@ -79,6 +161,11 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 		return finish(report.ExecutionFailedStart, "execution context is unavailable")
 	}
 	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.TimedOut = true
+			return finish(report.ExecutionFailedTimeout, "execution deadline expired before tool resolution")
+		}
+		result.Cancelled = true
 		return finish(report.ExecutionCancelled, "execution cancelled before tool resolution")
 	}
 	if strings.TrimSpace(toolID) == "" {
@@ -91,15 +178,56 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 		return finish(report.ExecutionFailedStart, err.Error())
 	}
 
+	resolveStarted := time.Now()
 	statuses, err := runner.Tools.StatusForIDs(ctx, []string{toolID})
+	result.ToolResolutionDuration = time.Since(resolveStarted)
 	if err != nil {
+		result.VersionDetectionStatus = report.VersionDetectionFailed
+		result.DetectionError = "tool status lookup failed"
 		if ctx.Err() != nil {
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				result.TimedOut = true
+				return finish(report.ExecutionFailedTimeout, "execution deadline expired during tool resolution")
+			}
+			result.Cancelled = true
 			return finish(report.ExecutionCancelled, "execution cancelled during tool resolution")
 		}
 		return finish(report.ExecutionFailedStart, "Tool Manager status lookup failed")
 	}
 	status, found := statusForID(statuses, toolID)
+	if found {
+		if strings.TrimSpace(status.Name) != "" {
+			result.ToolName = security.Redact(status.Name)
+		}
+		result.ToolVersion = security.Redact(status.Version)
+		if strings.TrimSpace(status.Version) != "" {
+			result.VersionDetectionStatus = report.VersionDetectionDetected
+		}
+		switch status.Status {
+		case tools.StatusInstalled:
+			result.Availability = report.ToolAvailabilityAvailable
+			if strings.TrimSpace(status.Version) == "" {
+				result.VersionDetectionStatus = report.VersionDetectionFailed
+				result.DetectionError = "version could not be detected"
+			}
+		case tools.StatusMissing, tools.StatusUnsupported, tools.StatusIncompatible, tools.StatusFailed:
+			result.Availability = report.ToolAvailabilityUnavailable
+			if strings.TrimSpace(status.Version) == "" && status.Status != tools.StatusMissing && status.Status != tools.StatusUnsupported {
+				result.VersionDetectionStatus = report.VersionDetectionFailed
+				result.DetectionError = "tool version could not be verified"
+			} else if status.Status == tools.StatusMissing {
+				result.DetectionError = "tool is not available"
+			} else if status.Status == tools.StatusUnsupported {
+				result.DetectionError = "tool is unsupported on this platform"
+			}
+		}
+	}
 	if !found || status.Status == tools.StatusMissing {
+		if !found {
+			result.Availability = report.ToolAvailabilityUnavailable
+			result.VersionDetectionStatus = report.VersionDetectionFailed
+			result.DetectionError = "Tool Manager returned no status for the requested tool"
+		}
 		return finish(report.ExecutionSkippedMissingTool, "tool is not installed according to Tool Manager")
 	}
 	if status.Status != tools.StatusInstalled || strings.TrimSpace(status.Version) == "" || !verifiedExecutable(status.Path) {
@@ -123,6 +251,7 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	if len(limits.Stdin) > 1<<20 {
 		return finish(report.ExecutionFailedStart, "configured tool input exceeds the supported byte limit")
 	}
+	preparationStarted := time.Now()
 	workDir, cleanup, err := runner.workspace()
 	if err != nil {
 		return finish(report.ExecutionFailedStart, "workspace-local process directory is unavailable")
@@ -144,16 +273,37 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	command.Stderr = output.stream(true)
 	command.Stdin = bytes.NewReader(limits.Stdin)
 
-	runErr := command.Run()
+	result.PreparationDuration = time.Since(preparationStarted)
+	startupStarted := time.Now()
+	startErr := command.Start()
+	result.StartupDuration = time.Since(startupStarted)
+	if startErr != nil {
+		return finish(report.ExecutionFailedStart, "tool process could not be started")
+	}
+	result.ProcessStartedAt = time.Now().UTC()
+	result.UsageStatus = report.ToolUsageUsed
+	executionStarted := time.Now()
+	runErr := command.Wait()
+	result.ExecutionDuration = time.Since(executionStarted)
+	collectionStarted := time.Now()
 	result.Stdout = output.bytes(false)
 	result.Stderr = output.bytes(true)
-	if output.exceeded() {
+	result.OutputCollectionDuration = time.Since(collectionStarted)
+	result.OutputTruncated = output.exceeded()
+	result.OutputAvailable = len(result.Stdout)+len(result.Stderr) > 0
+	if result.OutputTruncated {
 		return finish(report.ExecutionFailedOutputLimit, "tool output exceeded the configured byte limit")
 	}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		result.TimedOut = true
+		return finish(report.ExecutionFailedTimeout, "execution deadline expired")
+	}
 	if ctx.Err() != nil {
+		result.Cancelled = true
 		return finish(report.ExecutionCancelled, "execution cancelled")
 	}
 	if errors.Is(processCtx.Err(), context.DeadlineExceeded) {
+		result.TimedOut = true
 		return finish(report.ExecutionFailedTimeout, "tool exceeded the configured timeout")
 	}
 	if errors.Is(runErr, exec.ErrWaitDelay) {

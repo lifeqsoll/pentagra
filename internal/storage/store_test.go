@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	_ "modernc.org/sqlite"
@@ -35,7 +36,7 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 		t.Fatalf("iterate table names: %v", err)
 	}
 	required := []string{
-		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "note_versions", "note_attachments", "relationships", "graph_snapshots", "scan_reports",
+		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "note_versions", "note_attachments", "relationships", "graph_snapshots", "scan_reports", "scan_attempts", "scan_attempt_tasks", "finding_identities", "finding_history", "finding_history_evidence", "finding_identity_evidence",
 	}
 	for _, name := range required {
 		if !got[name] {
@@ -46,8 +47,8 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 7 {
+		t.Fatalf("schema version = %d, want 7", version)
 	}
 }
 
@@ -69,8 +70,124 @@ func TestOpenIsIdempotent(t *testing.T) {
 	if err := second.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("schema version = %d, want 4", version)
+	if version != 7 {
+		t.Fatalf("schema version = %d, want 7", version)
+	}
+}
+
+func TestConcurrentOpenAppliesMigrationsOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "concurrent.db")
+	const openerCount = 8
+	start := make(chan struct{})
+	type openResult struct {
+		store *Store
+		err   error
+	}
+	results := make(chan openResult, openerCount)
+	var wait sync.WaitGroup
+	for index := 0; index < openerCount; index++ {
+		wait.Add(1)
+		go func() {
+			defer wait.Done()
+			<-start
+			store, err := Open(path)
+			results <- openResult{store: store, err: err}
+		}()
+	}
+	close(start)
+	wait.Wait()
+	close(results)
+
+	var opened []*Store
+	for result := range results {
+		if result.err != nil {
+			t.Errorf("concurrent Open(): %v", result.err)
+			continue
+		}
+		opened = append(opened, result.store)
+	}
+	for _, store := range opened {
+		defer store.Close()
+	}
+	if len(opened) != openerCount {
+		t.Fatalf("opened %d/%d stores", len(opened), openerCount)
+	}
+	var version, migrations int
+	if err := opened[0].db.QueryRow(`SELECT MAX(version), COUNT(*) FROM schema_migrations`).Scan(&version, &migrations); err != nil {
+		t.Fatalf("read concurrently migrated schema: %v", err)
+	}
+	if version != 7 || migrations != 7 {
+		t.Fatalf("schema after concurrent open = version %d with %d migrations, want v7 with seven migrations", version, migrations)
+	}
+}
+
+func TestMigration7PreservesLegacyScanFindings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatalf("enable foreign keys: %v", err)
+	}
+	if err := applyMigrations(db, schemaMigrations[:6]); err != nil {
+		t.Fatalf("apply schema through version 6: %v", err)
+	}
+	for _, statement := range []string{
+		`INSERT INTO engagements(id, name, authorized, created_at, metadata) VALUES ('eng-legacy-history', 'synthetic lab', 1, '2026-11-01T00:00:00Z', '{}')`,
+		`INSERT INTO scans(id, engagement_id, profile_id, status, started_at, summary) VALUES ('scan-legacy-history', 'eng-legacy-history', 'web-application', 'completed', '2026-11-01T00:00:00Z', '{}')`,
+		`INSERT INTO findings(id, scan_id, title, description, severity, first_seen, last_seen, status) VALUES ('finding-legacy-history', 'scan-legacy-history', 'Synthetic legacy finding', 'Legacy fixture', 'low', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', 'new')`,
+	} {
+		if _, err := db.Exec(statement); err != nil {
+			db.Close()
+			t.Fatalf("seed legacy database: %v", err)
+		}
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close legacy db: %v", err)
+	}
+	store, err := Open(path)
+	if err != nil {
+		t.Fatalf("migrate legacy database: %v", err)
+	}
+	defer store.Close()
+	var title string
+	var canonicalID sql.NullString
+	if err := store.db.QueryRowContext(context.Background(), `SELECT title, canonical_id FROM findings WHERE id='finding-legacy-history'`).Scan(&title, &canonicalID); err != nil {
+		t.Fatalf("read migrated finding: %v", err)
+	}
+	if title != "Synthetic legacy finding" || canonicalID.Valid {
+		t.Fatalf("legacy finding was modified during migration: title=%q canonical_id=%#v", title, canonicalID)
+	}
+}
+
+func TestMigration7FailureRollsBackIdentitySchema(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if _, err := db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+		t.Fatalf("enable foreign keys: %v", err)
+	}
+	if err := applyMigrations(db, schemaMigrations[:6]); err != nil {
+		t.Fatalf("apply schema through version 6: %v", err)
+	}
+	failing := migration{version: 7, statements: append(append([]string(nil), schemaMigrations[6].statements[:2]...), `THIS IS NOT VALID SQL`)}
+	if err := applyMigrations(db, append(append([]migration(nil), schemaMigrations[:6]...), failing)); err == nil {
+		t.Fatal("applyMigrations() succeeded despite invalid migration statement")
+	}
+	for _, table := range []string{"finding_identities", "finding_history"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 0 {
+			t.Fatalf("failed migration left table %q: count=%d err=%v", table, count, err)
+		}
+	}
+	var version int
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 6 {
+		t.Fatalf("failed migration recorded schema version=%d err=%v, want 6", version, err)
 	}
 }
 

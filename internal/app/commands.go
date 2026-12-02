@@ -27,7 +27,7 @@ import (
 
 const maxInputSize = 16 << 20
 
-func addCommands(root *cobra.Command) {
+func addCommands(root *cobra.Command, appVersion string) {
 	root.AddCommand(newToolsCommand())
 	root.AddCommand(newSetupCommand())
 	root.AddCommand(newProfilesCommand())
@@ -38,8 +38,8 @@ func addCommands(root *cobra.Command) {
 	root.AddCommand(newReportCommand())
 	root.AddCommand(newCompareCommand())
 	root.AddCommand(newDetectCommand())
-	root.AddCommand(newScanCommand())
-	root.AddCommand(newResumeCommand())
+	root.AddCommand(newScanCommandWithDependencies(scanDependencies{AppVersion: appVersion}))
+	root.AddCommand(newResumeCommandWithDependencies(scanDependencies{AppVersion: appVersion}))
 	root.AddCommand(unavailableCommand("update"))
 }
 
@@ -375,27 +375,27 @@ func newDoctorCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 			if platform.OS == "" || platform.Arch == "" {
 				platform = toolPlatform()
 			}
-			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "platform: %s/%s\n", platform.OS, platform.Arch); err != nil {
+			if _, err := fmt.Fprintf(cmd.OutOrStdout(), "platform: %s/%s\n", displayTerminalText(platform.OS), displayTerminalText(platform.Arch)); err != nil {
 				return err
 			}
 			goVersion, goErr := manager.ToolchainVersion(cmd.Context())
 			if goErr != nil {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: unavailable (%s)\n", goErr); err != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: unavailable (%s)\n", displayTerminalText(goErr.Error())); err != nil {
 					return err
 				}
-			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: %s\n", goVersion); err != nil {
+			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "Go toolchain: %s\n", displayTerminalText(goVersion)); err != nil {
 				return err
 			}
 			managedPath, exists, readinessErr := manager.ManagedDirectoryReadiness()
 			if readinessErr != nil {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: invalid (%s)\n", readinessErr); err != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: invalid (%s)\n", displayTerminalText(readinessErr.Error())); err != nil {
 					return err
 				}
 			} else if exists {
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready (%s)\n", managedPath); err != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready (%s)\n", displayTerminalText(managedPath)); err != nil {
 					return err
 				}
-			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready to create (%s)\n", managedPath); err != nil {
+			} else if _, err := fmt.Fprintf(cmd.OutOrStdout(), "managed directory: ready to create (%s)\n", displayTerminalText(managedPath)); err != nil {
 				return err
 			}
 			statuses, err := manager.Status(cmd.Context())

@@ -135,7 +135,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	result.Evidence = append(result.Evidence, report.Evidence{ID: evidenceID, Kind: "tls_metadata", SourceTool: "penta-tls", Summary: fmt.Sprintf("TLS metadata for %s:%d", task.Target.Host, port), Content: baselineContent, CollectedAt: time.Now().UTC(), SHA256: sha256String(baselineContent)})
 	if baseline.Err != nil && isCertificateError(baseline.Err) {
 		findingID := stableID("finding", "tls-validation|"+task.Target.Host+"|"+fmt.Sprint(port))
-		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "TLS certificate validation failed", Description: "The TLS peer certificate did not pass system trust, validity, or hostname checks.", Rationale: "Clients that validate certificates may reject this endpoint or be exposed to a misleading identity if validation is bypassed.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: evidenceID, SourceTool: "penta-tls", Confidence: 0.95, Impact: "Users may be unable to verify the endpoint identity.", Remediation: "Install a valid certificate chain whose subject alternative names cover the service hostname."})
+		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "TLS certificate validation failed", Description: "The TLS peer certificate did not pass system trust, validity, or hostname checks.", Rationale: "Clients that validate certificates may reject this endpoint or be exposed to a misleading identity if validation is bypassed.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: evidenceID, SourceTool: "penta-tls", Impact: "Users may be unable to verify the endpoint identity.", Remediation: "Install a valid certificate chain whose subject alternative names cover the service hostname."})
 		result.Relations = append(result.Relations, relation(serviceID, findingID, report.RelationExposes, evidenceID))
 	}
 
@@ -161,7 +161,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		}
 		if outcome.Result == "supported" && version < tls.VersionTLS12 {
 			findingID := stableID("finding", "tls-legacy-version|"+task.Target.Host+"|"+fmt.Sprint(port)+"|"+tlsVersion(version))
-			result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Legacy TLS protocol accepted", Description: "The endpoint completed a handshake using TLS 1.0 or TLS 1.1.", Rationale: "TLS 1.0 and TLS 1.1 are obsolete protocol versions and can prevent modern clients from meeting current cryptographic baselines.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: matrixEvidenceID, EvidenceIDs: []string{matrixEvidenceID}, SourceTool: "penta-tls", Confidence: 0.99, Remediation: "Disable TLS versions below 1.2 and prefer TLS 1.3 where supported."})
+			result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Legacy TLS protocol accepted", Description: "The endpoint completed a handshake using TLS 1.0 or TLS 1.1.", Rationale: "TLS 1.0 and TLS 1.1 are obsolete protocol versions and can prevent modern clients from meeting current cryptographic baselines.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: matrixEvidenceID, EvidenceIDs: []string{matrixEvidenceID}, SourceTool: "penta-tls", Remediation: "Disable TLS versions below 1.2 and prefer TLS 1.3 where supported."})
 			result.Relations = append(result.Relations, relation(serviceID, findingID, report.RelationExposes, matrixEvidenceID))
 		}
 	}
@@ -184,7 +184,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		}
 		if outcome.Result == "supported" && spec.Insecure {
 			findingID := stableID("finding", "tls-weak-cipher|"+task.Target.Host+"|"+fmt.Sprint(port)+"|"+spec.Name)
-			result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Weak TLS cipher suite accepted", Description: "The endpoint completed a TLS 1.2 handshake using a cipher suite classified as insecure by the Go TLS runtime.", Rationale: "The negotiated suite uses cryptographic primitives or key-exchange properties that the runtime marks as having known security issues.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: matrixEvidenceID, EvidenceIDs: []string{matrixEvidenceID}, SourceTool: "penta-tls", Confidence: 0.98, Impact: "Clients that negotiate this suite may receive weaker transport protection.", Remediation: "Disable the reported cipher suite and retain modern AEAD suites with forward-secret key exchange."})
+			result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "Weak TLS cipher suite accepted", Description: "The endpoint completed a TLS 1.2 handshake using a cipher suite classified as insecure by the Go TLS runtime.", Rationale: "The negotiated suite uses cryptographic primitives or key-exchange properties that the runtime marks as having known security issues.", Category: "tls-configuration", Severity: "medium", Asset: serviceID, EvidenceID: matrixEvidenceID, EvidenceIDs: []string{matrixEvidenceID}, SourceTool: "penta-tls", Impact: "Clients that negotiate this suite may receive weaker transport protection.", Remediation: "Disable the reported cipher suite and retain modern AEAD suites with forward-secret key exchange."})
 			result.Relations = append(result.Relations, relation(serviceID, findingID, report.RelationExposes, matrixEvidenceID))
 		}
 	}
@@ -411,8 +411,8 @@ func appendTLSMatrixArtifacts(result *scanner.ModuleResult, matrix tlsProbeMatri
 	content := security.Redact(string(encoded))
 	result.Evidence = append(result.Evidence, report.Evidence{ID: matrixEvidenceID, Kind: "tls_probe_matrix", SourceTool: "penta-tls", Summary: "Bounded TLS protocol and cipher negotiation outcomes", Content: content, CollectedAt: time.Now().UTC(), SHA256: sha256String(content)})
 	result.Assets = append(result.Assets,
-		report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: address.String(), Source: "penta-tls", Confidence: 0.99, EvidenceIDs: []string{evidenceID, matrixEvidenceID}},
-		report.Asset{ID: serviceID, Type: "tls_service", Name: "TLS", Address: net.JoinHostPort(task.Target.Host, fmt.Sprint(port)), Source: "penta-tls", Confidence: 0.99, EvidenceIDs: []string{evidenceID, matrixEvidenceID}, Metadata: map[string]any{"version": tlsVersion(state.Version), "cipher": tls.CipherSuiteName(state.CipherSuite), "protocol_probes": matrix.Protocols, "cipher_probes": matrix.CipherSuites}},
+		report.Asset{ID: hostID, Type: "host", Name: task.Target.Host, Address: address.String(), Source: "penta-tls", EvidenceIDs: []string{evidenceID, matrixEvidenceID}},
+		report.Asset{ID: serviceID, Type: "tls_service", Name: "TLS", Address: net.JoinHostPort(task.Target.Host, fmt.Sprint(port)), Source: "penta-tls", EvidenceIDs: []string{evidenceID, matrixEvidenceID}, Metadata: map[string]any{"version": tlsVersion(state.Version), "cipher": tls.CipherSuiteName(state.CipherSuite), "protocol_probes": matrix.Protocols, "cipher_probes": matrix.CipherSuites}},
 	)
 	serviceRelation := relation(hostID, serviceID, report.RelationExposes, evidenceID)
 	serviceRelation.EvidenceIDs = []string{evidenceID, matrixEvidenceID}
@@ -425,7 +425,7 @@ func appendTLSMatrixArtifacts(result *scanner.ModuleResult, matrix tlsProbeMatri
 func appendTLSCertificate(result *scanner.ModuleResult, cert *x509.Certificate, evidenceID, serviceID string) {
 	fingerprint := sha256.Sum256(cert.Raw)
 	certificateID := stableID("asset", "certificate|"+hex.EncodeToString(fingerprint[:]))
-	result.Assets = append(result.Assets, report.Asset{ID: certificateID, Type: "certificate", Name: security.Redact(cert.Subject.CommonName), Source: "penta-tls", Confidence: 0.99, EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"sha256": hex.EncodeToString(fingerprint[:]), "not_after": cert.NotAfter.UTC().Format(time.RFC3339), "dns_sans": safeDNSNames(cert.DNSNames)}})
+	result.Assets = append(result.Assets, report.Asset{ID: certificateID, Type: "certificate", Name: security.Redact(cert.Subject.CommonName), Source: "penta-tls", EvidenceIDs: []string{evidenceID}, Metadata: map[string]any{"sha256": hex.EncodeToString(fingerprint[:]), "not_after": cert.NotAfter.UTC().Format(time.RFC3339), "dns_sans": safeDNSNames(cert.DNSNames)}})
 	result.Relations = append(result.Relations, relation(serviceID, certificateID, report.RelationTerminatesTLS, evidenceID))
 	if remaining := time.Until(cert.NotAfter); remaining <= 30*24*time.Hour {
 		severity := "low"
@@ -433,7 +433,7 @@ func appendTLSCertificate(result *scanner.ModuleResult, cert *x509.Certificate, 
 			severity = "medium"
 		}
 		findingID := stableID("finding", "tls-expiry|"+hex.EncodeToString(fingerprint[:]))
-		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "TLS certificate expires soon", Description: "The leaf certificate expires within 30 days or is already expired.", Rationale: "An expired certificate causes normal clients to reject the service identity.", Category: "tls-certificate", Severity: severity, Asset: certificateID, EvidenceID: evidenceID, SourceTool: "penta-tls", Confidence: 0.99, Impact: "Clients may show certificate errors or refuse connections.", Remediation: "Renew the certificate and verify automated renewal and deployment."})
+		result.Findings = append(result.Findings, report.Finding{ID: findingID, Title: "TLS certificate expires soon", Description: "The leaf certificate expires within 30 days or is already expired.", Rationale: "An expired certificate causes normal clients to reject the service identity.", Category: "tls-certificate", Severity: severity, Asset: certificateID, EvidenceID: evidenceID, SourceTool: "penta-tls", Impact: "Clients may show certificate errors or refuse connections.", Remediation: "Renew the certificate and verify automated renewal and deployment."})
 		result.Relations = append(result.Relations, relation(certificateID, findingID, report.RelationExposes, evidenceID))
 	}
 }
@@ -541,7 +541,7 @@ func timeoutError(err error) bool {
 }
 
 func relation(from, to string, relationType report.RelationType, evidenceID string) report.Relation {
-	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "penta-tls", Confidence: 0.99, EvidenceIDs: []string{evidenceID}}
+	return report.Relation{ID: stableID("relation", from+"|"+string(relationType)+"|"+to), FromID: from, ToID: to, Type: relationType, Source: "penta-tls", EvidenceIDs: []string{evidenceID}}
 }
 
 func stableID(kind, value string) string {

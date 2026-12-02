@@ -20,6 +20,10 @@ type ScanComparison struct {
 	Added         []ComparisonChange `json:"added"`
 	Removed       []ComparisonChange `json:"removed"`
 	Changed       []ComparisonChange `json:"changed"`
+	Unchanged     []ComparisonChange `json:"unchanged"`
+	NotObserved   []ComparisonChange `json:"not_observed"`
+	Indeterminate []ComparisonChange `json:"indeterminate"`
+	Warnings      []string           `json:"warnings,omitempty"`
 }
 
 // ScanContext contains the profile, preset, and module selection saved with a
@@ -91,8 +95,23 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		return ScanComparison{}, err
 	}
 	comparison := ScanComparison{
-		SchemaVersion: 1, BaseScanID: baseScanID, CurrentScanID: currentScanID,
+		SchemaVersion: 2, BaseScanID: baseScanID, CurrentScanID: currentScanID,
 		Added: []ComparisonChange{}, Removed: []ComparisonChange{}, Changed: []ComparisonChange{},
+		Unchanged: []ComparisonChange{}, NotObserved: []ComparisonChange{}, Indeterminate: []ComparisonChange{},
+	}
+	sameScope := equivalentScope(safeBase.Scope, safeCurrent.Scope)
+	samePlan := equivalentScanContext(baseContext, currentContext)
+	baseCoverage := coverageState(safeBase)
+	currentCoverage := coverageState(safeCurrent)
+	comparablePlan := sameScope && samePlan
+	if !sameScope {
+		comparison.Warnings = append(comparison.Warnings, "Scope differs between scans; additions and removals may not be directly comparable.")
+	}
+	if !samePlan {
+		comparison.Warnings = append(comparison.Warnings, "Scan plan differs between scans; results may cover different modules, targets, or ports.")
+	}
+	if baseCoverage != CoverageFull || currentCoverage != CoverageFull {
+		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("Coverage is incomplete or unknown (base=%s, current=%s); absence is not treated as removal.", baseCoverage, currentCoverage))
 	}
 	keys := make(map[string]struct{}, len(baseEntities)+len(currentEntities))
 	for key := range baseEntities {
@@ -111,14 +130,68 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		after, existsAfter := currentEntities[key]
 		switch {
 		case !existedBefore:
-			comparison.Added = append(comparison.Added, changeFor(nil, &after))
+			change := changeFor(nil, &after)
+			if comparablePlan && baseCoverage == CoverageFull {
+				comparison.Added = append(comparison.Added, change)
+			} else {
+				comparison.Indeterminate = append(comparison.Indeterminate, change)
+			}
 		case !existsAfter:
-			comparison.Removed = append(comparison.Removed, changeFor(&before, nil))
+			change := changeFor(&before, nil)
+			switch {
+			case !comparablePlan || baseCoverage != CoverageFull:
+				comparison.Indeterminate = append(comparison.Indeterminate, change)
+			case currentCoverage != CoverageFull:
+				comparison.NotObserved = append(comparison.NotObserved, change)
+			default:
+				comparison.Removed = append(comparison.Removed, change)
+			}
 		case !bytes.Equal(before.content, after.content):
 			comparison.Changed = append(comparison.Changed, changeFor(&before, &after))
+		default:
+			comparison.Unchanged = append(comparison.Unchanged, changeFor(&before, &after))
 		}
 	}
 	return comparison, nil
+}
+
+func coverageState(input Report) CoverageState {
+	if input.Coverage != nil {
+		return input.Coverage.State
+	}
+	return CoverageUnknown
+}
+
+func equivalentScope(left, right AuditScope) bool {
+	left.Targets = sortedCopy(left.Targets)
+	left.Exclusions = sortedCopy(left.Exclusions)
+	right.Targets = sortedCopy(right.Targets)
+	right.Exclusions = sortedCopy(right.Exclusions)
+	return equivalentJSON(left, right)
+}
+
+func equivalentScanContext(left, right ScanContext) bool {
+	left.Modules = sortedCopy(left.Modules)
+	left.IncludeModules = sortedCopy(left.IncludeModules)
+	left.ExcludeModules = sortedCopy(left.ExcludeModules)
+	left.Targets = sortedCopy(left.Targets)
+	left.TaskSelection = sortedCopy(left.TaskSelection)
+	left.Ports = append([]int(nil), left.Ports...)
+	sort.Ints(left.Ports)
+	right.Modules = sortedCopy(right.Modules)
+	right.IncludeModules = sortedCopy(right.IncludeModules)
+	right.ExcludeModules = sortedCopy(right.ExcludeModules)
+	right.Targets = sortedCopy(right.Targets)
+	right.TaskSelection = sortedCopy(right.TaskSelection)
+	right.Ports = append([]int(nil), right.Ports...)
+	sort.Ints(right.Ports)
+	return equivalentJSON(left, right)
+}
+
+func equivalentJSON(left, right any) bool {
+	leftJSON, leftErr := json.Marshal(left)
+	rightJSON, rightErr := json.Marshal(right)
+	return leftErr == nil && rightErr == nil && bytes.Equal(leftJSON, rightJSON)
 }
 
 // canonicalizeEquivalentObservations removes scan-specific IDs from otherwise
@@ -335,6 +408,26 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		if err := add(comparisonEntity{entityType: "relation", id: id, name: name, evidenceIDs: relation.EvidenceIDs}, relation); err != nil {
 			return nil, err
 		}
+	}
+	coverage := input.Coverage
+	if coverage == nil {
+		coverage = &CoverageSummary{State: CoverageUnknown}
+	}
+	if err := add(comparisonEntity{entityType: "coverage", id: "coverage", name: string(coverage.State)}, coverage); err != nil {
+		return nil, err
+	}
+	if err := add(comparisonEntity{entityType: "execution", id: "execution", name: string(input.ExecutionStatus)}, input.ExecutionStatus); err != nil {
+		return nil, err
+	}
+	tools := append([]ToolSnapshot(nil), input.Tools...)
+	sort.Slice(tools, func(i, j int) bool { return tools[i].ToolID < tools[j].ToolID })
+	versions := struct {
+		ToolVersions   map[string]string `json:"tool_versions,omitempty"`
+		Tools          []ToolSnapshot    `json:"tools,omitempty"`
+		ModuleVersions map[string]string `json:"module_versions,omitempty"`
+	}{input.ToolVersions, tools, input.Reproducibility.ModuleVersions}
+	if err := add(comparisonEntity{entityType: "versions", id: "versions", name: "tool and module versions"}, versions); err != nil {
+		return nil, err
 	}
 	scopeValue := input.Scope
 	scopeValue.Targets = sortedCopy(scopeValue.Targets)
