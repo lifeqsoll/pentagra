@@ -50,32 +50,33 @@ type ProcessRunner struct {
 }
 
 type ProcessResult struct {
-	ToolID                   string
-	ToolName                 string
-	ToolVersion              string
-	VersionDetectionStatus   string
-	Availability             string
-	DetectionError           string
-	UsageStatus              string
-	Status                   report.ExecutionStatus
-	Reason                   string
-	TerminationReason        string
-	Stdout                   []byte
-	Stderr                   []byte
-	ExitCode                 *int
-	StartedAt                time.Time
-	ProcessStartedAt         time.Time
-	CompletedAt              time.Time
-	Duration                 time.Duration
-	ToolResolutionDuration   time.Duration
-	PreparationDuration      time.Duration
-	StartupDuration          time.Duration
-	ExecutionDuration        time.Duration
-	OutputCollectionDuration time.Duration
-	TimedOut                 bool
-	Cancelled                bool
-	OutputAvailable          bool
-	OutputTruncated          bool
+	ToolID                          string
+	ToolName                        string
+	ToolVersion                     string
+	VersionDetectionStatus          string
+	Availability                    string
+	DetectionError                  string
+	UsageStatus                     string
+	Status                          report.ExecutionStatus
+	Reason                          string
+	TerminationReason               string
+	Stdout                          []byte
+	Stderr                          []byte
+	ExitCode                        *int
+	StartedAt                       time.Time
+	ProcessStartedAt                time.Time
+	CompletedAt                     time.Time
+	Duration                        time.Duration
+	ConfigurationValidationDuration time.Duration
+	ToolResolutionDuration          time.Duration
+	PreparationDuration             time.Duration
+	StartupDuration                 time.Duration
+	ExecutionDuration               time.Duration
+	OutputCollectionDuration        time.Duration
+	TimedOut                        bool
+	Cancelled                       bool
+	OutputAvailable                 bool
+	OutputTruncated                 bool
 }
 
 // ReportExecution converts process lifecycle data to a report-safe snapshot.
@@ -109,9 +110,10 @@ func (result ProcessResult) ReportExecution(parseStatus string) report.ProcessEx
 		VersionDetectionStatus: versionStatus, Availability: availability, DetectionError: result.DetectionError, UsageStatus: usage, Status: result.Status,
 		StartedAt: optionalProcessTime(result.StartedAt), ProcessStartedAt: optionalProcessTime(result.ProcessStartedAt),
 		CompletedAt: optionalProcessTime(result.CompletedAt), DurationMS: result.Duration.Milliseconds(),
-		ToolResolutionDurationMS: result.ToolResolutionDuration.Milliseconds(),
-		PreparationDurationMS:    result.PreparationDuration.Milliseconds(),
-		StartupDurationMS:        result.StartupDuration.Milliseconds(), ExecutionDurationMS: result.ExecutionDuration.Milliseconds(),
+		ConfigurationValidationDurationNS: result.ConfigurationValidationDuration.Nanoseconds(),
+		ToolResolutionDurationMS:          result.ToolResolutionDuration.Milliseconds(),
+		PreparationDurationMS:             result.PreparationDuration.Milliseconds(),
+		StartupDurationMS:                 result.StartupDuration.Milliseconds(), ExecutionDurationMS: result.ExecutionDuration.Milliseconds(),
 		OutputCollectionDurationMS: result.OutputCollectionDuration.Milliseconds(), ExitCode: result.ExitCode,
 		TerminationReason: result.TerminationReason, TimedOut: result.TimedOut, Cancelled: result.Cancelled,
 		OutputAvailable: result.OutputAvailable, OutputTruncated: result.OutputTruncated, ParsingStatus: parseStatus,
@@ -147,7 +149,16 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 		ToolID: toolID, ToolName: toolID, StartedAt: monotonicStarted.UTC(),
 		VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnknown, UsageStatus: report.ToolUsageNotUsed,
 	}
+	validationStarted := monotonicStarted
+	validationActive := true
+	finishValidation := func() {
+		if validationActive {
+			result.ConfigurationValidationDuration += time.Since(validationStarted)
+			validationActive = false
+		}
+	}
 	finish := func(status report.ExecutionStatus, reason string) ProcessResult {
+		finishValidation()
 		result.Status = status
 		result.Reason = security.Redact(reason)
 		result.TerminationReason = result.Reason
@@ -178,6 +189,7 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 		return finish(report.ExecutionFailedStart, err.Error())
 	}
 
+	finishValidation()
 	resolveStarted := time.Now()
 	statuses, err := runner.Tools.StatusForIDs(ctx, []string{toolID})
 	result.ToolResolutionDuration = time.Since(resolveStarted)
@@ -194,6 +206,8 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 		}
 		return finish(report.ExecutionFailedStart, "Tool Manager status lookup failed")
 	}
+	validationStarted = time.Now()
+	validationActive = true
 	status, found := statusForID(statuses, toolID)
 	if found {
 		if strings.TrimSpace(status.Name) != "" {
@@ -251,6 +265,7 @@ func (runner ProcessRunner) Run(ctx context.Context, toolID string, args []strin
 	if len(limits.Stdin) > 1<<20 {
 		return finish(report.ExecutionFailedStart, "configured tool input exceeds the supported byte limit")
 	}
+	finishValidation()
 	preparationStarted := time.Now()
 	workDir, cleanup, err := runner.workspace()
 	if err != nil {

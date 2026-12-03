@@ -4,10 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -337,6 +343,9 @@ printf '%s\n' '{"url":"https://example.org/","host":"example.org","scheme":"http
 	if coverage.State != report.CoveragePartial || coverage.RequiredChecks != len(fixedPaths) || coverage.CompletedRequiredChecks != 1 {
 		t.Fatalf("coverage summary = %#v; checks=%#v", coverage, result.Checks)
 	}
+	if result.ParsingDuration <= 0 || result.NormalizationDuration <= 0 {
+		t.Fatalf("HTTP adapter did not measure parsing and normalization: parse=%s normalize=%s", result.ParsingDuration, result.NormalizationDuration)
+	}
 	statuses := make(map[string]report.CheckStatus, len(result.Checks))
 	for _, check := range result.Checks {
 		statuses[check.ID] = check.Status
@@ -398,6 +407,25 @@ func TestHTTPAdapterRejectsZeroBudgetBeforeResolutionOrProcessStart(t *testing.T
 		if check.Status != report.CheckFailed || check.ErrorCode != "invalid_configuration" {
 			t.Fatalf("zero-budget check is not explicitly failed: %#v", check)
 		}
+	}
+}
+
+func TestHTTPAdapterDeniesOutOfScopeDomainBeforeResolutionOrProcessStart(t *testing.T) {
+	tracePath := filepath.Join(t.TempDir(), "invocations.txt")
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	if err := os.WriteFile(toolPath, []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$*\" >> %q\n", tracePath)), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resolver := &countingHTTPResolver{}
+	task := httpTask()
+	task.Target.Host = "outside.example.test"
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || resolver.calls != 0 {
+		t.Fatalf("out-of-scope HTTP target was not denied before DNS: status=%s resolver calls=%d reason=%q", result.Status, resolver.calls, result.Reason)
+	}
+	if _, err := os.Stat(tracePath); !os.IsNotExist(err) {
+		t.Fatalf("out-of-scope HTTP target started the external process; trace stat error=%v", err)
 	}
 }
 
@@ -497,6 +525,198 @@ sleep 2
 	if coverage.State != report.CoveragePartial || coverage.CompletedRequiredChecks != 1 || coverage.TimedOutChecks != len(fixedPaths)-1 || coverage.SkippedChecks != 1+len(diagnosticGETPaths) {
 		t.Fatalf("timeout check coverage did not preserve the one completed result: %#v", coverage)
 	}
+}
+
+func TestHTTPAdapterTimeoutBeforeFirstResponseMarksRequiredChecksIncomplete(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	if err := os.WriteFile(toolPath, []byte("#!/bin/sh\nsleep 2\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.ID = "http-timeout-before-first-response"
+	task.Timeout = 300 * time.Millisecond
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	adapter := Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	plan := scanner.Plan{MaxRate: task.Rate, MaxConcurrency: 1, Tasks: []scanner.Task{task}}
+	result := (scanner.Scheduler{}).Run(context.Background(), plan, map[string]scanner.Adapter{"http-analysis": adapter}, scanner.SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionFailedTimeout {
+		t.Fatalf("task result = %#v, want a timeout before the first response", result.Tasks)
+	}
+	if len(result.Tasks[0].Evidence) != 0 || len(result.Tasks[0].Assets) != 0 || len(result.Tasks[0].Findings) != 0 {
+		t.Fatalf("timeout before a response fabricated observations: %#v", result.Tasks[0])
+	}
+	coverage := report.SummarizeCoverage(result.Tasks[0].Checks)
+	if coverage.State != report.CoverageNone || coverage.CompletedRequiredChecks != 0 || coverage.TimedOutChecks != len(fixedPaths) || coverage.SkippedChecks != 1+len(diagnosticGETPaths) || coverage.PendingChecks != 0 {
+		t.Fatalf("checks were not finalized as incomplete after an early timeout: %#v", coverage)
+	}
+}
+
+func TestHTTPAdapterTimeoutAfterSeveralResponsesRetainsOnlyCompletedEvidence(t *testing.T) {
+	toolPath := filepath.Join(t.TempDir(), "httpx-fixture")
+	var script strings.Builder
+	script.WriteString("#!/bin/sh\n")
+	for _, path := range []string{"/", "/metrics", "/actuator"} {
+		line, err := json.Marshal(map[string]any{
+			"url": "https://example.org" + path, "host": "example.org", "scheme": "https", "port": "443",
+			"path": path, "method": "HEAD", "status_code": 200,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&script, "printf '%%s\\n' '%s'\n", line)
+	}
+	script.WriteString("sleep 2\n")
+	if err := os.WriteFile(toolPath, []byte(script.String()), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.ID = "http-timeout-after-several-responses"
+	task.Timeout = 750 * time.Millisecond
+	task.AuthorizedScope.Targets.IPs = []string{"192.0.2.10"}
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	adapter := Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.10")}}}
+	plan := scanner.Plan{MaxRate: task.Rate, MaxConcurrency: 1, Tasks: []scanner.Task{task}}
+	result := (scanner.Scheduler{}).Run(context.Background(), plan, map[string]scanner.Adapter{"http-analysis": adapter}, scanner.SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionFailedTimeout {
+		t.Fatalf("task result = %#v, want a timeout after partial output", result.Tasks)
+	}
+	endpointAssets := 0
+	for _, asset := range result.Tasks[0].Assets {
+		if asset.Type == "web_endpoint" {
+			endpointAssets++
+		}
+	}
+	if len(result.Tasks[0].Evidence) != 3 || endpointAssets != 3 {
+		t.Fatalf("valid completed HTTP observations were not retained exactly once: endpoint assets=%d assets=%#v evidence=%#v", endpointAssets, result.Tasks[0].Assets, result.Tasks[0].Evidence)
+	}
+	if len(result.Tasks[0].ProcessExecutions) != 1 || result.Tasks[0].ProcessExecutions[0].Status != report.ExecutionFailedTimeout || result.Tasks[0].ProcessExecutions[0].ParsingStatus != "valid" {
+		t.Fatalf("partial process output lost its timeout or parse outcome: %#v", result.Tasks[0].ProcessExecutions)
+	}
+	coverage := report.SummarizeCoverage(result.Tasks[0].Checks)
+	if coverage.State != report.CoveragePartial || coverage.CompletedRequiredChecks != 3 || coverage.TimedOutChecks != len(fixedPaths)-3 || coverage.SkippedChecks != 1+len(diagnosticGETPaths) || coverage.PendingChecks != 0 || coverage.EvidenceCount != 3 {
+		t.Fatalf("partial HTTP output was not reflected in finalized coverage: %#v", coverage)
+	}
+}
+
+func TestHTTPAdapterStopsSlowLoopbackRequestAtModuleDeadline(t *testing.T) {
+	requestObserved := make(chan struct{}, 2)
+	requestCancelled := make(chan struct{}, 2)
+	var requestCount atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requestCount.Add(1)
+		requestObserved <- struct{}{}
+		<-request.Context().Done()
+		requestCancelled <- struct{}{}
+	}))
+	defer server.Close()
+	serverURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(serverURL.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	testBinary, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	toolPath := filepath.Join(t.TempDir(), "httpx-loopback-helper")
+	script := fmt.Sprintf("#!/bin/sh\nexec %s -test.run='^TestHTTPProcessHelper$' -- --penta-helper \"$@\"\n", shellQuoteForTest(testBinary))
+	if err := os.WriteFile(toolPath, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := httpTask()
+	task.ID = "http-slow-loopback-response"
+	task.Target.Scheme, task.Target.Port = "http", port
+	task.Port, task.Timeout = port, 300*time.Millisecond
+	task.AuthorizedScope.Targets.IPs = []string{"127.0.0.1"}
+	task.AuthorizedScope.Policy.AllowedPorts = append(task.AuthorizedScope.Policy.AllowedPorts, port)
+	runner := &scanner.ProcessRunner{Tools: httpToolResolver{path: toolPath}, Workspace: t.TempDir()}
+	adapter := Adapter{Runner: runner, Resolver: staticHTTPResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1")}}}
+	plan := scanner.Plan{MaxRate: task.Rate, MaxConcurrency: 1, Tasks: []scanner.Task{task}}
+	result := (scanner.Scheduler{}).Run(context.Background(), plan, map[string]scanner.Adapter{"http-analysis": adapter}, scanner.SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 || result.Tasks[0].Status != report.ExecutionFailedTimeout {
+		t.Fatalf("slow loopback task result = %#v, want module timeout", result.Tasks)
+	}
+	if len(result.Tasks[0].Evidence) != 0 || report.SummarizeCoverage(result.Tasks[0].Checks).CompletedRequiredChecks != 0 {
+		t.Fatalf("slow response produced evidence or completed coverage: %#v", result.Tasks[0])
+	}
+	select {
+	case <-requestObserved:
+	case <-time.After(time.Second):
+		t.Fatal("the controlled loopback fixture did not receive the request")
+	}
+	select {
+	case <-requestCancelled:
+	case <-time.After(time.Second):
+		t.Fatal("module timeout did not cancel the active loopback request")
+	}
+	if got := requestCount.Load(); got != 1 {
+		t.Fatalf("slow-response timeout issued %d loopback requests, want exactly one", got)
+	}
+}
+
+// TestHTTPProcessHelper is invoked as a local child process by the slow-server
+// acceptance test above. It pins the request to an explicitly supplied
+// loopback IP while preserving the synthetic HTTP Host header.
+func TestHTTPProcessHelper(t *testing.T) {
+	separator := -1
+	for index, argument := range os.Args {
+		if argument == "--" {
+			separator = index
+			break
+		}
+	}
+	if separator < 0 || separator+2 >= len(os.Args) || os.Args[separator+1] != "--penta-helper" {
+		return
+	}
+	arguments := os.Args[separator+2:]
+	value := func(name string) string {
+		for index := 0; index+1 < len(arguments); index++ {
+			if arguments[index] == name {
+				return arguments[index+1]
+			}
+		}
+		return ""
+	}
+	targetURL, err := url.Parse(value("-u"))
+	if err != nil || targetURL.Hostname() != "example.org" || targetURL.Port() == "" {
+		t.Fatalf("helper received unexpected synthetic target URL %q", value("-u"))
+	}
+	allowedAddress := strings.Split(value("-allow"), ",")[0]
+	parsedAddress, err := netip.ParseAddr(allowedAddress)
+	if err != nil || !parsedAddress.IsLoopback() {
+		t.Fatalf("helper requires an explicitly authorized loopback address, got %q", allowedAddress)
+	}
+	transport := &http.Transport{DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+		_, port, err := net.SplitHostPort(address)
+		if err != nil || port != targetURL.Port() {
+			return nil, fmt.Errorf("helper received unexpected dial address %q", address)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, net.JoinHostPort(parsedAddress.String(), port))
+	}}
+	defer transport.CloseIdleConnections()
+	request, err := http.NewRequest(http.MethodHead, targetURL.String(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := (&http.Client{Transport: transport}).Do(request)
+	if err != nil {
+		t.Fatalf("controlled loopback request failed: %v", err)
+	}
+	defer response.Body.Close()
+	if err := json.NewEncoder(os.Stdout).Encode(map[string]any{
+		"url": targetURL.String(), "host": targetURL.Hostname(), "scheme": targetURL.Scheme,
+		"port": targetURL.Port(), "path": targetURL.Path, "method": http.MethodHead, "status_code": response.StatusCode,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func shellQuoteForTest(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
 }
 
 type httpToolResolver struct{ path string }

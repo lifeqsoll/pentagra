@@ -35,14 +35,16 @@ type ScanRecord struct {
 }
 
 type ScanAttempt struct {
-	ScanID              string     `json:"scan_id"`
-	AttemptNumber       int        `json:"attempt_number"`
-	Status              string     `json:"status"`
-	StartedAt           time.Time  `json:"started_at"`
-	CompletedAt         *time.Time `json:"completed_at,omitempty"`
-	ScopeReference      string     `json:"scope_reference,omitempty"`
-	ConfigurationDigest string     `json:"configuration_digest,omitempty"`
-	SchemaVersion       string     `json:"schema_version"`
+	ScanID                 string     `json:"scan_id"`
+	AttemptNumber          int        `json:"attempt_number"`
+	Status                 string     `json:"status"`
+	StartedAt              time.Time  `json:"started_at"`
+	CompletedAt            *time.Time `json:"completed_at,omitempty"`
+	ScopeReference         string     `json:"scope_reference,omitempty"`
+	ConfigurationDigest    string     `json:"configuration_digest,omitempty"`
+	SchemaVersion          string     `json:"schema_version"`
+	PersistenceDurationNS  *int64     `json:"persistence_duration_ns,omitempty"`
+	FinalizationDurationNS *int64     `json:"finalization_duration_ns,omitempty"`
 }
 
 var (
@@ -241,7 +243,7 @@ func (store *Store) ListScanAttempts(ctx context.Context, scanID string) ([]Scan
 	if !stableIDPattern.MatchString(scanID) {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT scan_id, attempt_number, status, started_at, completed_at, scope_reference, configuration_digest, schema_version FROM scan_attempts WHERE scan_id=? ORDER BY attempt_number`, scanID)
+	rows, err := store.db.QueryContext(ctx, `SELECT scan_id, attempt_number, status, started_at, completed_at, scope_reference, configuration_digest, schema_version, summary FROM scan_attempts WHERE scan_id=? ORDER BY attempt_number`, scanID)
 	if err != nil {
 		return nil, fmt.Errorf("list scan attempts: %w", err)
 	}
@@ -250,9 +252,23 @@ func (store *Store) ListScanAttempts(ctx context.Context, scanID string) ([]Scan
 	for rows.Next() {
 		var attempt ScanAttempt
 		var startedAt string
-		var completedAt sql.NullString
-		if err := rows.Scan(&attempt.ScanID, &attempt.AttemptNumber, &attempt.Status, &startedAt, &completedAt, &attempt.ScopeReference, &attempt.ConfigurationDigest, &attempt.SchemaVersion); err != nil {
+		var completedAt, summary sql.NullString
+		if err := rows.Scan(&attempt.ScanID, &attempt.AttemptNumber, &attempt.Status, &startedAt, &completedAt, &attempt.ScopeReference, &attempt.ConfigurationDigest, &attempt.SchemaVersion, &summary); err != nil {
 			return nil, fmt.Errorf("read scan attempt: %w", err)
+		}
+		if summary.Valid {
+			var phases struct {
+				PersistenceDurationNS  *int64 `json:"persistence_duration_ns"`
+				FinalizationDurationNS *int64 `json:"finalization_duration_ns"`
+			}
+			if err := json.Unmarshal([]byte(summary.String), &phases); err != nil {
+				return nil, fmt.Errorf("decode scan attempt phase durations: %w", err)
+			}
+			if phases.PersistenceDurationNS != nil && *phases.PersistenceDurationNS < 0 || phases.FinalizationDurationNS != nil && *phases.FinalizationDurationNS < 0 {
+				return nil, fmt.Errorf("scan attempt phase durations cannot be negative")
+			}
+			attempt.PersistenceDurationNS = phases.PersistenceDurationNS
+			attempt.FinalizationDurationNS = phases.FinalizationDurationNS
 		}
 		attempt.StartedAt, err = parseTime(startedAt)
 		if err != nil {
@@ -527,7 +543,7 @@ func (store *Store) GetScanReport(ctx context.Context, scanID string) (report.Re
 	if err := json.Unmarshal([]byte(content), &result); err != nil {
 		return report.Report{}, fmt.Errorf("decode saved scan report")
 	}
-	return result, nil
+	return report.CanonicalizeReport(result), nil
 }
 
 func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID string, input report.Report) error {
@@ -598,10 +614,13 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 		}
 		evidenceMetadata := jsonString(map[string]any{
 			"kind": evidence.Kind, "source_tool": evidence.SourceTool, "summary": evidence.Summary, "sha256": evidence.SHA256,
+			"redaction":    evidence.Redaction,
+			"imported":     evidence.Imported,
 			"collected_at": nullableTime(evidence.CollectedAt),
 			"collector_id": evidence.CollectorID, "source_type": evidence.SourceType,
 			"observation_type": evidence.ObservationType, "observed_value": evidence.ObservedValue,
-			"interpretation": evidence.Interpretation, "confidence_class": evidence.ConfidenceClass,
+			"interpretation": evidence.Interpretation, "upstream_confidence": evidence.UpstreamConfidence,
+			"confidence_class":     evidence.ConfidenceClass,
 			"confidence_rationale": evidence.ConfidenceRationale, "verification_status": evidence.VerificationStatus,
 		})
 		if _, err := tx.ExecContext(ctx, `INSERT INTO graph_nodes(id, project_id, scan_id, type, label, confidence, metadata, first_seen, last_seen) VALUES (?, NULL, ?, 'evidence', ?, NULL, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET type='evidence', label=excluded.label, confidence=NULL, metadata=excluded.metadata, last_seen=excluded.last_seen WHERE graph_nodes.scan_id=excluded.scan_id`,

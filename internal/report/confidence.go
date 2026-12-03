@@ -306,7 +306,7 @@ func assessEvidenceClaim(evidence []Evidence, subjectID, observationType, claim 
 }
 
 func trustedVerificationEvidence(item Evidence) bool {
-	if item.SourceType != "verification" ||
+	if item.Imported || item.SourceType != "verification" ||
 		strings.TrimSpace(item.ID) == "" || strings.TrimSpace(item.SubjectID) == "" ||
 		strings.TrimSpace(item.ObservationType) == "" || strings.TrimSpace(item.ObservedValue) == "" ||
 		strings.TrimSpace(item.Interpretation) == "" {

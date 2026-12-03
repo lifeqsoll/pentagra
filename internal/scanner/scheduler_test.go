@@ -207,6 +207,26 @@ func TestSchedulerPreservesAdapterResultsAfterParentCancellation(t *testing.T) {
 	}
 }
 
+func TestSchedulerPreservesAdapterParsingAndNormalizationDurations(t *testing.T) {
+	const parsingDuration = 125 * time.Microsecond
+	const normalizationDuration = 250 * time.Microsecond
+	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{ID: "timed-phases", ModuleID: "fixture-tool", Timeout: time.Second}}}
+	adapter := adapterFunc(func(context.Context, Task) ModuleResult {
+		return ModuleResult{
+			Status: report.ExecutionCompleted, ParsingDuration: parsingDuration,
+			NormalizationDuration: normalizationDuration,
+		}
+	})
+	result := (Scheduler{}).Run(context.Background(), plan, map[string]Adapter{"fixture-tool": adapter}, SchedulerLimits{}, nil)
+	if len(result.Tasks) != 1 {
+		t.Fatalf("task results = %#v", result.Tasks)
+	}
+	got := result.Tasks[0]
+	if got.ParsingDuration != parsingDuration || got.NormalizationDuration != normalizationDuration {
+		t.Fatalf("task phase durations = %s/%s, want %s/%s", got.ParsingDuration, got.NormalizationDuration, parsingDuration, normalizationDuration)
+	}
+}
+
 func TestSchedulerAppliesCentralConfidencePolicyToLegacyAdapterScores(t *testing.T) {
 	plan := Plan{MaxConcurrency: 1, MaxRate: 1000, Tasks: []Task{{ID: "confidence-policy", ModuleID: "fixture-adapter", Timeout: time.Second}}}
 	adapter := adapterFunc(func(context.Context, Task) ModuleResult {

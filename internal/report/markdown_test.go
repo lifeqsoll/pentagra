@@ -2,6 +2,7 @@ package report
 
 import (
 	"bytes"
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,9 @@ func TestMarkdownIncludesRequiredSections(t *testing.T) {
 	var output bytes.Buffer
 	if err := WriteMarkdown(&output, sampleReport()); err != nil {
 		t.Fatalf("WriteMarkdown() error = %v", err)
+	}
+	if !strings.Contains(output.String(), "Report schema: "+ReportSchemaVersion) {
+		t.Fatalf("Markdown report omitted its schema version: %s", output.String())
 	}
 	for _, section := range []string{
 		"Executive Summary", "Audit Scope", "Methodology", "Infrastructure Overview", "Asset Inventory",
@@ -51,6 +55,33 @@ func TestMarkdownEscapesEvidence(t *testing.T) {
 	}
 	if !strings.Contains(got, "&lt;script&gt;") || !strings.Contains(got, `\*\*bold\*\*`) {
 		t.Fatalf("Markdown report did not escape evidence: %q", got)
+	}
+}
+
+func TestMarkdownShowsEvidenceRedactionPolicy(t *testing.T) {
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, sampleReport()); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	if !strings.Contains(output.String(), `redaction=credential\-redaction\-v1`) {
+		t.Fatalf("Markdown evidence omits its redaction policy: %s", output.String())
+	}
+}
+
+func TestMarkdownShowsSanitizationMetadataForImportedEvidence(t *testing.T) {
+	var imported Report
+	const input = `{"generated_at":"2026-11-30T10:00:00Z","evidence":[{"id":"imported-evidence","kind":"http","source_tool":"fixture","collector_id":"fixture-importer","subject_id":"asset-1","source_type":"self_reported","observation_type":"server_header","observed_value":"Server: nginx; Set-Cookie: sid=fixture-import-session","interpretation":"The service claims nginx","upstream_confidence":"10","confidence_class":"verified","verification_status":"verified","summary":"Authorization: Bearer fixture-import-token","content":"password=fixture-import-password","metadata":{"session_id":"fixture-import-session-id"}}]}`
+	if err := json.Unmarshal([]byte(input), &imported); err != nil {
+		t.Fatalf("decode imported report: %v", err)
+	}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, imported); err != nil {
+		t.Fatalf("WriteMarkdown(imported): %v", err)
+	}
+	for _, expected := range []string{`interpretation=The service claims nginx`, `upstream\_confidence=10`, `confidence=self\-reported`, `redaction=credential\-redaction\-v1`} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown omitted imported evidence provenance %q: %s", expected, output.String())
+		}
 	}
 }
 
@@ -178,8 +209,9 @@ func TestMarkdownShowsExternalProcessOutcomeAndParsingStatus(t *testing.T) {
 	input := sampleReport()
 	input.ModuleExecutions = []ModuleExecution{{
 		ID: "execution-nmap", ModuleID: "network-service-audit", ToolID: "nmap", Status: ExecutionFailedTimeout,
-		Reason: "tool exceeded the configured timeout", Processes: []ProcessExecution{{
+		Reason: "tool exceeded the configured timeout", ParsingDurationNS: 250_000, NormalizationDurationNS: 500_000, Processes: []ProcessExecution{{
 			ToolID: "nmap", ToolVersion: "7.95", Status: ExecutionFailedTimeout, DurationMS: 1200,
+			ConfigurationValidationDurationNS: 250_000, ToolResolutionDurationMS: 4, PreparationDurationMS: 5,
 			TimedOut: true, OutputAvailable: true, ParsingStatus: "partial", TerminationReason: "tool exceeded the configured timeout",
 		}},
 	}}
@@ -187,7 +219,7 @@ func TestMarkdownShowsExternalProcessOutcomeAndParsingStatus(t *testing.T) {
 	if err := WriteMarkdown(&output, input); err != nil {
 		t.Fatalf("WriteMarkdown(): %v", err)
 	}
-	for _, expected := range []string{"nmap 7\\.95 failed\\_timeout", "parse partial", "output available", "tool exceeded the configured timeout"} {
+	for _, expected := range []string{"nmap 7\\.95 failed\\_timeout", "parse 250 µs", "normalize 500 µs", "validate 250 µs", "tool lookup 4 ms", "prepare 5 ms", "parse partial", "output available", "tool exceeded the configured timeout"} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("Markdown omitted process field %q: %s", expected, output.String())
 		}
@@ -217,6 +249,27 @@ func TestMarkdownShowsCheckCoverageAndIncompleteOutcomes(t *testing.T) {
 	}
 }
 
+func TestMarkdownShowsSanitizedLimitationsAndUnknownCoverage(t *testing.T) {
+	var input Report
+	const raw = `{"generated_at":"2026-12-03T10:00:00Z","limitations":["Only synthetic loopback target assessed; token=private-limit-token"]}`
+	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+		t.Fatalf("decode report fixture: %v", err)
+	}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	got := output.String()
+	for _, expected := range []string{"Limitations:", "Only synthetic loopback target assessed", `Per\-check coverage is unknown`, "Overall check coverage: **unknown**"} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("Markdown omitted limitation %q: %s", expected, got)
+		}
+	}
+	if strings.Contains(got, "private-limit-token") || strings.Contains(strings.ToLower(got), "system is secure") {
+		t.Fatalf("Markdown exposed a secret or made a security conclusion: %s", got)
+	}
+}
+
 func TestMarkdownShowsReproducibilityAndToolUseStatus(t *testing.T) {
 	input := sampleReport()
 	started := testTime()
@@ -238,6 +291,28 @@ func TestMarkdownShowsReproducibilityAndToolUseStatus(t *testing.T) {
 	for _, expected := range []string{`nmap: 7\.95`, "Nmap", "usage used", `Engagement ID: eng\-test`, "Execution attempt: 2", "Scope reference: sha256:abc", "Execution started", "Configuration digest"} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("Markdown omitted reproducibility value %q: %s", expected, output.String())
+		}
+	}
+}
+
+func TestMarkdownShowsAuthorizedScopeRestrictions(t *testing.T) {
+	input := sampleReport()
+	input.Scope.Restrictions = &ScopeRestrictions{
+		Passive: true, ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
+		AllowedPorts: []int{80, 443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http", "tls"},
+		TimeWindows: []ScopeTimeWindow{{Start: "09:00", End: "17:00"}},
+	}
+	var output strings.Builder
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{
+		"Authorized restrictions:", "Maximum rate: 4 requests/s; concurrency: 2; hosts: 8",
+		"Allowed ports: 80, 443", "Allowed methods: GET, HEAD", "Allowed categories: http, tls",
+		"Authorized time window: 09:00–17:00",
+	} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown scope omitted %q: %s", expected, output.String())
 		}
 	}
 }

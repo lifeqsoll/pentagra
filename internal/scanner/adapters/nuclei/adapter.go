@@ -125,8 +125,13 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		args = append(args, "-sni", task.Target.Host)
 	}
 	process := adapter.Runner.Run(ctx, "nuclei", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 16 << 20})
+	parseStarted := time.Now()
 	records, parseErr := ParseJSONL(process.Stdout)
+	parsingDuration := time.Since(parseStarted)
+	normalizationStarted := time.Now()
 	result := Normalize(task, records, version)
+	result.ParsingDuration = parsingDuration
+	result.NormalizationDuration = time.Since(normalizationStarted)
 	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
 	if process.Status != report.ExecutionCompleted {
 		result.Status = process.Status

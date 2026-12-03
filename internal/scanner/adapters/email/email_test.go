@@ -154,6 +154,16 @@ func TestDNSAdapterRejectsInvalidDomainBeforeResolverCalls(t *testing.T) {
 	}
 }
 
+func TestDNSAdapterDeniesOutOfScopeDomainBeforeResolverCalls(t *testing.T) {
+	resolver := &fakeDNSResolver{}
+	task := mailDNSTask()
+	task.Target.Host = "outside.example.test"
+	result := (DNSAdapter{Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || len(resolver.queries) != 0 {
+		t.Fatalf("out-of-scope email DNS target reached resolver: status=%s queries=%v reason=%q", result.Status, resolver.queries, result.Reason)
+	}
+}
+
 func TestDNSAdapterPreservesResolverTimeoutStatus(t *testing.T) {
 	resolver := &fakeDNSResolver{err: context.DeadlineExceeded}
 	result := (DNSAdapter{Resolver: resolver}).Run(context.Background(), mailDNSTask())

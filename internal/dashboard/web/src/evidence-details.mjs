@@ -10,6 +10,8 @@ export function evidenceDetails(evidence = {}) {
     ["Observation", metadata.observation_type],
     ["Observed value", metadata.observed_value],
     ["Interpretation", metadata.interpretation],
+    ["Upstream confidence", metadata.upstream_confidence],
+    ["Imported report", metadata.imported ? "yes" : undefined],
     ["Confidence", metadata.confidence_class],
     ["Confidence rationale", metadata.confidence_rationale],
     ["Verification status", metadata.verification_status],

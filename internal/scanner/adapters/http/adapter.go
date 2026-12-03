@@ -84,8 +84,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		return preflightHTTPFailure(checks, report.ExecutionFailedStart, security.Redact(err.Error()), "invalid_configuration")
 	}
 	process := adapter.Runner.Run(ctx, "httpx", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 16 << 20})
-	records, parseErr := ParseJSONL(process.Stdout)
-	result := Normalize(task, records)
+	records, parseErr, parsingDuration := parseHTTPRecords(process.Stdout)
+	result := normalizeHTTPRecords(task, records)
+	result.ParsingDuration = parsingDuration
 	result.Checks = checks
 	recordHTTPCheckBatch(&result, task, httpCheckIDsForMethod(checks, "HEAD"), "HEAD", records, process, parseErr)
 	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
@@ -135,11 +136,12 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 				markPartial(&result, "CORS preflight could not be prepared: "+security.Redact(argsErr.Error()))
 			} else {
 				optionsProcess := adapter.Runner.Run(ctx, "httpx", optionsArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
-				optionsRecords, optionsParseErr := ParseJSONL(optionsProcess.Stdout)
+				optionsRecords, optionsParseErr, optionsParsingDuration := parseHTTPRecords(optionsProcess.Stdout)
+				result.ParsingDuration += optionsParsingDuration
 				result.ProcessExecutions = append(result.ProcessExecutions, optionsProcess.ReportExecution(scanner.ProcessParseStatus(optionsParseErr, len(optionsRecords))))
 				if optionsProcess.Status != report.ExecutionCompleted {
 					if len(optionsRecords) > 0 {
-						result = mergeResults(result, Normalize(task, optionsRecords))
+						result = mergeResults(result, normalizeHTTPRecords(task, optionsRecords))
 					}
 					recordHTTPCheckBatch(&result, task, optionsCheckIDs, "OPTIONS", optionsRecords, optionsProcess, optionsParseErr)
 					if optionsProcess.Status == report.ExecutionCancelled {
@@ -150,7 +152,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 					}
 					markPartial(&result, fmt.Sprintf("CORS preflight failed (%s): %s", optionsProcess.Status, security.Redact(optionsProcess.Reason)))
 				} else {
-					result = mergeResults(result, Normalize(task, optionsRecords))
+					result = mergeResults(result, normalizeHTTPRecords(task, optionsRecords))
 					recordHTTPCheckBatch(&result, task, optionsCheckIDs, "OPTIONS", optionsRecords, optionsProcess, optionsParseErr)
 					if optionsParseErr != nil {
 						markPartial(&result, "CORS preflight output could not be parsed: "+security.Redact(optionsParseErr.Error()))
@@ -195,11 +197,12 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 				markPartial(&result, "diagnostic GET could not be prepared: "+security.Redact(argsErr.Error()))
 			} else {
 				getProcess := adapter.Runner.Run(ctx, "httpx", getArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
-				getRecords, getParseErr := ParseJSONL(getProcess.Stdout)
+				getRecords, getParseErr, getParsingDuration := parseHTTPRecords(getProcess.Stdout)
+				result.ParsingDuration += getParsingDuration
 				result.ProcessExecutions = append(result.ProcessExecutions, getProcess.ReportExecution(scanner.ProcessParseStatus(getParseErr, len(getRecords))))
 				if getProcess.Status == report.ExecutionCancelled {
 					if len(getRecords) > 0 {
-						result = mergeResults(result, Normalize(task, getRecords))
+						result = mergeResults(result, normalizeHTTPRecords(task, getRecords))
 					}
 					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					result.Status = getProcess.Status
@@ -209,12 +212,12 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 				}
 				if getProcess.Status != report.ExecutionCompleted {
 					if len(getRecords) > 0 {
-						result = mergeResults(result, Normalize(task, getRecords))
+						result = mergeResults(result, normalizeHTTPRecords(task, getRecords))
 					}
 					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					markPartial(&result, fmt.Sprintf("diagnostic GET failed (%s): %s", getProcess.Status, security.Redact(getProcess.Reason)))
 				} else {
-					result = mergeResults(result, Normalize(task, getRecords))
+					result = mergeResults(result, normalizeHTTPRecords(task, getRecords))
 					recordHTTPCheckBatch(&result, task, getCheckIDs, "GET", getRecords, getProcess, getParseErr)
 					if getParseErr != nil {
 						markPartial(&result, "diagnostic GET output could not be parsed: "+security.Redact(getParseErr.Error()))
@@ -282,10 +285,11 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 			break
 		}
 		hopProcess := adapter.Runner.Run(ctx, "httpx", hopArgs, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 4 << 20})
-		hopRecords, hopParseErr := ParseJSONL(hopProcess.Stdout)
+		hopRecords, hopParseErr, hopParsingDuration := parseHTTPRecords(hopProcess.Stdout)
+		result.ParsingDuration += hopParsingDuration
 		result.ProcessExecutions = append(result.ProcessExecutions, hopProcess.ReportExecution(scanner.ProcessParseStatus(hopParseErr, len(hopRecords))))
 		if len(hopRecords) > 0 {
-			result = mergeResults(result, Normalize(task, hopRecords))
+			result = mergeResults(result, normalizeHTTPRecords(task, hopRecords))
 		}
 		recordHTTPCheckBatch(&result, task, []string{checkID}, "HEAD", hopRecords, hopProcess, hopParseErr)
 		if hopProcess.Status != report.ExecutionCompleted {
@@ -311,6 +315,19 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		setHTTPCheckSkipped(&result, "http-redirect-limit", "redirect hop limit reached; no additional request was made")
 		markPartial(&result, fmt.Sprintf("redirect chain reached the %d-hop limit", maxRedirects))
 	}
+	return result
+}
+
+func parseHTTPRecords(data []byte) ([]Record, error, time.Duration) {
+	started := time.Now()
+	records, err := ParseJSONL(data)
+	return records, err, time.Since(started)
+}
+
+func normalizeHTTPRecords(task scanner.Task, records []Record) scanner.ModuleResult {
+	started := time.Now()
+	result := Normalize(task, records)
+	result.NormalizationDuration = time.Since(started)
 	return result
 }
 
@@ -883,6 +900,8 @@ func lowerHeaders(headers map[string]string) map[string]string {
 }
 
 func mergeResults(first, next scanner.ModuleResult) scanner.ModuleResult {
+	first.ParsingDuration += next.ParsingDuration
+	first.NormalizationDuration += next.NormalizationDuration
 	first.Assets = append(first.Assets, next.Assets...)
 	first.Findings = append(first.Findings, next.Findings...)
 	first.Evidence = append(first.Evidence, next.Evidence...)

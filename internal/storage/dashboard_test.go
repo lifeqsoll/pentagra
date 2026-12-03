@@ -323,6 +323,60 @@ func TestDashboardNotesValidateVersionAndLinkMetadata(t *testing.T) {
 	}
 }
 
+func TestSaveDashboardNoteRollsBackRelatedRowsAfterInjectedEdgeFailure(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Original note", Content: "Original [[Old reference]].", Tags: []string{"baseline"}})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(original): %v", err)
+	}
+	triggerSQL := `CREATE TRIGGER fail_note_edge BEFORE INSERT ON graph_edges WHEN NEW.source_id='note-` + note.ID + `' BEGIN SELECT RAISE(ABORT, 'synthetic note edge failure'); END`
+	if _, err := store.db.ExecContext(ctx, triggerSQL); err != nil {
+		t.Fatalf("install failure trigger: %v", err)
+	}
+	if _, err := store.SaveDashboardNote(ctx, DashboardNote{ID: note.ID, Title: "Replacement note", Content: "Replacement [[New reference]].", Tags: []string{"replacement"}}); err == nil {
+		t.Fatal("SaveDashboardNote() succeeded despite the injected graph-edge failure")
+	}
+	saved, err := store.GetDashboardNote(ctx, note.ID)
+	if err != nil || saved.Title != "Original note" || saved.Content != "Original [[Old reference]]." || len(saved.Tags) != 1 || saved.Tags[0] != "baseline" || len(saved.Links) != 1 || saved.Links[0] != "old reference" {
+		t.Fatalf("failed note update changed the saved note: saved=%+v error=%v", saved, err)
+	}
+	history, err := store.GetDashboardNoteHistory(ctx, note.ID)
+	if err != nil || len(history) != 1 || history[0].Title != "Original note" {
+		t.Fatalf("failed note update changed history: history=%+v error=%v", history, err)
+	}
+	graph, err := store.GetDashboardGraph(ctx, GraphQuery{Limit: 100})
+	if err != nil || len(graph.Nodes) != 2 || len(graph.Edges) != 1 {
+		t.Fatalf("failed note update changed graph shape: nodes=%d edges=%d error=%v", len(graph.Nodes), len(graph.Edges), err)
+	}
+	labels := map[string]bool{}
+	for _, node := range graph.Nodes {
+		labels[node.Label] = true
+	}
+	if !labels["Original note"] || !labels["Old reference"] || labels["Replacement note"] || labels["New reference"] {
+		t.Fatalf("failed note update changed graph labels: %+v", graph.Nodes)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_note_edge`); err != nil {
+		t.Fatalf("remove failure trigger: %v", err)
+	}
+	updated, err := store.SaveDashboardNote(ctx, DashboardNote{ID: note.ID, Title: "Replacement note", Content: "Replacement [[New reference]].", Tags: []string{"replacement"}})
+	if err != nil || updated.Title != "Replacement note" || len(updated.Tags) != 1 || updated.Tags[0] != "replacement" || len(updated.Links) != 1 || updated.Links[0] != "new reference" {
+		t.Fatalf("retry did not persist replacement note: updated=%+v error=%v", updated, err)
+	}
+	history, err = store.GetDashboardNoteHistory(ctx, note.ID)
+	if err != nil || len(history) != 2 || history[0].Title != "Replacement note" || history[0].Revision != 2 {
+		t.Fatalf("retry did not persist exactly one history revision: history=%+v error=%v", history, err)
+	}
+	graph, err = store.GetDashboardGraph(ctx, GraphQuery{Limit: 100})
+	if err != nil || len(graph.Nodes) != 2 || len(graph.Edges) != 1 {
+		t.Fatalf("retry did not replace graph links: nodes=%d edges=%d error=%v", len(graph.Nodes), len(graph.Edges), err)
+	}
+}
+
 func TestDashboardWikilinksResolveToCreatedNotesAndBacklinks(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
 	if err != nil {
@@ -382,6 +436,58 @@ func TestDeletingLinkedNotePreservesIncomingReference(t *testing.T) {
 	}
 	if graph.Nodes[1].Type != "reference" && graph.Nodes[0].Type != "reference" {
 		t.Fatalf("unresolved reference graph node is missing: %+v", graph.Nodes)
+	}
+}
+
+func TestDeleteDashboardNoteRollsBackRelatedRowsAfterInjectedEdgeFailure(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	source, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Operations map", Content: "Review [[Database review]]."})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(source): %v", err)
+	}
+	target, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Database review", Content: "Audit notes."})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(target): %v", err)
+	}
+	triggerSQL := `CREATE TRIGGER fail_delete_note_edge BEFORE INSERT ON graph_edges WHEN NEW.source_id='note-` + source.ID + `' BEGIN SELECT RAISE(ABORT, 'synthetic delete edge failure'); END`
+	if _, err := store.db.ExecContext(ctx, triggerSQL); err != nil {
+		t.Fatalf("install failure trigger: %v", err)
+	}
+	if err := store.DeleteDashboardNote(ctx, target.ID); err == nil {
+		t.Fatal("DeleteDashboardNote() succeeded despite the injected incoming-edge failure")
+	}
+	if _, err := store.GetDashboardNote(ctx, target.ID); err != nil {
+		t.Fatalf("failed deletion removed target note: %v", err)
+	}
+	updatedSource, err := store.GetDashboardNote(ctx, source.ID)
+	if err != nil || len(updatedSource.Links) != 1 || updatedSource.Links[0] != "Database review" || len(updatedSource.Backlinks) != 0 {
+		t.Fatalf("failed deletion changed source note links: source=%+v error=%v", updatedSource, err)
+	}
+	graph, err := store.GetDashboardGraph(ctx, GraphQuery{Limit: 100})
+	if err != nil || len(graph.Nodes) != 2 || len(graph.Edges) != 1 {
+		t.Fatalf("failed deletion changed graph: nodes=%d edges=%d error=%v", len(graph.Nodes), len(graph.Edges), err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_delete_note_edge`); err != nil {
+		t.Fatalf("remove failure trigger: %v", err)
+	}
+	if err := store.DeleteDashboardNote(ctx, target.ID); err != nil {
+		t.Fatalf("retry DeleteDashboardNote(): %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, target.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("retried deletion GetDashboardNote() error=%v, want sql.ErrNoRows", err)
+	}
+	updatedSource, err = store.GetDashboardNote(ctx, source.ID)
+	if err != nil || len(updatedSource.Links) != 1 || updatedSource.Links[0] != "Database review" {
+		t.Fatalf("retried deletion did not preserve incoming title: source=%+v error=%v", updatedSource, err)
+	}
+	graph, err = store.GetDashboardGraph(ctx, GraphQuery{Limit: 100})
+	if err != nil || len(graph.Nodes) != 2 || len(graph.Edges) != 1 {
+		t.Fatalf("retried deletion did not create one unresolved reference: nodes=%d edges=%d error=%v", len(graph.Nodes), len(graph.Edges), err)
 	}
 }
 

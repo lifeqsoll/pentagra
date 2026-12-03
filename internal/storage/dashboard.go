@@ -208,8 +208,13 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 		}
 		query.Types[index] = value
 	}
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return DashboardGraph{}, fmt.Errorf("begin dashboard graph snapshot: %w", err)
+	}
+	defer tx.Rollback()
 	where, args := graphWhere(query)
-	nodeRows, err := store.db.QueryContext(ctx, `WITH visible AS (
+	nodeRows, err := tx.QueryContext(ctx, `WITH visible AS (
 		SELECT id FROM graph_nodes n `+where+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
 	) SELECT n.id, COALESCE(n.scan_id,''), n.type, n.label, n.confidence, n.metadata, COALESCE(n.first_seen,''), COALESCE(n.last_seen,''),
 		COALESCE(f.severity,''), COALESCE(f.status,''), f.cvss, COALESCE(f.source_tool,'')
@@ -256,10 +261,13 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 	}
 	if len(visibleIDs) == 0 {
 		result.Edges = []DashboardEdge{}
+		if err := tx.Commit(); err != nil {
+			return DashboardGraph{}, fmt.Errorf("finish dashboard graph snapshot: %w", err)
+		}
 		return result, nil
 	}
 	edgeWhere, edgeArgs := graphWhere(query)
-	edgeRows, err := store.db.QueryContext(ctx, `WITH visible AS (
+	edgeRows, err := tx.QueryContext(ctx, `WITH visible AS (
 		SELECT id FROM graph_nodes n `+edgeWhere+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
 	) SELECT e.id, e.source_id, e.target_id, e.type, COALESCE(e.evidence_id,''), e.confidence, e.metadata
 		FROM graph_edges e WHERE e.source_id IN (SELECT id FROM visible) AND e.target_id IN (SELECT id FROM visible)
@@ -267,7 +275,6 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 	if err != nil {
 		return DashboardGraph{}, fmt.Errorf("query dashboard graph edges: %w", err)
 	}
-	defer edgeRows.Close()
 	result.Edges = make([]DashboardEdge, 0)
 	for edgeRows.Next() {
 		var edge DashboardEdge
@@ -291,6 +298,12 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 	}
 	if err := edgeRows.Err(); err != nil {
 		return DashboardGraph{}, fmt.Errorf("iterate dashboard graph edges: %w", err)
+	}
+	if err := edgeRows.Close(); err != nil {
+		return DashboardGraph{}, fmt.Errorf("close dashboard graph edges: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return DashboardGraph{}, fmt.Errorf("finish dashboard graph snapshot: %w", err)
 	}
 	return result, nil
 }

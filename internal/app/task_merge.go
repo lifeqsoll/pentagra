@@ -29,6 +29,12 @@ func mergeTaskResults(previous, current scanner.TaskResult) scanner.TaskResult {
 	current.ToolSnapshots = mergeTaskTools(previous.ToolSnapshots, current.ToolSnapshots)
 	if len(current.ProcessExecutions) == 0 {
 		current.ProcessExecutions = append([]report.ProcessExecution(nil), previous.ProcessExecutions...)
+		if current.ParsingDuration == 0 {
+			current.ParsingDuration = previous.ParsingDuration
+		}
+		if current.NormalizationDuration == 0 {
+			current.NormalizationDuration = previous.NormalizationDuration
+		}
 	}
 	if current.ModuleVersion == "" {
 		current.ModuleVersion = previous.ModuleVersion

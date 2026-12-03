@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -95,6 +96,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	failures := make([]groupFailure, 0)
 	processExecutions := make([]report.ProcessExecution, 0, len(targetGroups))
 	completedGroups := 0
+	var parsingDuration time.Duration
 	for groupIndex, group := range targetGroups {
 		if err := ctx.Err(); err != nil {
 			failures = append(failures, groupFailure{family: group.name(), status: report.ExecutionCancelled, reason: "execution cancelled before the address-family scan started"})
@@ -115,7 +117,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(argsErr.Error())}
 		}
 		process := adapter.Runner.Run(ctx, "nmap", args, scanner.ProcessLimits{Timeout: task.Timeout, MaxOutputBytes: 32 << 20})
+		parseStarted := time.Now()
 		groupHosts, parseErr := ParseXML(process.Stdout)
+		parsingDuration += time.Since(parseStarted)
 		processExecutions = append(processExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(groupHosts))))
 		hosts = append(hosts, groupHosts...)
 		if process.Status != report.ExecutionCompleted {
@@ -141,8 +145,11 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	for _, group := range targetGroups {
 		allTargets = append(allTargets, group.targets...)
 	}
+	normalizationStarted := time.Now()
 	scopedHosts, unexpectedHosts, unexpectedPorts := filterHostsToTargets(hosts, allTargets, task.Port)
 	result := Normalize(task, scopedHosts)
+	result.ParsingDuration = parsingDuration
+	result.NormalizationDuration = time.Since(normalizationStarted)
 	result.ProcessExecutions = processExecutions
 	if unexpectedHosts > 0 {
 		appendNmapReason(&result, fmt.Sprintf("discarded %d Nmap host record(s) outside the requested target set", unexpectedHosts))
@@ -841,6 +848,22 @@ func targetIsIPv6(endpoint target.Target) bool {
 func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
 	collectedAt := time.Now().UTC()
+	evidenceByID := make(map[string]report.Evidence)
+	appendEvidence := func(evidence report.Evidence) {
+		if evidence.ID == "" {
+			result.Evidence = append(result.Evidence, evidence)
+			return
+		}
+		if previous, exists := evidenceByID[evidence.ID]; exists {
+			if !reflect.DeepEqual(previous, evidence) {
+				result.Status = report.ExecutionFailedParse
+				result.Reason = "Nmap produced conflicting observations with the same stable evidence ID"
+			}
+			return
+		}
+		evidenceByID[evidence.ID] = evidence
+		result.Evidence = append(result.Evidence, evidence)
+	}
 	assetIndex := make(map[string]int)
 	domainAssetID := ""
 	if task.Target.Kind == target.KindDomain {
@@ -870,7 +893,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 			Summary: "Nmap observed host " + host.Address + " state " + host.State,
 			Content: security.Redact(fmt.Sprintf("address=%s; state=%s", host.Address, host.State)), CollectedAt: collectedAt,
 		}
-		result.Evidence = append(result.Evidence, hostEvidence)
+		appendEvidence(hostEvidence)
 		hostAsset := report.Asset{
 			ID: hostID, Type: "host", Address: host.Address, Source: "nmap", ConfidenceClass: hostConfidence,
 			ConfidenceRationale: report.ConfidenceRationale(hostConfidence), VerificationStatus: report.VerificationUnverified,
@@ -881,7 +904,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 		}
 		for _, script := range host.Scripts {
 			if evidence, ok := nmapScriptEvidence(host.Address, 0, script, collectedAt); ok {
-				result.Evidence = append(result.Evidence, evidence)
+				appendEvidence(evidence)
 				hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, evidence.ID)
 				addNmapScriptFindings(&result, hostID, host.Address, 0, script, evidence.ID)
 			}
@@ -915,7 +938,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 				Summary: fmt.Sprintf("Nmap reported %s/%d %s", port.Protocol, port.Port, port.State),
 				Content: security.Redact(stateContent), CollectedAt: collectedAt,
 			}
-			result.Evidence = append(result.Evidence, stateEvidence)
+			appendEvidence(stateEvidence)
 			hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, stateEvidenceID)
 
 			serviceID := stableID("service", fmt.Sprintf("%s|%s|%d", host.Address, port.Protocol, port.Port))
@@ -925,7 +948,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 				if claim.Tunnel != "" {
 					interpretation := "Nmap identified a service tunnel as " + claim.Tunnel
 					evidenceID := stableID("evidence", "service-tunnel|"+serviceID+"|"+claim.Tunnel)
-					result.Evidence = append(result.Evidence, report.Evidence{
+					appendEvidence(report.Evidence{
 						ID: evidenceID, Kind: "nmap_service_tunnel", SourceTool: "nmap", CollectorID: "nmap", SubjectID: serviceID,
 						SourceType: "nmap_service_probe", ObservationType: "service_tunnel", ObservedValue: security.Redact(claim.Tunnel),
 						Interpretation: security.Redact(interpretation), ConfidenceClass: report.ConfidenceInferred,
@@ -935,21 +958,43 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 					})
 					serviceEvidenceIDs = append(serviceEvidenceIDs, evidenceID)
 				}
-				if claim.Service != "" {
-					interpretation := "Nmap identified service as " + claim.Service
-					evidenceID := stableID("evidence", "service-identification|"+serviceID+"|"+claim.Service)
-					result.Evidence = append(result.Evidence, report.Evidence{
+				serviceClaimName := claim.Service
+				if serviceClaimName == "" {
+					serviceClaimName = claim.Product
+				}
+				if serviceClaimName != "" {
+					interpretation := "Nmap identified service as " + serviceClaimName
+					identity := "service-identification|" + serviceID + "|" + serviceClaimName
+					if claim.UpstreamConfidence != "" {
+						identity += "|upstream-confidence|" + claim.UpstreamConfidence
+					}
+					evidenceID := stableID("evidence", identity)
+					appendEvidence(report.Evidence{
 						ID: evidenceID, Kind: "nmap_service", SourceTool: "nmap", CollectorID: "nmap", SubjectID: serviceID,
-						SourceType: "nmap_service_probe", ObservationType: "service_identification", ObservedValue: security.Redact(claim.Service),
+						SourceType: "nmap_service_probe", ObservationType: "service_identification", ObservedValue: security.Redact(serviceClaimName),
 						Interpretation: security.Redact(interpretation), ConfidenceClass: report.ConfidenceInferred,
 						ConfidenceRationale: report.ConfidenceRationale(report.ConfidenceInferred), VerificationStatus: report.VerificationUnverified,
 						Summary: fmt.Sprintf("Nmap identified a service on %s/%d", port.Protocol, port.Port),
-						Content: "service=" + security.Redact(claim.Service), CollectedAt: collectedAt,
+						Content: "service=" + security.Redact(serviceClaimName), CollectedAt: collectedAt,
+						UpstreamConfidence: security.Redact(claim.UpstreamConfidence),
 					})
 					serviceEvidenceIDs = append(serviceEvidenceIDs, evidenceID)
 					if identificationEvidenceID == "" {
 						identificationEvidenceID = evidenceID
 					}
+				} else if claim.UpstreamConfidence != "" {
+					interpretation := "Nmap reported a service-match confidence estimate"
+					evidenceID := stableID("evidence", "service-confidence|"+serviceID+"|"+claim.UpstreamConfidence)
+					appendEvidence(report.Evidence{
+						ID: evidenceID, Kind: "nmap_service_confidence", SourceTool: "nmap", CollectorID: "nmap", SubjectID: serviceID,
+						SourceType: "tool_output", ObservationType: "upstream_service_confidence", ObservedValue: security.Redact(claim.UpstreamConfidence),
+						Interpretation: interpretation, ConfidenceClass: report.ConfidenceInferred,
+						ConfidenceRationale: report.ConfidenceRationale(report.ConfidenceInferred), VerificationStatus: report.VerificationUnverified,
+						Summary: fmt.Sprintf("Nmap supplied a service-match estimate for %s/%d", port.Protocol, port.Port),
+						Content: "upstream_confidence=" + security.Redact(claim.UpstreamConfidence), CollectedAt: collectedAt,
+						UpstreamConfidence: security.Redact(claim.UpstreamConfidence),
+					})
+					serviceEvidenceIDs = append(serviceEvidenceIDs, evidenceID)
 				}
 				if claimedVersion := serviceClaimVersion(claim); claimedVersion != "" {
 					interpretation := "service claims " + claimedVersion
@@ -958,7 +1003,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 					if claim.Service != "" {
 						content = "service=" + claim.Service + " " + content
 					}
-					result.Evidence = append(result.Evidence, report.Evidence{
+					appendEvidence(report.Evidence{
 						ID: evidenceID, Kind: "nmap_service", SourceTool: "nmap", CollectorID: "nmap", SubjectID: serviceID,
 						SourceType: report.EvidenceSourceSelfReported, ObservationType: "service_banner", ObservedValue: security.Redact(claimedVersion),
 						Interpretation: security.Redact(interpretation), ConfidenceClass: report.ConfidenceSelfReported,
@@ -1005,7 +1050,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 			service.EvidenceIDs = append(service.EvidenceIDs, serviceEvidenceIDs...)
 			for _, script := range port.Scripts {
 				if scriptEvidence, ok := nmapScriptEvidence(host.Address, port.Port, script, collectedAt); ok {
-					result.Evidence = append(result.Evidence, scriptEvidence)
+					appendEvidence(scriptEvidence)
 					service.EvidenceIDs = append(service.EvidenceIDs, scriptEvidence.ID)
 					hostAsset.EvidenceIDs = append(hostAsset.EvidenceIDs, scriptEvidence.ID)
 					addNmapScriptFindings(&result, hostID, host.Address, port.Port, script, scriptEvidence.ID)
@@ -1038,7 +1083,7 @@ func Normalize(task scanner.Task, hosts []Host) scanner.ModuleResult {
 			resolutionConfidence := report.ClassifyConfidence([]report.Evidence{{
 				CollectorID: "nmap", SourceType: "nmap_target_mapping", Interpretation: interpretation,
 			}}, interpretation)
-			result.Evidence = append(result.Evidence, report.Evidence{
+			appendEvidence(report.Evidence{
 				ID: resolutionEvidenceID, Kind: "nmap_target_mapping", SourceTool: "nmap", CollectorID: "nmap",
 				SourceType: "nmap_target_mapping", ObservationType: "target_mapping", ObservedValue: host.Address,
 				Interpretation: security.Redact(interpretation), ConfidenceClass: resolutionConfidence,

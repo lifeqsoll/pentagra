@@ -25,7 +25,7 @@ func WriteMarkdown(w io.Writer, report Report) error {
 	if err := report.validate(); err != nil {
 		return fmt.Errorf("invalid report: %w", err)
 	}
-	safe := sanitize(report)
+	safe := CanonicalizeReport(report)
 	if err := safe.validate(); err != nil {
 		return fmt.Errorf("invalid report: %w", err)
 	}
@@ -36,6 +36,7 @@ func WriteMarkdown(w io.Writer, report Report) error {
 	}
 	fmt.Fprintf(&out, "# %s\n\n", escapeMarkdown(title))
 	fmt.Fprintf(&out, "Generated: %s\n\n", escapeMarkdown(safe.GeneratedAt.UTC().Format("2006-01-02T15:04:05Z07:00")))
+	fmt.Fprintf(&out, "Report schema: %s\n\n", escapeMarkdown(safe.SchemaVersion))
 	for _, section := range requiredSections {
 		fmt.Fprintf(&out, "## %s\n\n", section)
 		switch section {
@@ -84,6 +85,9 @@ func WriteMarkdown(w io.Writer, report Report) error {
 				fmt.Fprintf(&out, "Execution outcome: **%s**\n\n", escapeMarkdown(string(safe.ExecutionStatus)))
 			}
 			writeModuleExecutions(&out, safe.ModuleExecutions)
+			out.WriteString("Limitations:\n")
+			writeList(&out, safe.Limitations)
+			out.WriteString("\n")
 		case "Relationships":
 			writeRelations(&out, safe.Relations)
 		case "Appendix":
@@ -105,7 +109,7 @@ func writeScope(out *strings.Builder, scope AuditScope) {
 	if scope.Engagement != "" {
 		fmt.Fprintf(out, "Engagement: %s\n\n", escapeMarkdown(scope.Engagement))
 	}
-	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 {
+	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil {
 		out.WriteString("No scope details recorded.\n\n")
 		return
 	}
@@ -116,6 +120,29 @@ func writeScope(out *strings.Builder, scope AuditScope) {
 	if len(scope.Exclusions) > 0 {
 		out.WriteString("Exclusions:\n")
 		writeList(out, scope.Exclusions)
+	}
+	if restrictions := scope.Restrictions; restrictions != nil {
+		out.WriteString("Authorized restrictions:\n")
+		fmt.Fprintf(out, "- Passive: %t; active scanning: %t; authenticated audit: %t; exploitation: %t; DoS: %t; credential attacks: %t\n",
+			restrictions.Passive, restrictions.ActiveScanning, restrictions.AuthenticatedAudit,
+			restrictions.Exploitation, restrictions.DoS, restrictions.CredentialAttacks)
+		fmt.Fprintf(out, "- Maximum rate: %d requests/s; concurrency: %d; hosts: %d\n", restrictions.MaxRate, restrictions.MaxConcurrency, restrictions.MaxHosts)
+		if len(restrictions.AllowedPorts) > 0 {
+			ports := make([]string, len(restrictions.AllowedPorts))
+			for index, port := range restrictions.AllowedPorts {
+				ports[index] = fmt.Sprint(port)
+			}
+			fmt.Fprintf(out, "- Allowed ports: %s\n", strings.Join(ports, ", "))
+		}
+		if len(restrictions.AllowedMethods) > 0 {
+			fmt.Fprintf(out, "- Allowed methods: %s\n", strings.Join(escapeMarkdownStrings(restrictions.AllowedMethods), ", "))
+		}
+		if len(restrictions.AllowedCategories) > 0 {
+			fmt.Fprintf(out, "- Allowed categories: %s\n", strings.Join(escapeMarkdownStrings(restrictions.AllowedCategories), ", "))
+		}
+		for _, window := range restrictions.TimeWindows {
+			fmt.Fprintf(out, "- Authorized time window: %s–%s\n", escapeMarkdown(window.Start), escapeMarkdown(window.End))
+		}
 	}
 	out.WriteString("\n")
 }
@@ -211,7 +238,6 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 	if len(executions) == 0 {
 		out.WriteString("No module execution statuses recorded.\n\n")
-		return
 	}
 	if summary := AggregateCoverage(executions); summary != nil {
 		fmt.Fprintf(out, "Overall check coverage: **%s** — %d/%d required checks completed; %d failed, %d timed out, %d cancelled, %d skipped, %d not supported, %d pending; %d evidence records referenced.\n\n",
@@ -219,7 +245,10 @@ func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 			summary.FailedChecks, summary.TimedOutChecks, summary.CancelledChecks, summary.SkippedChecks,
 			summary.NotSupportedChecks, summary.PendingChecks, summary.EvidenceCount)
 	}
-	out.WriteString("| Module | Tool | Status | Exit | Duration | External processes | Reason |\n|---|---|---|---:|---:|---|---|\n")
+	if len(executions) == 0 {
+		return
+	}
+	out.WriteString("| Module | Tool | Status | Exit | Duration | Processing phases | External processes | Reason |\n|---|---|---|---:|---:|---|---|---|\n")
 	for _, execution := range executions {
 		exitCode := ""
 		if execution.ExitCode != nil {
@@ -234,9 +263,9 @@ func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 				reason += " [" + failure + "]"
 			}
 		}
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %d ms | %s | %s |\n",
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %d ms | %s | %s | %s |\n",
 			escapeMarkdown(execution.ModuleID), escapeMarkdown(execution.ToolID), escapeMarkdown(string(execution.Status)),
-			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(processExecutionsText(execution.Processes)), escapeMarkdown(reason))
+			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(modulePhaseDurationsText(execution)), escapeMarkdown(processExecutionsText(execution.Processes)), escapeMarkdown(reason))
 	}
 	out.WriteString("\n")
 	for _, execution := range executions {
@@ -263,6 +292,17 @@ func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 	}
 }
 
+func modulePhaseDurationsText(execution ModuleExecution) string {
+	phases := make([]string, 0, 2)
+	if execution.ParsingDurationNS > 0 {
+		phases = append(phases, "parse "+formatPhaseDurationNS(execution.ParsingDurationNS))
+	}
+	if execution.NormalizationDurationNS > 0 {
+		phases = append(phases, "normalize "+formatPhaseDurationNS(execution.NormalizationDurationNS))
+	}
+	return strings.Join(phases, ", ")
+}
+
 func processExecutionsText(executions []ProcessExecution) string {
 	if len(executions) == 0 {
 		return "not recorded"
@@ -278,6 +318,27 @@ func processExecutionsText(executions []ProcessExecution) string {
 			label += "; parse " + execution.ParsingStatus
 		}
 		label += fmt.Sprintf("; %d ms", execution.DurationMS)
+		phases := make([]string, 0, 6)
+		if execution.ConfigurationValidationDurationNS > 0 {
+			phases = append(phases, "validate "+formatPhaseDurationNS(execution.ConfigurationValidationDurationNS))
+		}
+		for _, phase := range []struct {
+			name     string
+			duration int64
+		}{
+			{name: "tool lookup", duration: execution.ToolResolutionDurationMS},
+			{name: "prepare", duration: execution.PreparationDurationMS},
+			{name: "start", duration: execution.StartupDurationMS},
+			{name: "execute", duration: execution.ExecutionDurationMS},
+			{name: "collect output", duration: execution.OutputCollectionDurationMS},
+		} {
+			if phase.duration > 0 {
+				phases = append(phases, fmt.Sprintf("%s %d ms", phase.name, phase.duration))
+			}
+		}
+		if len(phases) > 0 {
+			label += "; phases " + strings.Join(phases, ", ")
+		}
 		if execution.TimedOut {
 			label += "; timeout"
 		} else if execution.Cancelled {
@@ -294,6 +355,21 @@ func processExecutionsText(executions []ProcessExecution) string {
 		items = append(items, label)
 	}
 	return strings.Join(items, "; ")
+}
+
+func formatPhaseDurationNS(nanoseconds int64) string {
+	switch {
+	case nanoseconds < 1_000:
+		return fmt.Sprintf("%d ns", nanoseconds)
+	case nanoseconds < 1_000_000 && nanoseconds%1_000 == 0:
+		return fmt.Sprintf("%d µs", nanoseconds/1_000)
+	case nanoseconds < 1_000_000:
+		return fmt.Sprintf("%.3f µs", float64(nanoseconds)/1_000)
+	case nanoseconds%1_000_000 == 0:
+		return fmt.Sprintf("%d ms", nanoseconds/1_000_000)
+	default:
+		return fmt.Sprintf("%.3f ms", float64(nanoseconds)/1_000_000)
+	}
 }
 
 func writeRelations(out *strings.Builder, relations []Relation) {
@@ -377,35 +453,48 @@ func writeEvidence(out *strings.Builder, evidence []Evidence) {
 		}
 		provenance := make([]string, 0, 8)
 		if item.CollectorID != "" {
-			provenance = append(provenance, "collector="+item.CollectorID)
+			provenance = append(provenance, evidenceProvenance("collector", item.CollectorID))
 		}
 		if item.SourceType != "" {
-			provenance = append(provenance, "source="+item.SourceType)
+			provenance = append(provenance, evidenceProvenance("source", item.SourceType))
 		}
 		if item.ObservationType != "" {
-			provenance = append(provenance, "observation="+item.ObservationType)
+			provenance = append(provenance, evidenceProvenance("observation", item.ObservationType))
 		}
 		if item.ObservedValue != "" {
-			provenance = append(provenance, "observed="+item.ObservedValue)
+			provenance = append(provenance, evidenceProvenance("observed", item.ObservedValue))
 		}
 		if item.Interpretation != "" {
-			provenance = append(provenance, "interpretation="+item.Interpretation)
+			provenance = append(provenance, evidenceProvenance("interpretation", item.Interpretation))
+		}
+		if item.UpstreamConfidence != "" {
+			provenance = append(provenance, evidenceProvenance("upstream_confidence", item.UpstreamConfidence))
 		}
 		if item.ConfidenceClass != "" {
-			provenance = append(provenance, "confidence="+string(item.ConfidenceClass))
+			provenance = append(provenance, evidenceProvenance("confidence", string(item.ConfidenceClass)))
 		}
 		if item.VerificationStatus != "" {
-			provenance = append(provenance, "verification="+string(item.VerificationStatus))
+			provenance = append(provenance, evidenceProvenance("verification", string(item.VerificationStatus)))
 		}
 		if item.ConfidenceRationale != "" {
-			provenance = append(provenance, "rationale="+item.ConfidenceRationale)
+			provenance = append(provenance, evidenceProvenance("rationale", item.ConfidenceRationale))
+		}
+		if item.Redaction.Applied && item.Redaction.Policy != "" {
+			provenance = append(provenance, evidenceProvenance("redaction", item.Redaction.Policy))
+		}
+		if item.Imported {
+			provenance = append(provenance, evidenceProvenance("imported_report", "true"))
 		}
 		if len(provenance) > 0 {
-			fmt.Fprintf(out, " — %s", escapeMarkdown(strings.Join(provenance, "; ")))
+			fmt.Fprintf(out, " — %s", strings.Join(provenance, "; "))
 		}
 		out.WriteString("\n")
 	}
 	out.WriteString("\n")
+}
+
+func evidenceProvenance(field, value string) string {
+	return escapeMarkdown(field) + "=" + escapeMarkdown(value)
 }
 
 func writeRoadmap(out *strings.Builder, items []RoadmapItem) {
@@ -546,4 +635,12 @@ func escapeMarkdown(value string) string {
 		}
 	}
 	return out.String()
+}
+
+func escapeMarkdownStrings(values []string) []string {
+	result := make([]string, len(values))
+	for index, value := range values {
+		result[index] = escapeMarkdown(value)
+	}
+	return result
 }

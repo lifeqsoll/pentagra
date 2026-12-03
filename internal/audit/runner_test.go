@@ -40,6 +40,12 @@ func TestRunnerMapsWebObservationsToEvidenceWithoutFindings(t *testing.T) {
 	if auditReport.Evidence[1].Content == "" || auditReport.GeneratedAt != collectedAt {
 		t.Fatalf("report did not preserve the observation and timestamp: %#v", auditReport)
 	}
+	restrictions := auditReport.Scope.Restrictions
+	if restrictions == nil || !restrictions.Passive || !restrictions.ActiveScanning || restrictions.MaxRate != 1 || restrictions.MaxConcurrency != 1 || restrictions.MaxHosts != 1 ||
+		len(restrictions.AllowedPorts) != 1 || restrictions.AllowedPorts[0] != 80 || len(restrictions.AllowedMethods) != 1 || restrictions.AllowedMethods[0] != "HEAD" ||
+		len(restrictions.AllowedCategories) != 1 || restrictions.AllowedCategories[0] != "http" {
+		t.Fatalf("audit report omitted authorized scope restrictions: %#v", restrictions)
+	}
 }
 
 func TestRunnerLocalProfileRequiresExplicitScopeBeforeCollection(t *testing.T) {

@@ -411,6 +411,21 @@ func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	if err := json.Unmarshal(exported, &decoded); err != nil {
 		t.Fatalf("export is not JSON: %v: %s", err, exported)
 	}
+	if decoded["schema_version"] != report.ReportSchemaVersion {
+		t.Fatalf("legacy report export schema_version = %#v, want %q", decoded["schema_version"], report.ReportSchemaVersion)
+	}
+	versions, ok := decoded["tool_versions"].(map[string]any)
+	if !ok || versions["penta"] != "unknown" {
+		t.Fatalf("legacy report export omitted explicit PENTAGRA version status: %#v", decoded["tool_versions"])
+	}
+	coverage, ok := decoded["coverage"].(map[string]any)
+	if !ok || coverage["state"] != string(report.CoverageUnknown) {
+		t.Fatalf("legacy report export implied complete coverage: %#v", decoded["coverage"])
+	}
+	limitations, ok := decoded["limitations"].([]any)
+	if !ok || len(limitations) == 0 {
+		t.Fatalf("legacy report export omitted coverage limitations: %#v", decoded["limitations"])
+	}
 	scopeData, ok := decoded["scope"].(map[string]any)
 	if !ok || !strings.Contains(string(exported), "example.org") {
 		t.Fatalf("export should preserve the supplied scope: %s", exported)
@@ -421,6 +436,95 @@ func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	}
 	if strings.Contains(strings.ToLower(string(exported)), "fabricated") || strings.Contains(strings.ToLower(string(exported)), "synthetic") {
 		t.Fatalf("export contains an invented result: %s", exported)
+	}
+	markdown, err := runCommand(t, "report", "--input", input, "--format", "markdown")
+	if err != nil {
+		t.Fatalf("legacy report Markdown export: %v", err)
+	}
+	for _, expected := range []string{"Report schema: " + report.ReportSchemaVersion, "Overall check coverage: **unknown**", "penta: unknown", "absence of findings does not establish that no issues exist"} {
+		if !strings.Contains(markdown, expected) {
+			t.Errorf("legacy Markdown export omitted %q: %s", expected, markdown)
+		}
+	}
+}
+
+func TestReportCommandSanitizesImportedEvidenceBeforeExport(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "untrusted-report.json")
+	contents := `{"generated_at":"2026-11-30T10:00:00Z","evidence":[{"id":"imported-evidence","kind":"http","source_tool":"fixture","collector_id":"fixture-importer","subject_id":"asset-1","source_type":"self_reported","observation_type":"server_header","observed_value":"Server: nginx; Set-Cookie: sid=fixture-import-session","interpretation":"The service claims nginx","confidence_class":"verified","verification_status":"verified","summary":"Authorization: Bearer fixture-import-token","content":"password=fixture-import-password","metadata":{"session_id":"fixture-import-session-id"}}]}`
+	if err := os.WriteFile(input, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	jsonOutput, err := runCommand(t, "report", "--input", input, "--format", "json")
+	if err != nil {
+		t.Fatalf("JSON report import/export: %v; output=%q", err, jsonOutput)
+	}
+	var exported report.Report
+	if err := json.Unmarshal([]byte(jsonOutput), &exported); err != nil {
+		t.Fatalf("decode sanitized JSON report: %v; output=%s", err, jsonOutput)
+	}
+	if len(exported.Evidence) != 1 {
+		t.Fatalf("exported evidence count = %d, want 1", len(exported.Evidence))
+	}
+	evidence := exported.Evidence[0]
+	if !evidence.Redaction.Applied || evidence.Redaction.Policy != report.EvidenceRedactionPolicyV1 {
+		t.Fatalf("imported evidence redaction metadata = %#v", evidence.Redaction)
+	}
+	if evidence.ConfidenceClass != report.ConfidenceSelfReported || evidence.VerificationStatus != report.VerificationUnverified {
+		t.Fatalf("imported evidence trusted upstream confidence labels: class=%q status=%q", evidence.ConfidenceClass, evidence.VerificationStatus)
+	}
+	if evidence.Content == "" || evidence.SHA256 != fmt.Sprintf("%x", sha256.Sum256([]byte(evidence.Content))) {
+		t.Fatalf("imported evidence digest does not match sanitized content: content=%q digest=%q", evidence.Content, evidence.SHA256)
+	}
+	for _, secret := range []string{
+		"fixture-import-session", "fixture-import-token", "fixture-import-password", "fixture-import-session-id",
+	} {
+		if strings.Contains(jsonOutput, secret) {
+			t.Errorf("sanitized JSON report leaked %q: %s", secret, jsonOutput)
+		}
+	}
+
+	markdownOutput, err := runCommand(t, "report", "--input", input, "--format", "markdown")
+	if err != nil {
+		t.Fatalf("Markdown report import/export: %v; output=%q", err, markdownOutput)
+	}
+	for _, secret := range []string{
+		"fixture-import-session", "fixture-import-token", "fixture-import-password", "fixture-import-session-id",
+	} {
+		if strings.Contains(markdownOutput, secret) {
+			t.Errorf("sanitized Markdown report leaked %q: %s", secret, markdownOutput)
+		}
+	}
+	if !strings.Contains(markdownOutput, `credential\-redaction\-v1`) || !strings.Contains(markdownOutput, `self\-reported`) || !strings.Contains(markdownOutput, `imported\_report=true`) {
+		t.Fatalf("Markdown export omitted evidence redaction/confidence provenance: %s", markdownOutput)
+	}
+}
+
+func TestReportCommandDoesNotTrustImportedVerificationProvenance(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "untrusted-verification-report.json")
+	contents := `{"generated_at":"2026-12-03T10:00:00Z","evidence":[{"id":"imported-verification","kind":"protocol_probe","source_tool":"external","collector_id":"penta-redis-probe","subject_id":"service-1","source_type":"verification","observation_type":"redis_ping_result","observed_value":"PONG","interpretation":"Redis returned PONG to PING","confidence_class":"verified","verification_status":"verified"}]}`
+	if err := os.WriteFile(input, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "report", "--input", input, "--format", "json")
+	if err != nil {
+		t.Fatalf("import/export report: %v; output=%s", err, output)
+	}
+	var decoded struct {
+		Evidence []map[string]any `json:"evidence"`
+	}
+	if err := json.Unmarshal([]byte(output), &decoded); err != nil {
+		t.Fatalf("decode exported report: %v", err)
+	}
+	if len(decoded.Evidence) != 1 {
+		t.Fatalf("evidence count = %d, want 1", len(decoded.Evidence))
+	}
+	evidence := decoded.Evidence[0]
+	if evidence["imported"] != true {
+		t.Fatalf("imported evidence lacks its untrusted-source marker: %#v", evidence)
+	}
+	if evidence["confidence_class"] == string(report.ConfidenceVerified) || evidence["verification_status"] == string(report.VerificationVerified) {
+		t.Fatalf("imported caller-supplied verifier provenance was treated as verified: %#v", evidence)
 	}
 }
 
@@ -1134,6 +1238,39 @@ func TestOrchestratedScanPersistsAndResumeRetriesIncompleteTaskIdempotently(t *t
 	if err != nil || savedAfterRepeat.Reproducibility.AttemptNumber != 3 {
 		t.Fatalf("repeated completed resume did not persist attempt number: %#v, %v", savedAfterRepeat.Reproducibility, err)
 	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacyDB, err := sql.Open("sqlite", filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatalf("open synthetic schema fixture: %v", err)
+	}
+	legacyDB.SetMaxOpenConns(1)
+	if _, err := legacyDB.ExecContext(context.Background(), `UPDATE scan_attempts SET schema_version='1' WHERE scan_id=? AND attempt_number=3`, initial.ID); err != nil {
+		_ = legacyDB.Close()
+		t.Fatalf("mark prior attempt with an incompatible report schema: %v", err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatalf("close synthetic schema fixture: %v", err)
+	}
+	resumeAfterSchemaChange := newResumeCommandWithDependencies(deps)
+	var schemaChangeOutput bytes.Buffer
+	resumeAfterSchemaChange.SetOut(&schemaChangeOutput)
+	resumeAfterSchemaChange.SetErr(&schemaChangeOutput)
+	resumeAfterSchemaChange.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resumeAfterSchemaChange.Execute(); err != nil {
+		t.Fatalf("resume after report-schema change: %v; output=%s", err, schemaChangeOutput.String())
+	}
+	var afterSchemaChange report.Report
+	if err := json.Unmarshal(schemaChangeOutput.Bytes(), &afterSchemaChange); err != nil {
+		t.Fatalf("decode report after schema change: %v; output=%s", err, schemaChangeOutput.String())
+	}
+	if calls.Load() != 3 || afterSchemaChange.Reproducibility.AttemptNumber != 4 {
+		t.Fatalf("incompatible checkpoint was reused: calls=%d attempt=%d", calls.Load(), afterSchemaChange.Reproducibility.AttemptNumber)
+	}
+	if !strings.Contains(strings.Join(afterSchemaChange.Warnings, "\n"), "report schema changed") {
+		t.Fatalf("schema incompatibility warning missing: %#v", afterSchemaChange.Warnings)
+	}
 }
 
 func TestBuildScanReportDoesNotSubstituteProfileForMissingEngagement(t *testing.T) {
@@ -1161,11 +1298,14 @@ func TestBuildScanReportPreservesExternalProcessMetadata(t *testing.T) {
 	process := report.ProcessExecution{ToolID: "nmap", ToolName: "Nmap", ToolVersion: "7.95", Status: report.ExecutionCompleted, ProcessStartedAt: &started, OutputAvailable: true, ParsingStatus: "valid"}
 	plan := scanner.Plan{EngagementID: "eng-lab", ScopeReference: "sha256:" + strings.Repeat("b", 64), Tasks: []scanner.Task{{ID: "task-process", ModuleID: "network-service-audit"}, {ID: "task-unused", ModuleID: "http-analysis"}}}
 	result := buildScanReport("scan-process-metadata", "linux-vps", plan, map[string]scanner.TaskResult{
-		"task-process": {TaskID: "task-process", ModuleID: "network-service-audit", ModuleVersion: "0.1.0", Status: report.ExecutionCompleted, StartedAt: started, CompletedAt: completed, ProcessExecutions: []report.ProcessExecution{process}},
+		"task-process": {TaskID: "task-process", ModuleID: "network-service-audit", ModuleVersion: "0.1.0", Status: report.ExecutionCompleted, StartedAt: started, CompletedAt: completed, ParsingDuration: 125 * time.Microsecond, NormalizationDuration: 250 * time.Microsecond, ProcessExecutions: []report.ProcessExecution{process}},
 		"task-unused":  {TaskID: "task-unused", ModuleID: "http-analysis", ModuleVersion: "0.1.0", Status: report.ExecutionSkippedMissingTool, Reason: "required tool is not installed", ProcessExecutions: []report.ProcessExecution{{ToolID: "httpx", ToolName: "httpx", ToolVersion: "unknown", VersionDetectionStatus: report.VersionDetectionUnknown, Availability: report.ToolAvailabilityUnavailable, UsageStatus: report.ToolUsageNotUsed, Status: report.ExecutionSkippedMissingTool, TerminationReason: "tool is not installed according to Tool Manager"}}},
 	})
 	if len(result.ModuleExecutions) != 2 || len(result.ModuleExecutions[0].Processes) != 1 || result.ModuleExecutions[0].Processes[0].ToolVersion != "7.95" {
 		t.Fatalf("scan report lost process metadata: %#v", result.ModuleExecutions)
+	}
+	if result.ModuleExecutions[0].ParsingDurationNS != 125_000 || result.ModuleExecutions[0].NormalizationDurationNS != 250_000 {
+		t.Fatalf("scan report lost parser/normalizer timing: %#v", result.ModuleExecutions[0])
 	}
 	if err := report.WriteJSON(&bytes.Buffer{}, result); err != nil {
 		t.Fatalf("process metadata made report invalid: %v", err)
@@ -1237,6 +1377,61 @@ func TestReportIncludesOnlyActuallyUsedToolVersions(t *testing.T) {
 	}
 	if err := report.WriteJSON(&bytes.Buffer{}, result); err != nil {
 		t.Fatalf("WriteJSON() rejected tool/version snapshot: %v", err)
+	}
+}
+
+func TestResumeRejectsCheckpointWithoutAttemptMetadata(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := writePassiveScope(t, []string{"127.0.0.1"})
+	deps := scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		return map[string]scanner.Adapter{"dns-inventory": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		})}, nil
+	}}
+	scan := newScanCommandWithDependencies(deps)
+	var scanOutput bytes.Buffer
+	scan.SetOut(&scanOutput)
+	scan.SetErr(&scanOutput)
+	scan.SetArgs([]string{"--profile", "dns-server", "--target", "127.0.0.1", "--modules", "dns-inventory", "--preset", "passive", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := scan.Execute(); err != nil {
+		t.Fatalf("scan: %v; output=%s", err, scanOutput.String())
+	}
+	var initial report.Report
+	if err := json.Unmarshal(scanOutput.Bytes(), &initial); err != nil || initial.ID == "" {
+		t.Fatalf("decode initial report: id=%q error=%v output=%s", initial.ID, err, scanOutput.String())
+	}
+	databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	fixtureDB, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("sql.Open(): %v", err)
+	}
+	if _, err := fixtureDB.ExecContext(context.Background(), `DELETE FROM scan_attempts WHERE scan_id=?`, initial.ID); err != nil {
+		t.Fatalf("remove attempt metadata from synthetic corrupt checkpoint: %v", err)
+	}
+	var remainingAttempts int
+	if err := fixtureDB.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM scan_attempts WHERE scan_id=?`, initial.ID).Scan(&remainingAttempts); err != nil || remainingAttempts != 0 {
+		t.Fatalf("synthetic checkpoint still has %d attempt records: %v", remainingAttempts, err)
+	}
+	if err := fixtureDB.Close(); err != nil {
+		t.Fatalf("close synthetic database fixture: %v", err)
+	}
+	resume := newResumeCommandWithDependencies(deps)
+	var resumeOutput bytes.Buffer
+	resume.SetOut(&resumeOutput)
+	resume.SetErr(&resumeOutput)
+	resume.SetArgs([]string{initial.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	var executeErr error
+	var panicValue any
+	func() {
+		defer func() { panicValue = recover() }()
+		executeErr = resume.Execute()
+	}()
+	if panicValue != nil {
+		t.Fatalf("resume panicked on checkpoint without attempt metadata: %v", panicValue)
+	}
+	if executeErr == nil || !strings.Contains(executeErr.Error(), "attempt metadata") {
+		t.Fatalf("resume error = %v, want a controlled missing-attempt-metadata error; output=%s", executeErr, resumeOutput.String())
 	}
 }
 

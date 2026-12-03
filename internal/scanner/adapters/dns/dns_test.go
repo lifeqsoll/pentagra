@@ -3,6 +3,8 @@ package dns
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +65,83 @@ func TestDNSAdaptersPropagatePerToolMissingStatus(t *testing.T) {
 	}
 }
 
+func TestDNSAdaptersMeasureProcessOutputParsingAndNormalization(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("shell helper fixture is Unix-specific")
+	}
+	for _, test := range []struct {
+		name, module, method, tool, output string
+		adapter                            func(*scanner.ProcessRunner) scanner.Adapter
+	}{
+		{name: "dnsx", module: "dns-inventory", method: "DNS_QUERY", tool: "dnsx", output: dnsxFixture, adapter: func(runner *scanner.ProcessRunner) scanner.Adapter { return DNSXAdapter{Runner: runner} }},
+		{name: "subfinder", module: "passive-subdomain-discovery", method: "SUBDOMAIN_DISCOVERY", tool: "subfinder", output: `{"host":"api.example.org","source":"fixture"}`, adapter: func(runner *scanner.ProcessRunner) scanner.Adapter { return SubfinderAdapter{Runner: runner} }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			binary := filepath.Join(workspace, test.tool+"-fixture")
+			script := "#!/bin/sh\nprintf '%s\\n' '" + test.output + "'\n"
+			if err := os.WriteFile(binary, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			resolver := dnsInstalledToolResolver{id: test.tool, path: binary}
+			runner := &scanner.ProcessRunner{Tools: resolver, Workspace: workspace}
+			task := scanner.Task{
+				ModuleID: test.module, Target: target.Target{Kind: target.KindDomain, Host: "example.org"},
+				Action: scope.ActionPassive, Category: "dns", Method: test.method,
+				Rate: 5, Concurrency: 1, HostsRequested: 1, MaxDiscoveredHosts: 7, Timeout: time.Second, AuthorizedScope: dnsScope(),
+			}
+			result := test.adapter(runner).Run(context.Background(), task)
+			if result.Status != report.ExecutionCompleted || result.ParsingDuration <= 0 || result.NormalizationDuration <= 0 {
+				t.Fatalf("%s output phase outcome = status %s, parse %s, normalize %s, reason %q", test.tool, result.Status, result.ParsingDuration, result.NormalizationDuration, result.Reason)
+			}
+		})
+	}
+}
+
+func TestDNSAdaptersDenyOutOfScopeTargetBeforeToolResolution(t *testing.T) {
+	for _, adapterCase := range []struct {
+		name, module, method string
+		adapter              func(*scanner.ProcessRunner) scanner.Adapter
+	}{
+		{name: "dnsx", module: "dns-inventory", method: "DNS_QUERY", adapter: func(runner *scanner.ProcessRunner) scanner.Adapter { return DNSXAdapter{Runner: runner} }},
+		{name: "subfinder", module: "passive-subdomain-discovery", method: "SUBDOMAIN_DISCOVERY", adapter: func(runner *scanner.ProcessRunner) scanner.Adapter { return SubfinderAdapter{Runner: runner} }},
+	} {
+		t.Run(adapterCase.name, func(t *testing.T) {
+			resolver := &countingToolStatusResolver{}
+			runner := &scanner.ProcessRunner{Tools: resolver, Workspace: t.TempDir()}
+			task := scanner.Task{
+				ModuleID: adapterCase.module, Target: target.Target{Kind: target.KindDomain, Host: "outside.example.test"},
+				Action: scope.ActionPassive, Category: "dns", Method: adapterCase.method,
+				Rate: 5, Concurrency: 1, HostsRequested: 1, MaxDiscoveredHosts: 7, AuthorizedScope: dnsScope(),
+			}
+			result := adapterCase.adapter(runner).Run(context.Background(), task)
+			if result.Status != report.ExecutionDeniedScope || resolver.calls != 0 {
+				t.Fatalf("out-of-scope DNS target reached Tool Manager: status=%s calls=%d reason=%q", result.Status, resolver.calls, result.Reason)
+			}
+		})
+	}
+}
+
+type countingToolStatusResolver struct{ calls int }
+
+func (resolver *countingToolStatusResolver) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
+	resolver.calls++
+	if len(ids) != 1 {
+		return nil, fmt.Errorf("unexpected Tool Manager IDs: %v", ids)
+	}
+	return []tools.ToolStatus{{ToolID: ids[0], Status: tools.StatusMissing}}, nil
+}
+
 type missingToolResolver struct{ id string }
+
+type dnsInstalledToolResolver struct{ id, path string }
+
+func (resolver dnsInstalledToolResolver) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
+	if len(ids) != 1 || ids[0] != resolver.id {
+		return nil, fmt.Errorf("unexpected Tool Manager IDs: %v", ids)
+	}
+	return []tools.ToolStatus{{ToolID: resolver.id, Status: tools.StatusInstalled, Version: "fixture-1", Path: resolver.path}}, nil
+}
 
 func (resolver missingToolResolver) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
 	if len(ids) != 1 || ids[0] != resolver.id {

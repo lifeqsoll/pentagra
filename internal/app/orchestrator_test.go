@@ -55,6 +55,32 @@ func TestBuildScanReportPreservesTypedTaskFailure(t *testing.T) {
 	}
 }
 
+func TestBuildScanReportIncludesAuthorizedScopeRestrictions(t *testing.T) {
+	restrictions := &report.ScopeRestrictions{
+		Passive: true, ActiveScanning: true, AuthenticatedAudit: false,
+		Exploitation: false, DoS: false, CredentialAttacks: false,
+		MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
+		AllowedPorts: []int{80, 443}, AllowedMethods: []string{"GET", "HEAD"},
+		AllowedCategories: []string{"http", "tls"},
+		TimeWindows:       []report.ScopeTimeWindow{{Start: "09:00", End: "17:00"}},
+	}
+	result := buildScanReport("scope-policy-scan", "web", scanner.Plan{
+		EngagementName: "local fixture", ScopeRestrictions: restrictions,
+	}, map[string]scanner.TaskResult{})
+	if result.Scope.Restrictions == nil {
+		t.Fatal("scan report omitted the authorized scope restrictions")
+	}
+	got := result.Scope.Restrictions
+	if !got.Passive || !got.ActiveScanning || got.AuthenticatedAudit || got.Exploitation || got.DoS || got.CredentialAttacks ||
+		got.MaxRate != 4 || got.MaxConcurrency != 2 || got.MaxHosts != 8 ||
+		len(got.AllowedPorts) != 2 || got.AllowedPorts[0] != 80 || got.AllowedPorts[1] != 443 ||
+		len(got.AllowedMethods) != 2 || got.AllowedMethods[0] != "GET" || got.AllowedMethods[1] != "HEAD" ||
+		len(got.AllowedCategories) != 2 || got.AllowedCategories[0] != "http" || got.AllowedCategories[1] != "tls" ||
+		len(got.TimeWindows) != 1 || got.TimeWindows[0] != (report.ScopeTimeWindow{Start: "09:00", End: "17:00"}) {
+		t.Fatalf("scan report scope restrictions = %#v", got)
+	}
+}
+
 func TestBuildScanReportMergesSemanticDuplicateFindingsAndRelations(t *testing.T) {
 	plan := scanner.Plan{Tasks: []scanner.Task{
 		{ID: "task-a", ModuleID: "http-analysis"},
@@ -126,11 +152,12 @@ func TestLocalFinalizationContextIsBoundedAfterCancellation(t *testing.T) {
 }
 
 type scanPersistenceProbe struct {
-	reportErr    error
-	statusErr    error
-	reportCalls  int
-	statusCalls  int
-	writeContext bool
+	reportErr     error
+	statusErr     error
+	reportCalls   int
+	statusCalls   int
+	writeContext  bool
+	statusSummary []byte
 }
 
 func (probe *scanPersistenceProbe) UpsertTask(context.Context, string, storage.TaskRecord) error {
@@ -148,8 +175,9 @@ func (probe *scanPersistenceProbe) PersistScanReport(ctx context.Context, _, _ s
 	return probe.reportErr
 }
 
-func (probe *scanPersistenceProbe) UpdateScanStatus(ctx context.Context, _, _ string, _ time.Time, _ []byte) error {
+func (probe *scanPersistenceProbe) UpdateScanStatus(ctx context.Context, _, _ string, _ time.Time, summary []byte) error {
 	probe.statusCalls++
+	probe.statusSummary = append([]byte(nil), summary...)
 	_, hasDeadline := ctx.Deadline()
 	probe.writeContext = probe.writeContext || hasDeadline && ctx.Err() == nil
 	return probe.statusErr
@@ -163,12 +191,16 @@ func TestFinalizationAttemptsBothWritesAfterFailureAndCanRepeat(t *testing.T) {
 	store := &scanPersistenceProbe{reportErr: reportFailure, statusErr: statusFailure}
 	budget := newScanFinalizationBudget(parent)
 	defer budget.Close()
-	err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", []byte(`{"status":"partial"}`), report.Report{})
+	err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", scanSummary{Status: "partial"}, 0, time.Now(), report.Report{})
 	if !errors.Is(err, reportFailure) || !errors.Is(err, statusFailure) || store.reportCalls != 1 || store.statusCalls != 1 || !store.writeContext {
 		t.Fatalf("finalization skipped a write or lost its bounded context: err=%v probe=%#v", err, store)
 	}
+	var summary scanSummary
+	if err := json.Unmarshal(store.statusSummary, &summary); err != nil || summary.PersistenceDurationNS == nil || *summary.PersistenceDurationNS <= 0 || summary.FinalizationDurationNS == nil || *summary.FinalizationDurationNS <= 0 {
+		t.Fatalf("finalization did not persist measured phase durations: summary=%s err=%v", store.statusSummary, err)
+	}
 	store.reportErr, store.statusErr = nil, nil
-	if err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", []byte(`{"status":"partial"}`), report.Report{}); err != nil {
+	if err := finalizeScanReport(budget, store, "scan-fixture", "eng-fixture", "partial", scanSummary{Status: "partial"}, 0, time.Now(), report.Report{}); err != nil {
 		t.Fatalf("repeat finalization: %v", err)
 	}
 	if store.reportCalls != 2 || store.statusCalls != 2 {

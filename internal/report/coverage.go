@@ -122,16 +122,34 @@ func SummarizeCoverage(checks []CheckResult) CoverageSummary {
 	return summary
 }
 
+// AggregateCoverage derives one report-level summary. It returns an explicit
+// unknown state when legacy or current executions declare no check plan.
 func AggregateCoverage(executions []ModuleExecution) *CoverageSummary {
 	var checks []CheckResult
 	for _, execution := range executions {
 		checks = append(checks, execution.Checks...)
 	}
 	if len(checks) == 0 {
-		return nil
+		unknown := SummarizeCoverage(nil)
+		return &unknown
 	}
 	summary := SummarizeCoverage(checks)
 	return &summary
+}
+
+// CoverageLimitation describes the limits implied by the canonical coverage
+// state without turning an absence of findings into a security conclusion.
+func CoverageLimitation(state CoverageState) string {
+	switch state {
+	case CoverageFull:
+		return "Full coverage applies only to checks declared in this report and does not establish system-wide security."
+	case CoveragePartial:
+		return "Coverage is partial; absence of findings does not establish that no issues exist."
+	case CoverageNone:
+		return "No required checks completed; absence of findings does not establish that no issues exist."
+	default:
+		return "Per-check coverage is unknown; absence of findings does not establish that no issues exist."
+	}
 }
 
 func validCheckStatus(status CheckStatus) bool {

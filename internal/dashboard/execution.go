@@ -10,8 +10,12 @@ import (
 )
 
 type scanExecutionResponse struct {
+	SchemaVersion    string                   `json:"schema_version"`
+	ToolVersions     map[string]string        `json:"tool_versions"`
 	ExecutionStatus  report.ExecutionStatus   `json:"execution_status,omitempty"`
 	Coverage         *report.CoverageSummary  `json:"coverage,omitempty"`
+	Limitations      []string                 `json:"limitations,omitempty"`
+	Scope            report.AuditScope        `json:"scope"`
 	Warnings         []string                 `json:"warnings,omitempty"`
 	ModuleExecutions []report.ModuleExecution `json:"module_executions"`
 	Attempts         []storage.ScanAttempt    `json:"attempts"`
@@ -37,8 +41,12 @@ func (server *Server) handleScanExecution(response http.ResponseWriter, request 
 		return
 	}
 	writeJSON(response, http.StatusOK, scanExecutionResponse{
+		SchemaVersion:    saved.SchemaVersion,
+		ToolVersions:     saved.ToolVersions,
 		ExecutionStatus:  saved.ExecutionStatus,
 		Coverage:         saved.Coverage,
+		Limitations:      saved.Limitations,
+		Scope:            saved.Scope,
 		Warnings:         saved.Warnings,
 		ModuleExecutions: saved.ModuleExecutions,
 		Attempts:         attempts,

@@ -2,6 +2,7 @@ package app
 
 import (
 	"testing"
+	"time"
 
 	"penta/internal/report"
 	"penta/internal/scanner"
@@ -36,6 +37,19 @@ func TestMergeTaskResultsRetainsUniquePriorObservationsAndLatestOutcome(t *testi
 	}
 	if len(got.Findings) != 1 || len(got.Findings[0].EvidenceIDs) != 2 || len(got.Relations) != 1 || len(got.Relations[0].EvidenceIDs) != 2 {
 		t.Fatalf("finding or relation evidence links were not merged: findings=%#v relations=%#v", got.Findings, got.Relations)
+	}
+}
+
+func TestMergeTaskResultsRetainsTimingWhenReusingPriorProcessOutcome(t *testing.T) {
+	previous := scanner.TaskResult{
+		TaskID: "task-process", ModuleID: "nmap", Status: report.ExecutionPartial,
+		ParsingDuration: 125 * time.Microsecond, NormalizationDuration: 250 * time.Microsecond,
+		ProcessExecutions: []report.ProcessExecution{{ToolID: "nmap", Status: report.ExecutionPartial, TerminationReason: "partial result"}},
+	}
+	current := scanner.TaskResult{TaskID: "task-process", ModuleID: "nmap", Status: report.ExecutionCompleted}
+	got := mergeTaskResults(previous, current)
+	if len(got.ProcessExecutions) != 1 || got.ParsingDuration != previous.ParsingDuration || got.NormalizationDuration != previous.NormalizationDuration {
+		t.Fatalf("reused process outcome lost its phase timings: %#v", got)
 	}
 }
 

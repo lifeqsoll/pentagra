@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -191,11 +193,67 @@ func TestManagedCommandRunnerResolvesCatalogIDBeforeExecution(t *testing.T) {
 	}
 }
 
+func TestAdapterRecordsManagedLocalCommandProcessOutcome(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("shell helper fixture is Unix-specific")
+	}
+	for _, test := range []struct {
+		name          string
+		toolStatus    tools.Status
+		wantStatus    report.ExecutionStatus
+		wantAvailable bool
+	}{
+		{name: "completed", toolStatus: tools.StatusInstalled, wantStatus: report.ExecutionCompleted, wantAvailable: true},
+		{name: "missing tool", toolStatus: tools.StatusMissing, wantStatus: report.ExecutionSkippedMissingTool},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			workspace := t.TempDir()
+			binary := filepath.Join(workspace, "systemctl-fixture")
+			if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n' 'systemd fixture 252'\n"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			status := tools.ToolStatus{ToolID: "systemctl", Status: test.toolStatus, Version: "252"}
+			if test.toolStatus == tools.StatusInstalled {
+				status.Path = binary
+			}
+			resolver := &commandToolResolver{statuses: []tools.ToolStatus{status}}
+			runner := &scanner.ProcessRunner{Tools: resolver, Workspace: workspace}
+			collector := managedCommandCollector{commands: ManagedCommandRunner{Runner: runner}}
+			result := (Adapter{Collector: collector}).Run(context.Background(), localTask("linux-inventory"))
+			if len(result.ProcessExecutions) != 1 {
+				t.Fatalf("local task process outcomes = %#v, want one safe process record", result.ProcessExecutions)
+			}
+			process := result.ProcessExecutions[0]
+			if process.ToolID != "systemctl" || process.Status != test.wantStatus || process.OutputAvailable != test.wantAvailable {
+				t.Fatalf("local process outcome = %#v", process)
+			}
+			encoded, err := json.Marshal(process)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(encoded), binary) || strings.Contains(string(encoded), "--version") || strings.Contains(string(encoded), "systemd fixture") {
+				t.Fatalf("local process record exposed executable arguments or output: %s", encoded)
+			}
+		})
+	}
+}
+
 type snapshotCollector struct {
 	snapshot audit.LocalSnapshot
 	err      error
 	moduleID string
 	calls    int
+}
+
+type managedCommandCollector struct{ commands audit.LocalCommandRunner }
+
+func (collector managedCommandCollector) CollectModule(ctx context.Context, moduleID string) (audit.LocalSnapshot, error) {
+	_, err := collector.commands.Run(ctx, "systemctl", []string{"--version"})
+	status := "completed"
+	if err != nil {
+		status = "skipped"
+	}
+	return audit.LocalSnapshot{Sources: []audit.LocalSourceStatus{{Source: "systemd", Status: status}}}, nil
 }
 
 func (collector *snapshotCollector) CollectModule(_ context.Context, moduleID string) (audit.LocalSnapshot, error) {

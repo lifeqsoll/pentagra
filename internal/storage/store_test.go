@@ -189,6 +189,18 @@ func TestMigration7FailureRollsBackIdentitySchema(t *testing.T) {
 	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 6 {
 		t.Fatalf("failed migration recorded schema version=%d err=%v, want 6", version, err)
 	}
+	if err := applyMigrations(db, schemaMigrations); err != nil {
+		t.Fatalf("retry valid migration after rollback: %v", err)
+	}
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
+		t.Fatalf("recovered migration schema version=%d err=%v, want 7", version, err)
+	}
+	for _, table := range []string{"finding_identities", "finding_history"} {
+		var count int
+		if err := db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
+			t.Fatalf("successful retry did not create table %q: count=%d err=%v", table, count, err)
+		}
+	}
 }
 
 func TestOpenCreatesPrivateDatabase(t *testing.T) {

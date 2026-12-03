@@ -57,8 +57,13 @@ func (adapter DNSXAdapter) Run(ctx context.Context, task scanner.Task) scanner.M
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "DNS target is outside the authorized scope"}
 	}
 	process := adapter.Runner.Run(ctx, "dnsx", args, scanner.ProcessLimits{Timeout: task.Timeout, Stdin: []byte(task.Target.Host + "\n")})
+	parseStarted := time.Now()
 	records, parseErr := ParseDNSXJSONL(process.Stdout)
+	parsingDuration := time.Since(parseStarted)
+	normalizationStarted := time.Now()
 	result := NormalizeDNSX(task, records)
+	result.ParsingDuration = parsingDuration
+	result.NormalizationDuration = time.Since(normalizationStarted)
 	result = mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
 	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
 	return result
@@ -79,8 +84,13 @@ func (adapter SubfinderAdapter) Run(ctx context.Context, task scanner.Task) scan
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
 	}
 	process := adapter.Runner.Run(ctx, "subfinder", args, scanner.ProcessLimits{Timeout: task.Timeout})
+	parseStarted := time.Now()
 	records, parseErr := ParseSubfinderJSONL(process.Stdout)
+	parsingDuration := time.Since(parseStarted)
+	normalizationStarted := time.Now()
 	result := NormalizeSubdomains(task, records)
+	result.ParsingDuration = parsingDuration
+	result.NormalizationDuration = time.Since(normalizationStarted)
 	result = mergeProcessOutcome(result, process.Status, process.Reason, parseErr)
 	result.ProcessExecutions = append(result.ProcessExecutions, process.ReportExecution(scanner.ProcessParseStatus(parseErr, len(records))))
 	return result

@@ -37,6 +37,26 @@ func TestUnavailableMenuActionExplainsPhase(t *testing.T) {
 	}
 }
 
+func TestHomeModelEscapesAndRedactsDynamicTerminalText(t *testing.T) {
+	model := NewHomeModel()
+	model.screen = screenConsent
+	model.targetInput = "fixture.example\x1b[2J"
+	model.scopeInput = "/tmp/scope-token=fixture-tui-secret.yaml"
+	model.status = "request failed: \x1b]0;fixture-title\x07 password=fixture-tui-secret"
+	view := model.View().Content
+	for _, control := range []string{"\x1b[2J", "\x1b]0;fixture-title", "\x07"} {
+		if strings.Contains(view, control) {
+			t.Fatalf("TUI rendered injected terminal control %q: %q", control, view)
+		}
+	}
+	if strings.Contains(view, "fixture-tui-secret") {
+		t.Fatalf("TUI rendered a secret from dynamic text: %q", view)
+	}
+	if !strings.Contains(view, `\u001B[2J`) || !strings.Contains(view, `\u001B]0;fixture-title\u0007`) || !strings.Contains(view, "[REDACTED]") {
+		t.Fatalf("TUI did not visibly escape controls and redact secrets: %q", view)
+	}
+}
+
 func TestDetectTUIRequiresAuthorizationConfirmation(t *testing.T) {
 	calls := 0
 	saves := 0
