@@ -1,6 +1,6 @@
 import Graph from "graphology";
 import Sigma from "sigma";
-import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatProcessOutcome } from "./execution-details.mjs";
+import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatLimitations, formatModulePhaseOutcome, formatProcessOutcome, formatReportSchemaVersion, formatScopeSummary, formatToolVersions } from "./execution-details.mjs";
 import { resetGraphView } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
@@ -291,7 +291,24 @@ async function loadScans() {
         try {
           const details = await api(`/api/scans/${encodeURIComponent(scan.id)}/execution`); panel.replaceChildren();
           addText(panel, "p", `Execution outcome: ${details.execution_status || "unknown"}`, "muted");
+          addText(panel, "p", formatReportSchemaVersion(details.schema_version), "muted");
+          const toolVersions = formatToolVersions(details.tool_versions);
+          if (toolVersions.length) {
+            addText(panel, "h4", "Tool versions", "eyebrow");
+            const versionList = document.createElement("ul");
+            for (const version of toolVersions) addText(versionList, "li", version);
+            panel.append(versionList);
+          }
+          addText(panel, "h4", "Authorized scope", "eyebrow");
+          addText(panel, "p", formatScopeSummary(details.scope), "muted");
           addText(panel, "p", formatCoverageSummary(details.coverage), "muted");
+          const limitations = formatLimitations(details.limitations);
+          if (limitations.length) {
+            addText(panel, "h4", "Limitations", "eyebrow");
+            const limitationList = document.createElement("ul");
+            for (const limitation of limitations) addText(limitationList, "li", limitation);
+            panel.append(limitationList);
+          }
           if (details.warnings?.length) {
             addText(panel, "h4", "Warnings", "eyebrow");
             const warnings = document.createElement("ul");
@@ -310,6 +327,8 @@ async function loadScans() {
             const summary = addText(section, "summary", `${module.module_id} · ${module.status}${module.reason ? ` · ${module.reason}` : ""}`);
             if (module.coverage) summary.textContent += ` · ${module.coverage.state} coverage`;
             if (module.failure) addText(section, "p", formatExecutionFailure(module.failure), "muted");
+            const phases = formatModulePhaseOutcome(module);
+            if (phases) addText(section, "p", phases, "muted");
             if (module.processes?.length) {
               addText(section, "h4", "Processes", "eyebrow");
               const processes = document.createElement("ul");

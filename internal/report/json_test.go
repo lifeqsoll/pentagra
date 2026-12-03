@@ -40,6 +40,86 @@ func TestJSONRoundTripsStructuredReport(t *testing.T) {
 	}
 }
 
+func TestCanonicalJSONIncludesReportSchemaVersionAndUnknownAppVersion(t *testing.T) {
+	input := Report{GeneratedAt: testTime()}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	var schemaVersion string
+	if err := json.Unmarshal(decoded["schema_version"], &schemaVersion); err != nil || schemaVersion != ReportSchemaVersion {
+		t.Fatalf("schema_version = %q, decode error = %v; want %q", schemaVersion, err, ReportSchemaVersion)
+	}
+	var versions map[string]string
+	if err := json.Unmarshal(decoded["tool_versions"], &versions); err != nil || versions["penta"] != "unknown" {
+		t.Fatalf("unknown PENTAGRA version snapshot = %#v, decode error = %v", versions, err)
+	}
+}
+
+func TestCanonicalReportCarriesSection24Fields(t *testing.T) {
+	input := sampleReport()
+	started := testTime()
+	finished := started.Add(2 * time.Second)
+	input.ExecutionStatus = ExecutionPartial
+	input.Scope.Restrictions = &ScopeRestrictions{Passive: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD"}, AllowedCategories: []string{"http"}}
+	input.Reproducibility = Reproducibility{
+		EngagementID: "eng-section24", AttemptNumber: 2, ScopeReference: "sha256:fixture-scope",
+		ProfileReference: "web-application", ConfigurationDigest: strings.Repeat("a", 64),
+		ExecutionStartedAt: &started, ExecutionCompletedAt: &finished,
+	}
+	input.Warnings = []string{"One optional module was not selected."}
+	input.Limitations = []string{"Only the synthetic loopback fixture was assessed."}
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-http", ModuleID: "http-analysis", ModuleVersion: "0.1.0", ToolID: "httpx",
+		Status: ExecutionPartial, Reason: "one required check timed out",
+		Failure:   &ExecutionFailure{Code: ErrorDeadlineExceeded, Component: "http-analysis", Message: "check deadline elapsed", Retryable: true},
+		StartedAt: started, CompletedAt: finished,
+		Checks: []CheckResult{
+			{ID: "http-root", Name: "HEAD /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{"evidence-1"}},
+			{ID: "http-health", Name: "HEAD /health", ModuleID: "http-analysis", Required: true, Status: CheckTimedOut, ErrorCode: string(ErrorDeadlineExceeded), ErrorMessage: "check deadline elapsed"},
+		},
+	}}
+
+	var jsonOutput bytes.Buffer
+	if err := WriteJSON(&jsonOutput, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var saved Report
+	if err := json.Unmarshal(jsonOutput.Bytes(), &saved); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	if saved.SchemaVersion != ReportSchemaVersion || saved.ID != input.ID || saved.GeneratedAt.IsZero() || saved.Scope.Engagement != "lab" || saved.Scope.Restrictions == nil || saved.Reproducibility.EngagementID != "eng-section24" || saved.Reproducibility.ProfileReference != "web-application" {
+		t.Fatalf("canonical report omitted schema, scan, engagement, or authorized-scope metadata: %#v", saved)
+	}
+	if saved.ToolVersions["penta"] != "dev" || saved.ExecutionStatus != ExecutionPartial || saved.Coverage == nil || saved.Coverage.State != CoveragePartial {
+		t.Fatalf("canonical report omitted version or outcome/coverage metadata: %#v", saved)
+	}
+	if len(saved.ModuleExecutions) != 1 || saved.ModuleExecutions[0].Failure == nil || saved.ModuleExecutions[0].Failure.Code != ErrorDeadlineExceeded || len(saved.Assets[0].Services) != 1 || len(saved.Findings) != 1 || len(saved.Evidence) != 1 {
+		t.Fatalf("canonical report omitted module issues, assets/services, findings, or evidence: %#v", saved)
+	}
+	if len(saved.Limitations) < 2 || len(saved.Warnings) != 1 || len(saved.Recommendations) == 0 || len(saved.RemediationRoadmap) == 0 {
+		t.Fatalf("canonical report omitted limitations, execution warnings, or remediation summary fields: %#v", saved)
+	}
+
+	var markdownOutput bytes.Buffer
+	if err := WriteMarkdown(&markdownOutput, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{
+		"Report schema: " + ReportSchemaVersion, "Engagement: lab", "Overall check coverage:",
+		"http-analysis", "evidence-1", "Limitations:", "Only the synthetic loopback fixture was assessed",
+		"Recommendations", "Remediation Roadmap", "penta: dev",
+	} {
+		if !strings.Contains(markdownOutput.String(), escapeMarkdown(expected)) {
+			t.Errorf("Markdown omitted canonical report field %q: %s", expected, markdownOutput.String())
+		}
+	}
+}
+
 func TestJSONPreservesAndRedactsExecutionWarnings(t *testing.T) {
 	input := Report{GeneratedAt: testTime(), Warnings: []string{"Saved observations were not reused; token=private-warning-token"}}
 	var output bytes.Buffer
@@ -55,6 +135,74 @@ func TestJSONPreservesAndRedactsExecutionWarnings(t *testing.T) {
 	}
 	if len(decoded.Warnings) != 1 || !strings.Contains(decoded.Warnings[0], "[REDACTED]") {
 		t.Fatalf("round-tripped warnings = %#v", decoded.Warnings)
+	}
+}
+
+func TestJSONPreservesSanitizedLimitationsAndAddsCoverageLimit(t *testing.T) {
+	var input Report
+	const raw = `{"generated_at":"2026-12-03T10:00:00Z","limitations":["Synthetic limitation token=private-limit-token"]}`
+	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+		t.Fatalf("decode limitations fixture: %v", err)
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	if strings.Contains(output.String(), "private-limit-token") {
+		t.Fatalf("JSON report leaked a limitation secret: %s", output.String())
+	}
+	var decoded struct {
+		Limitations []string        `json:"limitations"`
+		Coverage    CoverageSummary `json:"coverage"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	if len(decoded.Limitations) < 2 || !strings.Contains(decoded.Limitations[0], "[REDACTED]") || decoded.Coverage.State != CoverageUnknown {
+		t.Fatalf("canonical limitations/coverage = %#v / %#v", decoded.Limitations, decoded.Coverage)
+	}
+	if !strings.Contains(strings.Join(decoded.Limitations, "\n"), "does not establish that no issues exist") {
+		t.Fatalf("unknown coverage limitation does not prevent a false assurance: %#v", decoded.Limitations)
+	}
+}
+
+func TestJSONCanonicalizesScopeRestrictionsWithoutMutatingInput(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), Scope: AuditScope{Restrictions: &ScopeRestrictions{
+		Passive: true, MaxRate: 5, MaxConcurrency: 2, MaxHosts: 16,
+		AllowedPorts: []int{443, 80}, AllowedMethods: []string{"HEAD", "GET"},
+		AllowedCategories: []string{"tls", "http"},
+		TimeWindows:       []ScopeTimeWindow{{Start: "17:00", End: "19:00"}, {Start: "09:00", End: "12:00"}},
+	}}}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var decoded Report
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode JSON report: %v", err)
+	}
+	got := decoded.Scope.Restrictions
+	if got == nil || got.MaxRate != 5 || len(got.AllowedPorts) != 2 || got.AllowedPorts[0] != 80 || got.AllowedPorts[1] != 443 ||
+		len(got.AllowedMethods) != 2 || got.AllowedMethods[0] != "GET" || got.AllowedMethods[1] != "HEAD" ||
+		len(got.AllowedCategories) != 2 || got.AllowedCategories[0] != "http" || got.AllowedCategories[1] != "tls" ||
+		len(got.TimeWindows) != 2 || got.TimeWindows[0].Start != "09:00" {
+		t.Fatalf("decoded scope restrictions = %#v", got)
+	}
+	if input.Scope.Restrictions.AllowedPorts[0] != 443 || input.Scope.Restrictions.AllowedMethods[0] != "HEAD" || input.Scope.Restrictions.TimeWindows[0].Start != "17:00" {
+		t.Fatal("WriteJSON() mutated its input scope policy")
+	}
+}
+
+func TestJSONRejectsInvalidScopeRestrictions(t *testing.T) {
+	for _, restrictions := range []*ScopeRestrictions{
+		{MaxRate: 1001, MaxConcurrency: 1, MaxHosts: 1},
+		{MaxRate: 1, MaxConcurrency: 65, MaxHosts: 1},
+		{MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{0}},
+		{MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedMethods: []string{""}},
+	} {
+		if err := WriteJSON(&bytes.Buffer{}, Report{GeneratedAt: testTime(), Scope: AuditScope{Restrictions: restrictions}}); err == nil {
+			t.Errorf("WriteJSON() accepted invalid restrictions: %#v", restrictions)
+		}
 	}
 }
 
@@ -77,6 +225,59 @@ func TestJSONRedactsCookieAndSessionSecretsFromEvidence(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "synthetic fixture") {
 		t.Fatalf("JSON redaction discarded benign evidence metadata: %s", output.String())
+	}
+}
+
+func TestJSONRecordsEvidenceRedactionMetadata(t *testing.T) {
+	var output bytes.Buffer
+	if err := WriteJSON(&output, sampleReport()); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var decoded struct {
+		Evidence []struct {
+			Redaction struct {
+				Applied bool   `json:"applied"`
+				Policy  string `json:"policy"`
+			} `json:"redaction"`
+		} `json:"evidence"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode report: %v", err)
+	}
+	if len(decoded.Evidence) != 1 {
+		t.Fatalf("evidence count = %d, want 1", len(decoded.Evidence))
+	}
+	metadata := decoded.Evidence[0].Redaction
+	if !metadata.Applied || metadata.Policy != "credential-redaction-v1" {
+		t.Fatalf("evidence redaction metadata = %#v, want applied credential-redaction-v1 policy", metadata)
+	}
+}
+
+func TestJSONPreservesUpstreamConfidenceSeparatelyFromInternalAssessment(t *testing.T) {
+	var input Report
+	const imported = `{"generated_at":"2026-12-03T10:00:00Z","evidence":[{"id":"evidence-nmap-confidence","kind":"nmap_service","source_tool":"nmap","collector_id":"nmap","subject_id":"service-1","source_type":"self_reported","observation_type":"service_banner","observed_value":"PHP 7.4.33","interpretation":"service claims PHP 7.4.33","upstream_confidence":"10","confidence_class":"verified","verification_status":"verified"}]}`
+	if err := json.Unmarshal([]byte(imported), &input); err != nil {
+		t.Fatalf("decode report fixture: %v", err)
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var decoded struct {
+		Evidence []map[string]any `json:"evidence"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	if len(decoded.Evidence) != 1 {
+		t.Fatalf("evidence count = %d, want 1", len(decoded.Evidence))
+	}
+	evidence := decoded.Evidence[0]
+	if evidence["upstream_confidence"] != "10" {
+		t.Fatalf("canonical report lost Nmap's original confidence: %#v", evidence)
+	}
+	if evidence["confidence_class"] != string(ConfidenceSelfReported) || evidence["verification_status"] != string(VerificationUnverified) {
+		t.Fatalf("upstream tool estimate was treated as PENTAGRA confidence: %#v", evidence)
 	}
 }
 
@@ -279,6 +480,43 @@ func TestJSONWriterDowngradesUnsupportedVerifiedClaims(t *testing.T) {
 	}
 }
 
+func TestJSONWriterLeavesUnlinkedClaimsUnknown(t *testing.T) {
+	input := Report{
+		GeneratedAt: testTime(),
+		Assets: []Asset{{
+			ID: "host-without-evidence", Type: "host", Confidence: 0.9,
+			ConfidenceClass: ConfidenceVerified, VerificationStatus: VerificationVerified,
+			Services: []Service{{
+				ID: "service-without-evidence", Port: 443, Protocol: "tcp", Confidence: 0.9,
+				ConfidenceClass: ConfidenceVerified, VerificationStatus: VerificationVerified,
+			}},
+		}},
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var got Report
+	if err := json.Unmarshal(output.Bytes(), &got); err != nil {
+		t.Fatalf("Unmarshal(JSON report): %v", err)
+	}
+	if len(got.Evidence) != 0 || len(got.Assets) != 1 || len(got.Assets[0].Services) != 1 {
+		t.Fatalf("report without evidence did not remain empty and structurally stable: %#v", got)
+	}
+	for name, assessment := range map[string]struct {
+		class  ConfidenceClass
+		status VerificationStatus
+		score  float64
+	}{
+		"asset":   {got.Assets[0].ConfidenceClass, got.Assets[0].VerificationStatus, got.Assets[0].Confidence},
+		"service": {got.Assets[0].Services[0].ConfidenceClass, got.Assets[0].Services[0].VerificationStatus, got.Assets[0].Services[0].Confidence},
+	} {
+		if assessment.class != ConfidenceUnknown || assessment.status != VerificationUnknown || assessment.score != 0 {
+			t.Errorf("%s without linked evidence retained assessment %q/%q/%.2f", name, assessment.class, assessment.status, assessment.score)
+		}
+	}
+}
+
 func TestJSONWriterRetainsTrustedProtocolVerification(t *testing.T) {
 	input := sampleReport()
 	input.Evidence[0] = Evidence{
@@ -401,7 +639,8 @@ func TestJSONRoundTripsRelationVocabularyAndModuleExecutions(t *testing.T) {
 	report.ModuleExecutions = []ModuleExecution{{
 		ID: "execution-1", ModuleID: "network-inventory", ToolID: "nmap", Status: ExecutionCompleted,
 		StartedAt: testTime(), CompletedAt: testTime().Add(time.Second), ExitCode: &exitCode,
-		Processes: []ProcessExecution{{ToolID: "nmap", ToolVersion: "7.95", Status: ExecutionCompleted, StartedAt: &processStarted, ProcessStartedAt: &processStarted, CompletedAt: &processFinished, OutputAvailable: true, ParsingStatus: "valid"}},
+		ParsingDurationNS: 125_000, NormalizationDurationNS: 250_000,
+		Processes: []ProcessExecution{{ToolID: "nmap", ToolVersion: "7.95", Status: ExecutionCompleted, StartedAt: &processStarted, ProcessStartedAt: &processStarted, CompletedAt: &processFinished, ConfigurationValidationDurationNS: 250_000, OutputAvailable: true, ParsingStatus: "valid"}},
 	}}
 	var output bytes.Buffer
 	if err := WriteJSON(&output, report); err != nil {
@@ -422,8 +661,11 @@ func TestJSONRoundTripsRelationVocabularyAndModuleExecutions(t *testing.T) {
 	if got.Assets[0].Source != "nmap" || got.Findings[0].Rationale == "" || got.ModuleExecutions[0].Status != ExecutionCompleted {
 		t.Fatalf("report lost entity provenance or execution status: %#v", got)
 	}
-	if len(got.ModuleExecutions[0].Processes) != 1 || got.ModuleExecutions[0].Processes[0].ToolVersion != "7.95" || got.ModuleExecutions[0].Processes[0].ParsingStatus != "valid" {
+	if len(got.ModuleExecutions[0].Processes) != 1 || got.ModuleExecutions[0].Processes[0].ToolVersion != "7.95" || got.ModuleExecutions[0].Processes[0].ParsingStatus != "valid" || got.ModuleExecutions[0].Processes[0].ConfigurationValidationDurationNS != 250_000 {
 		t.Fatalf("report lost external process metadata: %#v", got.ModuleExecutions[0].Processes)
+	}
+	if got.ModuleExecutions[0].ParsingDurationNS != 125_000 || got.ModuleExecutions[0].NormalizationDurationNS != 250_000 {
+		t.Fatalf("report lost module processing phase durations: parse=%d normalize=%d", got.ModuleExecutions[0].ParsingDurationNS, got.ModuleExecutions[0].NormalizationDurationNS)
 	}
 }
 
@@ -459,6 +701,24 @@ func TestJSONRejectsInvalidRelationsAndMissingEvidenceReferences(t *testing.T) {
 		}},
 		{name: "unknown evidence reference", mutate: func(r *Report) {
 			r.Findings[0].EvidenceIDs = []string{"missing-evidence"}
+		}},
+		{name: "unknown legacy finding evidence reference", mutate: func(r *Report) {
+			r.Findings[0].EvidenceID = "missing-evidence"
+		}},
+		{name: "unknown finding lifecycle evidence reference", mutate: func(r *Report) {
+			r.Findings[0].LifecycleEvidenceIDs = []string{"missing-evidence"}
+		}},
+		{name: "unknown asset evidence reference", mutate: func(r *Report) {
+			r.Assets[0].EvidenceIDs = []string{"missing-evidence"}
+		}},
+		{name: "unknown service evidence reference", mutate: func(r *Report) {
+			r.Assets[0].Services = []Service{{Port: 443, Protocol: "tcp", EvidenceIDs: []string{"missing-evidence"}}}
+		}},
+		{name: "unknown relation evidence reference", mutate: func(r *Report) {
+			r.Relations = []Relation{{ID: "rel-1", FromID: "asset-1", ToID: "finding-1", Type: RelationExposes, Source: "fixture", EvidenceIDs: []string{"missing-evidence"}}}
+		}},
+		{name: "unknown check evidence reference", mutate: func(r *Report) {
+			r.ModuleExecutions = []ModuleExecution{{ID: "execution-1", ModuleID: "http-analysis", Status: ExecutionCompleted, Checks: []CheckResult{{ID: "check-1", Name: "check", ModuleID: "http-analysis", Status: CheckCompleted, EvidenceIDs: []string{"missing-evidence"}}}}}
 		}},
 		{name: "unknown relation endpoint", mutate: func(r *Report) {
 			r.Relations = []Relation{{ID: "rel-1", FromID: "missing-asset", ToID: "finding-1", Type: RelationExposes, EvidenceIDs: []string{"evidence-1"}}}
@@ -500,6 +760,25 @@ func TestJSONRejectsInvalidAssetConfidenceAndIncompleteExecution(t *testing.T) {
 			test.mutate(&input)
 			if err := WriteJSON(&bytes.Buffer{}, input); err == nil {
 				t.Fatal("WriteJSON() accepted invalid asset or execution data")
+			}
+		})
+	}
+}
+
+func TestJSONRejectsNegativeModuleProcessingPhaseDurations(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		edit func(*ModuleExecution)
+	}{
+		{name: "parsing", edit: func(execution *ModuleExecution) { execution.ParsingDurationNS = -1 }},
+		{name: "normalization", edit: func(execution *ModuleExecution) { execution.NormalizationDurationNS = -1 }},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := sampleReport()
+			input.ModuleExecutions = []ModuleExecution{{ID: "duration-check", ModuleID: "http-analysis", Status: ExecutionCompleted}}
+			test.edit(&input.ModuleExecutions[0])
+			if err := input.validate(); err == nil {
+				t.Fatal("report accepted a negative processing phase duration")
 			}
 		})
 	}

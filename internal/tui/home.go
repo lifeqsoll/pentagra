@@ -10,6 +10,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"penta/internal/security"
 	"penta/internal/wizard"
 )
 
@@ -319,6 +320,12 @@ func (m *HomeModel) removeLastInputRune() {
 
 func (m HomeModel) View() tea.View {
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("PENTAGRA — PENTEST AUDIT & GRAPH")
+	status := displayTerminalText(m.status)
+	targetInput := displayTerminalText(m.targetInput)
+	scopeInput := displayTerminalText(m.scopeInput)
+	consent := displayTerminalText(m.consent)
+	answerInput := displayTerminalText(m.answerInput)
+	result := displayTerminalText(m.result)
 	lines := []string{title, "Authorized infrastructure security and intelligence", ""}
 	switch m.screen {
 	case screenHome:
@@ -334,25 +341,29 @@ func (m HomeModel) View() tea.View {
 			}
 			lines = append(lines, prefix+label)
 		}
-		lines = append(lines, "", lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(m.status))
+		lines = append(lines, "", lipgloss.NewStyle().Foreground(lipgloss.Color("241")).Render(status))
 	case screenTarget:
-		lines = append(lines, "AUTO-DETECT — TARGET", "Enter a domain, URL, IP, CIDR, or comma-separated target list.", "Target: "+m.targetInput+"▏", "", m.status, "Enter: continue · Esc: back")
+		lines = append(lines, "AUTO-DETECT — TARGET", "Enter a domain, URL, IP, CIDR, or comma-separated target list.", "Target: "+targetInput+"▏", "", status, "Enter: continue · Esc: back")
 	case screenScope:
-		lines = append(lines, "AUTO-DETECT — SCOPE", "Scope file: "+m.scopeInput+"▏", "", m.status, "Enter: continue · Esc: back")
+		lines = append(lines, "AUTO-DETECT — SCOPE", "Scope file: "+scopeInput+"▏", "", status, "Enter: continue · Esc: back")
 	case screenConsent:
-		lines = append(lines, "AUTO-DETECT — AUTHORIZATION", "Target: "+m.targetInput, "Scope: "+m.scopeInput, "", "Type YES to confirm authorization: "+m.consent+"▏", "No network action starts before this confirmation.", m.status, "Enter: confirm · Esc: back")
+		lines = append(lines, "AUTO-DETECT — AUTHORIZATION", "Target: "+targetInput, "Scope: "+scopeInput, "", "Type YES to confirm authorization: "+consent+"▏", "No network action starts before this confirmation.", status, "Enter: confirm · Esc: back")
 	case screenResult:
-		lines = append(lines, "AUTO-DETECT RESULT", m.status, "", m.result)
+		lines = append(lines, "AUTO-DETECT RESULT", status, "", result)
 	case screenQuestionnaire:
 		question, ok := m.questionnaire.CurrentQuestion()
 		if ok {
 			position, total := m.questionnaire.Position()
-			lines = append(lines, "DETECTION SUMMARY", m.result, "", "AUTO-DETECT QUESTIONNAIRE", wizard.RenderQuestion(question, position, total), "Answer: "+m.answerInput+"▏", "", m.status, "Enter: submit · Esc: finish")
+			lines = append(lines, "DETECTION SUMMARY", result, "", "AUTO-DETECT QUESTIONNAIRE", displayTerminalText(wizard.RenderQuestion(question, position, total)), "Answer: "+answerInput+"▏", "", status, "Enter: submit · Esc: finish")
 		} else {
-			lines = append(lines, "AUTO-DETECT QUESTIONNAIRE", m.status)
+			lines = append(lines, "AUTO-DETECT QUESTIONNAIRE", status)
 		}
 	}
 	return tea.NewView(lipgloss.JoinVertical(lipgloss.Left, lines...))
+}
+
+func displayTerminalText(value string) string {
+	return security.EscapeTerminalControls(security.Redact(value))
 }
 
 // Run starts the Bubble Tea home screen on the provided streams.

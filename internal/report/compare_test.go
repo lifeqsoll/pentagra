@@ -108,6 +108,51 @@ func TestCanonicalizeEquivalentRelationsIgnoresSourceIDsOnlyWhenUnique(t *testin
 	}
 }
 
+func TestComparePreservesUpstreamConfidenceSeparateFromInternalConfidence(t *testing.T) {
+	base := Report{
+		ID: "scan-upstream-base", GeneratedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+		Scope: AuditScope{Targets: []string{"127.0.0.1"}},
+		Evidence: []Evidence{{
+			ID: "evidence-nmap-service", Kind: "nmap_service", SourceTool: "nmap", CollectorID: "nmap",
+			SubjectID: "service-1", SourceType: EvidenceSourceSelfReported, ObservationType: "service_banner",
+			ObservedValue: "PHP 7.4.33", Interpretation: "service claims PHP 7.4.33", UpstreamConfidence: "10",
+		}},
+	}
+	current := base
+	current.ID = "scan-upstream-current"
+	current.GeneratedAt = base.GeneratedAt.Add(time.Hour)
+	current.Evidence = append([]Evidence(nil), base.Evidence...)
+	current.Evidence[0].UpstreamConfidence = "8"
+
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatalf("CompareReports(): %v", err)
+	}
+	var change *ComparisonChange
+	for index := range comparison.Changed {
+		if comparison.Changed[index].EntityType == "evidence" && comparison.Changed[index].ID == "evidence-nmap-service" {
+			change = &comparison.Changed[index]
+			break
+		}
+	}
+	if change == nil {
+		t.Fatalf("upstream confidence change was not represented in evidence comparison: %#v", comparison)
+	}
+	for _, snapshot := range []struct {
+		name string
+		raw  json.RawMessage
+		want string
+	}{{"before", change.Before, "10"}, {"after", change.After, "8"}} {
+		var evidence map[string]any
+		if err := json.Unmarshal(snapshot.raw, &evidence); err != nil {
+			t.Fatalf("decode %s evidence snapshot: %v", snapshot.name, err)
+		}
+		if evidence["upstream_confidence"] != snapshot.want || evidence["confidence_class"] != string(ConfidenceSelfReported) || evidence["verification_status"] != string(VerificationUnverified) {
+			t.Errorf("%s snapshot conflated upstream/internal confidence: %#v", snapshot.name, evidence)
+		}
+	}
+}
+
 func TestCompareReportsDoesNotCallMissingPartialResultsRemoved(t *testing.T) {
 	base := compareCoverageReport("coverage-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}, {ID: "host-same", Type: "host", Name: "same"}})
 	current := compareCoverageReport("coverage-current", CoveragePartial, []Asset{{ID: "host-same", Type: "host", Name: "same"}, {ID: "host-new", Type: "host", Name: "new"}})
@@ -121,6 +166,22 @@ func TestCompareReportsDoesNotCallMissingPartialResultsRemoved(t *testing.T) {
 	assertComparisonChange(t, comparison.Unchanged, "asset", "host-same")
 	if len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 {
 		t.Fatalf("partial comparison claimed removal or omitted a warning: %#v", comparison)
+	}
+}
+
+func TestCompareReportsTreatsLegacyUnknownCoverageAsIndeterminate(t *testing.T) {
+	base := Report{
+		ID: "legacy-base", GeneratedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+		Assets: []Asset{{ID: "host-old", Type: "host", Name: "old observation"}},
+	}
+	current := Report{ID: "legacy-current", GeneratedAt: base.GeneratedAt.Add(time.Hour)}
+	comparison, err := CompareReportsWithContext(base.ID, current.ID, base, current, ScanContext{}, ScanContext{})
+	if err != nil {
+		t.Fatalf("CompareReportsWithContext(): %v", err)
+	}
+	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+	if len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 || !strings.Contains(strings.Join(comparison.Warnings, "\n"), "base=unknown") {
+		t.Fatalf("legacy unknown coverage produced a removal or no coverage warning: %#v", comparison)
 	}
 }
 
@@ -138,6 +199,22 @@ func TestCompareReportsMarksScopeMismatchesIndeterminate(t *testing.T) {
 	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-current")
 	if len(comparison.Added) != 0 || len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 {
 		t.Fatalf("scope mismatch produced comparable additions/removals or no warning: %#v", comparison)
+	}
+}
+
+func TestCompareReportsTreatsAuthorizedRestrictionChangesAsScopeChanges(t *testing.T) {
+	base := compareCoverageReport("scope-policy-base", CoverageFull, []Asset{{ID: "host-local", Type: "host", Address: "127.0.0.1"}})
+	current := compareCoverageReport("scope-policy-current", CoverageFull, []Asset{{ID: "host-local", Type: "host", Address: "127.0.0.1"}})
+	base.Scope.Targets = []string{"127.0.0.1"}
+	current.Scope.Targets = []string{"127.0.0.1"}
+	base.Scope.Restrictions = &ScopeRestrictions{MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{80}}
+	current.Scope.Restrictions = &ScopeRestrictions{MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{80}}
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatalf("CompareReports(): %v", err)
+	}
+	if len(comparison.Added) != 0 || len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 {
+		t.Fatalf("restriction change was treated as directly comparable: %#v", comparison)
 	}
 }
 

@@ -325,6 +325,8 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate, modul
 func taskResultFromModule(task Task, moduleResult ModuleResult, status report.ExecutionStatus, reason string, started time.Time) TaskResult {
 	moduleResult = applyConfidencePolicy(task.ModuleID, moduleResult)
 	result := taskResult(task, status, reason, started)
+	result.ParsingDuration = moduleResult.ParsingDuration
+	result.NormalizationDuration = moduleResult.NormalizationDuration
 	result.Assets = moduleResult.Assets
 	result.ToolSnapshots = moduleResult.ToolSnapshots
 	result.Findings = moduleResult.Findings

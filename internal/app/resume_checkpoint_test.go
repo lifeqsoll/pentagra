@@ -100,6 +100,32 @@ func TestCheckpointConfigurationCompatibilityUsesSavedReportForLegacyPlan(t *tes
 	}
 }
 
+func TestCheckpointSchemaCompatibilityRequiresCurrentSchemaEvidence(t *testing.T) {
+	current := report.Report{ToolVersions: map[string]string{"report_schema": report.ReportSchemaVersion}}
+	previous := report.Report{ToolVersions: map[string]string{"report_schema": "1"}}
+	unknown := report.Report{ToolVersions: map[string]string{"report_schema": "unknown"}}
+	for _, test := range []struct {
+		name    string
+		attempt string
+		report  *report.Report
+		want    bool
+	}{
+		{name: "current attempt and report", attempt: report.ReportSchemaVersion, report: &current, want: true},
+		{name: "legacy attempt with current report", attempt: "legacy", report: &current, want: true},
+		{name: "unknown attempt with current report", attempt: "unknown", report: &current, want: true},
+		{name: "old attempt schema", attempt: "1", report: &current},
+		{name: "old report schema", attempt: report.ReportSchemaVersion, report: &previous},
+		{name: "no schema evidence", attempt: "legacy", report: nil},
+		{name: "unknown report schema", attempt: "legacy", report: &unknown},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			if got := checkpointSchemaCompatible(test.attempt, test.report); got != test.want {
+				t.Fatalf("checkpointSchemaCompatible(%q, %#v) = %t; want %t", test.attempt, test.report, got, test.want)
+			}
+		})
+	}
+}
+
 func TestBuildScanReportCarriesResumeWarnings(t *testing.T) {
 	warning := "Saved observations were not reused after a configuration change."
 	result := buildScanReport("scan-warning", "dns-server", scanner.Plan{Warnings: []string{warning}}, nil)

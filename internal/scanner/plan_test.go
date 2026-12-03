@@ -81,6 +81,11 @@ func TestBuildPlanResolvesDependenciesAndCapsLimits(t *testing.T) {
 	if plan.MaxRate != 4 || plan.MaxConcurrency != 2 || plan.Tasks[1].Rate != 4 || plan.Tasks[1].Concurrency != 2 {
 		t.Fatalf("policy limits were not applied: %#v", plan)
 	}
+	if plan.ScopeRestrictions == nil || plan.ScopeRestrictions.MaxRate != 4 || plan.ScopeRestrictions.MaxConcurrency != 2 || plan.ScopeRestrictions.MaxHosts != 8 ||
+		!plan.ScopeRestrictions.Passive || !plan.ScopeRestrictions.ActiveScanning || len(plan.ScopeRestrictions.AllowedPorts) != 2 ||
+		len(plan.ScopeRestrictions.AllowedMethods) != 3 || len(plan.ScopeRestrictions.AllowedCategories) != 4 {
+		t.Fatalf("plan omitted validated scope restrictions: %#v", plan.ScopeRestrictions)
+	}
 	if plan.Tasks[2].Preset != "standard" || len(plan.Tasks[2].Dependencies) != 1 || plan.Tasks[2].Dependencies[0] != plan.Tasks[1].ID {
 		t.Fatalf("http task is missing preset or resolved dependency: %#v", plan.Tasks[2])
 	}

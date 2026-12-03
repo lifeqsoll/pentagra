@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
+	"strings"
 	"time"
 
 	"penta/internal/security"
@@ -18,7 +20,7 @@ func WriteJSON(w io.Writer, report Report) error {
 	if err := report.validate(); err != nil {
 		return fmt.Errorf("invalid report: %w", err)
 	}
-	safe := sanitize(report)
+	safe := CanonicalizeReport(report)
 	if err := safe.validate(); err != nil {
 		return fmt.Errorf("invalid report: %w", err)
 	}
@@ -31,15 +33,38 @@ func WriteJSON(w io.Writer, report Report) error {
 	return nil
 }
 
+// CanonicalizeReport applies the shared redaction, confidence, and derived
+// coverage policy used by public report outputs. It stamps the current output
+// schema version and an explicit unknown PENTAGRA version when unavailable. It
+// intentionally does not validate the report, so legacy stored reports can be
+// normalized on read and then handled by their caller's normal validation path.
+func CanonicalizeReport(report Report) Report {
+	return sanitize(report)
+}
+
 func sanitize(report Report) Report {
+	report.SchemaVersion = ReportSchemaVersion
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	report.Coverage = AggregateCoverage(report.ModuleExecutions)
+	report.Limitations = redactStrings(report.Limitations)
+	coverageLimitation := CoverageLimitation(report.Coverage.State)
+	coverageLimitationPresent := false
+	for _, limitation := range report.Limitations {
+		if limitation == coverageLimitation {
+			coverageLimitationPresent = true
+			break
+		}
+	}
+	if !coverageLimitationPresent {
+		report.Limitations = append(report.Limitations, coverageLimitation)
+	}
 	report.ID = security.Redact(report.ID)
 	report.Title = security.Redact(report.Title)
 	report.Summary = security.Redact(report.Summary)
 	report.Scope.Engagement = security.Redact(report.Scope.Engagement)
 	report.Scope.Targets = redactStrings(report.Scope.Targets)
 	report.Scope.Exclusions = redactStrings(report.Scope.Exclusions)
+	report.Scope.Restrictions = sanitizeScopeRestrictions(report.Scope.Restrictions)
 	report.Methodology = redactStrings(report.Methodology)
 	report.Recommendations = redactStrings(report.Recommendations)
 	report.Appendix = redactStrings(report.Appendix)
@@ -52,6 +77,12 @@ func sanitize(report Report) Report {
 				report.ToolVersions[security.Redact(key)] = text
 			}
 		}
+	}
+	if report.ToolVersions == nil {
+		report.ToolVersions = make(map[string]string)
+	}
+	if strings.TrimSpace(report.ToolVersions["penta"]) == "" {
+		report.ToolVersions["penta"] = "unknown"
 	}
 	report.Tools = append([]ToolSnapshot(nil), report.Tools...)
 	for i := range report.Tools {
@@ -205,12 +236,8 @@ func sanitize(report Report) Report {
 			check.StartedAt = cloneTimePointer(check.StartedAt)
 			check.FinishedAt = cloneTimePointer(check.FinishedAt)
 		}
-		if len(execution.Checks) > 0 {
-			coverage := SummarizeCoverage(execution.Checks)
-			execution.Coverage = &coverage
-		} else {
-			execution.Coverage = nil
-		}
+		coverage := SummarizeCoverage(execution.Checks)
+		execution.Coverage = &coverage
 	}
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
@@ -225,11 +252,13 @@ func sanitize(report Report) Report {
 		evidence.ObservationType = security.Redact(evidence.ObservationType)
 		evidence.ObservedValue = security.Redact(evidence.ObservedValue)
 		evidence.Interpretation = security.Redact(evidence.Interpretation)
+		evidence.UpstreamConfidence = security.Redact(evidence.UpstreamConfidence)
 		evidence.ConfidenceClass = ConfidenceClass(security.Redact(string(evidence.ConfidenceClass)))
 		evidence.ConfidenceRationale = security.Redact(evidence.ConfidenceRationale)
 		evidence.VerificationStatus = VerificationStatus(security.Redact(string(evidence.VerificationStatus)))
 		evidence.Summary = security.Redact(evidence.Summary)
 		evidence.Content = security.Redact(evidence.Content)
+		evidence.Redaction = EvidenceRedaction{Applied: true, Policy: EvidenceRedactionPolicyV1}
 		if evidence.Content == "" {
 			evidence.SHA256 = ""
 		} else {
@@ -261,6 +290,31 @@ func sanitize(report Report) Report {
 	}
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	return report
+}
+
+func sanitizeScopeRestrictions(input *ScopeRestrictions) *ScopeRestrictions {
+	if input == nil {
+		return nil
+	}
+	result := *input
+	result.AllowedPorts = append([]int(nil), input.AllowedPorts...)
+	sort.Ints(result.AllowedPorts)
+	result.AllowedMethods = redactStrings(input.AllowedMethods)
+	result.AllowedCategories = redactStrings(input.AllowedCategories)
+	sort.Strings(result.AllowedMethods)
+	sort.Strings(result.AllowedCategories)
+	result.TimeWindows = append([]ScopeTimeWindow(nil), input.TimeWindows...)
+	for index := range result.TimeWindows {
+		result.TimeWindows[index].Start = security.Redact(result.TimeWindows[index].Start)
+		result.TimeWindows[index].End = security.Redact(result.TimeWindows[index].End)
+	}
+	sort.Slice(result.TimeWindows, func(i, j int) bool {
+		if result.TimeWindows[i].Start != result.TimeWindows[j].Start {
+			return result.TimeWindows[i].Start < result.TimeWindows[j].Start
+		}
+		return result.TimeWindows[i].End < result.TimeWindows[j].End
+	})
+	return &result
 }
 
 func redactVersions(input map[string]string) map[string]string {

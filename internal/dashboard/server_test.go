@@ -6,10 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +93,179 @@ func TestDashboardScanAPIIncludesEngagementMetadata(t *testing.T) {
 	}
 }
 
+func TestDashboardGraphAPIReadsConsistentSnapshotDuringReportReplacement(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "graph-snapshot.db")
+	writerStore, err := storage.Open(path)
+	if err != nil {
+		t.Fatalf("storage.Open(writer): %v", err)
+	}
+	defer writerStore.Close()
+	readerStore, err := storage.OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("storage.OpenReadOnly(dashboard): %v", err)
+	}
+	defer readerStore.Close()
+	server, err := NewServer(readerStore, dashboardTestHost)
+	if err != nil {
+		t.Fatalf("NewServer(): %v", err)
+	}
+
+	ctx := context.Background()
+	started := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	scan := storage.ScanRecord{
+		ID: "scan-dashboard-graph-snapshot", EngagementID: "eng-dashboard-graph-snapshot", EngagementName: "synthetic lab",
+		ProfileID: "web-application", Status: "completed", ScopeYAML: "engagement:\n  name: synthetic lab\n  authorized: true\n",
+		Targets: []string{"127.0.0.1"}, StartedAt: started, CompletedAt: started.Add(time.Minute),
+	}
+	if err := writerStore.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	makeReport := func(revision int) report.Report {
+		stamp := started.Add(time.Duration(revision) * time.Second)
+		evidenceID := fmt.Sprintf("evidence-revision-%03d", revision)
+		return report.Report{
+			ID: scan.ID, Title: fmt.Sprintf("revision %03d", revision), GeneratedAt: stamp,
+			Scope: report.AuditScope{Engagement: scan.EngagementName, Targets: scan.Targets},
+			Assets: []report.Asset{{
+				ID: fmt.Sprintf("asset-revision-%03d", revision), Type: "domain",
+				Name: fmt.Sprintf("asset revision %03d", revision), EvidenceIDs: []string{evidenceID},
+			}},
+			Evidence: []report.Evidence{{ID: evidenceID, Kind: "fixture", Summary: fmt.Sprintf("evidence revision %03d", revision), CollectedAt: stamp}},
+		}
+	}
+	if err := writerStore.PersistScanReport(ctx, scan.ID, scan.EngagementID, makeReport(0)); err != nil {
+		t.Fatalf("PersistScanReport(initial): %v", err)
+	}
+	initialGraph, err := readerStore.GetDashboardGraph(ctx, storage.GraphQuery{Limit: 100})
+	if err != nil || len(initialGraph.Edges) != 1 {
+		t.Fatalf("initial graph fixture is missing its one evidence edge: graph=%#v error=%v", initialGraph, err)
+	}
+
+	origin := "http://" + dashboardTestHost
+	bootstrapBody, _ := json.Marshal(map[string]string{"token": server.BootstrapToken()})
+	bootstrap := apiRequest(server, http.MethodPost, "/api/session", dashboardTestHost, origin, bootstrapBody, nil, "")
+	var session struct {
+		Session string `json:"session"`
+	}
+	if bootstrap.Code != http.StatusOK || json.Unmarshal(bootstrap.Body.Bytes(), &session) != nil || session.Session == "" {
+		t.Fatalf("session bootstrap failed: status=%d body=%s", bootstrap.Code, bootstrap.Body.String())
+	}
+	cookie := &http.Cookie{Value: session.Session}
+
+	const readerCount, readsPerReader, writes = 3, 100, 50
+	startReaders := make(chan struct{})
+	errorsFound := make(chan error, readerCount+1)
+	var group sync.WaitGroup
+	var activeWrite atomic.Bool
+	var writerDone atomic.Bool
+	var overlappingReads atomic.Int64
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		<-startReaders
+		activeWrite.Store(true)
+		for revision := 1; revision <= writes; revision++ {
+			if err := writerStore.PersistScanReport(ctx, scan.ID, scan.EngagementID, makeReport(revision)); err != nil {
+				errorsFound <- fmt.Errorf("persist revision %d: %w", revision, err)
+				activeWrite.Store(false)
+				writerDone.Store(true)
+				return
+			}
+		}
+		activeWrite.Store(false)
+		writerDone.Store(true)
+	}()
+
+	for readerIndex := 0; readerIndex < readerCount; readerIndex++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			<-startReaders
+			for readIndex := 0; readIndex < readsPerReader; readIndex++ {
+				response := apiRequest(server, http.MethodGet, "/api/graph?limit=100", dashboardTestHost, origin, nil, cookie, "")
+				if response.Code != http.StatusOK {
+					errorsFound <- fmt.Errorf("graph API status %d: %s", response.Code, response.Body.String())
+					return
+				}
+				var graph storage.DashboardGraph
+				if err := json.Unmarshal(response.Body.Bytes(), &graph); err != nil {
+					errorsFound <- fmt.Errorf("decode graph API response: %w", err)
+					return
+				}
+				nodes := make(map[string]storage.DashboardNode, len(graph.Nodes))
+				var asset, evidence *storage.DashboardNode
+				for index := range graph.Nodes {
+					node := &graph.Nodes[index]
+					nodes[node.ID] = *node
+					if node.Type == "domain" {
+						asset = node
+					}
+					if node.Type == "evidence" {
+						evidence = node
+					}
+				}
+				if asset == nil || evidence == nil {
+					errorsFound <- fmt.Errorf("graph snapshot omitted asset/evidence nodes: %#v", graph)
+					return
+				}
+				assetRevision := strings.TrimPrefix(asset.Label, "asset revision ")
+				evidenceRevision := strings.TrimPrefix(evidence.Label, "evidence revision ")
+				if assetRevision == asset.Label || evidenceRevision == evidence.Label || assetRevision != evidenceRevision {
+					errorsFound <- fmt.Errorf("graph API mixed report revisions: asset=%q evidence=%q", asset.Label, evidence.Label)
+					return
+				}
+				foundEvidenceEdge := false
+				for _, edge := range graph.Edges {
+					if _, ok := nodes[edge.Source]; !ok {
+						errorsFound <- fmt.Errorf("graph edge source is absent from response: %#v", edge)
+						return
+					}
+					if _, ok := nodes[edge.Target]; !ok {
+						errorsFound <- fmt.Errorf("graph edge target is absent from response: %#v", edge)
+						return
+					}
+					if edge.Source == asset.ID && edge.Target == evidence.ID && edge.Type == "EVIDENCED_BY" {
+						foundEvidenceEdge = true
+					}
+				}
+				if !foundEvidenceEdge {
+					errorsFound <- fmt.Errorf("graph snapshot omitted matching evidence edge for revision %s: %#v", assetRevision, graph)
+					return
+				}
+				if activeWrite.Load() && !writerDone.Load() {
+					overlappingReads.Add(1)
+				}
+			}
+		}()
+	}
+	close(startReaders)
+	group.Wait()
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Error(err)
+	}
+	if overlappingReads.Load() == 0 {
+		t.Fatal("no authenticated graph API read overlapped report replacements")
+	}
+}
+
+func TestDashboardDoesNotExposeScanLaunchOrResumeRoutes(t *testing.T) {
+	server, _ := newTestServer(t)
+	for _, test := range []struct {
+		method string
+		path   string
+		want   int
+	}{
+		{method: http.MethodPost, path: "/api/scans", want: http.StatusMethodNotAllowed},
+		{method: http.MethodPost, path: "/api/scans/scan-fixture/resume", want: http.StatusMethodNotAllowed},
+	} {
+		response := apiRequest(server, test.method, test.path, dashboardTestHost, "", nil, nil, "")
+		if response.Code != test.want {
+			t.Errorf("%s %s status = %d, want %d; body=%s", test.method, test.path, response.Code, test.want, response.Body.String())
+		}
+	}
+}
+
 func TestDashboardFindingHistoryAPIRequiresSessionAndReturnsSanitizedHistory(t *testing.T) {
 	server, store := newTestServer(t)
 	ctx := context.Background()
@@ -136,7 +312,7 @@ func TestDashboardFindingHistoryAPIRequiresSessionAndReturnsSanitizedHistory(t *
 	}
 }
 
-func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testing.T) {
+func TestDashboardScanExecutionAPIRequiresSessionAndReturnsScopeAndCoverage(t *testing.T) {
 	server, store := newTestServer(t)
 	ctx := context.Background()
 	started := time.Now().UTC()
@@ -153,9 +329,13 @@ func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testi
 	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, report.Report{
 		ID: scan.ID, Title: "Synthetic coverage report", GeneratedAt: finished, ExecutionStatus: report.ExecutionPartial,
 		Warnings: []string{"Saved task observations were not reused after a configuration change."},
-		Scope:    report.AuditScope{Engagement: scan.EngagementName, Targets: scan.Targets},
+		Scope: report.AuditScope{
+			Engagement: scan.EngagementName, Targets: scan.Targets,
+			Restrictions: &report.ScopeRestrictions{Passive: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD"}, AllowedCategories: []string{"http"}},
+		},
 		ModuleExecutions: []report.ModuleExecution{{
 			ID: "execution-http", ModuleID: "http-analysis", Status: report.ExecutionPartial, Reason: "one required check failed",
+			ParsingDurationNS: 125_000, NormalizationDurationNS: 250_000,
 			Failure: &report.ExecutionFailure{
 				Code: report.ErrorDeadlineExceeded, Component: "http-analysis", Message: "task timeout token=private-error-token", Retryable: true,
 			},
@@ -171,7 +351,7 @@ func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testi
 	if attempt, err := store.BeginScanAttempt(ctx, scan.ID, "sha256:fixture-scope", "fixture-config", report.ReportSchemaVersion); err != nil || attempt != 2 {
 		t.Fatalf("BeginScanAttempt() = %d, %v", attempt, err)
 	}
-	if err := store.UpdateScanStatus(ctx, scan.ID, "completed", finished, []byte(`{"status":"completed"}`)); err != nil {
+	if err := store.UpdateScanStatus(ctx, scan.ID, "completed", finished, []byte(`{"status":"completed","persistence_duration_ns":1234,"finalization_duration_ns":5678}`)); err != nil {
 		t.Fatalf("UpdateScanStatus(completed): %v", err)
 	}
 
@@ -194,8 +374,11 @@ func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testi
 		t.Fatalf("execution details status=%d body=%s", response.Code, response.Body.String())
 	}
 	var details struct {
+		SchemaVersion    string                   `json:"schema_version"`
+		ToolVersions     map[string]string        `json:"tool_versions"`
 		ExecutionStatus  report.ExecutionStatus   `json:"execution_status"`
 		Coverage         report.CoverageSummary   `json:"coverage"`
+		Scope            report.AuditScope        `json:"scope"`
 		Warnings         []string                 `json:"warnings"`
 		ModuleExecutions []report.ModuleExecution `json:"module_executions"`
 		Attempts         []storage.ScanAttempt    `json:"attempts"`
@@ -203,11 +386,20 @@ func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testi
 	if err := json.Unmarshal(response.Body.Bytes(), &details); err != nil {
 		t.Fatalf("decode execution details: %v", err)
 	}
-	if details.ExecutionStatus != report.ExecutionPartial || details.Coverage.State != report.CoveragePartial || details.Coverage.RequiredChecks != 2 || details.Coverage.CompletedRequiredChecks != 1 || len(details.ModuleExecutions) != 1 || len(details.ModuleExecutions[0].Checks) != 2 || len(details.Attempts) != 2 || details.Attempts[0].Status != "partial" || details.Attempts[1].Status != "completed" {
+	if details.SchemaVersion != report.ReportSchemaVersion || details.ToolVersions["penta"] != "unknown" || details.ExecutionStatus != report.ExecutionPartial || details.Coverage.State != report.CoveragePartial || details.Coverage.RequiredChecks != 2 || details.Coverage.CompletedRequiredChecks != 1 || len(details.ModuleExecutions) != 1 || len(details.ModuleExecutions[0].Checks) != 2 || len(details.Attempts) != 2 || details.Attempts[0].Status != "partial" || details.Attempts[1].Status != "completed" {
 		t.Fatalf("execution details lost coverage outcomes: %#v", details)
 	}
 	if details.ModuleExecutions[0].Failure == nil || details.ModuleExecutions[0].Failure.Code != report.ErrorDeadlineExceeded || !details.ModuleExecutions[0].Failure.Retryable {
 		t.Fatalf("execution details lost typed failure: %#v", details.ModuleExecutions)
+	}
+	if len(details.Attempts) != 2 || details.Attempts[1].PersistenceDurationNS == nil || *details.Attempts[1].PersistenceDurationNS != 1234 || details.Attempts[1].FinalizationDurationNS == nil || *details.Attempts[1].FinalizationDurationNS != 5678 {
+		t.Fatalf("execution details lost persistence/finalization timings: %#v", details.Attempts)
+	}
+	if details.ModuleExecutions[0].ParsingDurationNS != 125_000 || details.ModuleExecutions[0].NormalizationDurationNS != 250_000 {
+		t.Fatalf("execution details lost parse/normalization phase durations: %#v", details.ModuleExecutions[0])
+	}
+	if details.Scope.Restrictions == nil || !details.Scope.Restrictions.Passive || details.Scope.Restrictions.MaxRate != 2 || len(details.Scope.Restrictions.AllowedPorts) != 1 || details.Scope.Restrictions.AllowedPorts[0] != 443 {
+		t.Fatalf("execution details omitted the saved authorization policy: %#v", details.Scope)
 	}
 	if len(details.Warnings) != 1 || !strings.Contains(details.Warnings[0], "were not reused") {
 		t.Fatalf("execution details lost checkpoint warning: %#v", details.Warnings)
@@ -218,6 +410,66 @@ func TestDashboardScanExecutionAPIRequiresSessionAndReturnsCoverageOnly(t *testi
 	missing := apiRequest(server, http.MethodGet, "/api/scans/scan-unknown/execution", dashboardTestHost, origin, nil, cookie, "")
 	if missing.Code != http.StatusNotFound {
 		t.Fatalf("missing scan report returned %d, want 404: %s", missing.Code, missing.Body.String())
+	}
+	legacyScan := storage.ScanRecord{
+		ID: "scan-legacy-coverage-api", EngagementID: "eng-legacy-coverage-api", EngagementName: "legacy fixture",
+		ProfileID: "web-application", Preset: "standard", Status: "failed",
+		ScopeYAML: "engagement:\n  name: legacy fixture\n  authorized: true\n", Targets: []string{"127.0.0.1"}, StartedAt: started,
+	}
+	if err := store.CreateScan(ctx, legacyScan); err != nil {
+		t.Fatalf("CreateScan(legacy): %v", err)
+	}
+	legacyReport := report.Report{
+		ID: legacyScan.ID, Title: "Legacy report without checks", GeneratedAt: finished,
+		ExecutionStatus: report.ExecutionFailedExit,
+		Scope:           report.AuditScope{Engagement: legacyScan.EngagementName, Targets: legacyScan.Targets},
+	}
+	if err := store.PersistScanReport(ctx, legacyScan.ID, legacyScan.EngagementID, legacyReport); err != nil {
+		t.Fatalf("PersistScanReport(legacy): %v", err)
+	}
+	persistedLegacy, err := store.GetScanReport(ctx, legacyScan.ID)
+	if err != nil || persistedLegacy.Coverage == nil || persistedLegacy.Coverage.State != report.CoverageUnknown {
+		t.Fatalf("stored legacy coverage = %#v, error=%v; want explicit unknown", persistedLegacy.Coverage, err)
+	}
+	legacyResponse := apiRequest(server, http.MethodGet, "/api/scans/"+legacyScan.ID+"/execution", dashboardTestHost, origin, nil, cookie, "")
+	var legacyDetails struct {
+		ExecutionStatus report.ExecutionStatus `json:"execution_status"`
+		Coverage        report.CoverageSummary `json:"coverage"`
+		Limitations     []string               `json:"limitations"`
+	}
+	if legacyResponse.Code != http.StatusOK || json.Unmarshal(legacyResponse.Body.Bytes(), &legacyDetails) != nil || legacyDetails.ExecutionStatus != report.ExecutionFailedExit || legacyDetails.Coverage.State != report.CoverageUnknown || legacyDetails.Coverage.TotalChecks != 0 {
+		t.Fatalf("Dashboard lost failed outcome or unknown legacy coverage: status=%d details=%#v body=%s", legacyResponse.Code, legacyDetails, legacyResponse.Body.String())
+	}
+	if len(legacyDetails.Limitations) == 0 || !strings.Contains(strings.Join(legacyDetails.Limitations, "\n"), "does not establish that no issues exist") {
+		t.Fatalf("Dashboard omitted the report's coverage limitation: %#v", legacyDetails.Limitations)
+	}
+
+	noneScan := storage.ScanRecord{
+		ID: "scan-none-coverage-api", EngagementID: "eng-none-coverage-api", EngagementName: "local fixture",
+		ProfileID: "web-application", Status: "failed", ScopeYAML: "engagement:\n  authorized: true\n", Targets: []string{"127.0.0.1"}, StartedAt: started,
+	}
+	if err := store.CreateScan(ctx, noneScan); err != nil {
+		t.Fatalf("CreateScan(none coverage): %v", err)
+	}
+	failedReport := report.Report{
+		ID: noneScan.ID, Title: "Failed fixture report", GeneratedAt: finished, ExecutionStatus: report.ExecutionFailedParse,
+		ModuleExecutions: []report.ModuleExecution{{
+			ID: "execution-failed-parse", ModuleID: "http-analysis", Status: report.ExecutionFailedParse,
+			Reason: "synthetic parser failure", Failure: &report.ExecutionFailure{Code: report.ErrorOutputInvalid, Component: "http-analysis", Message: "fixture output malformed"},
+			Checks: []report.CheckResult{{ID: "http-root", Name: "HEAD /", ModuleID: "http-analysis", Required: true, Status: report.CheckFailed, ErrorCode: string(report.ErrorOutputInvalid), ErrorMessage: "fixture output malformed"}},
+		}},
+	}
+	if err := store.PersistScanReport(ctx, noneScan.ID, noneScan.EngagementID, failedReport); err != nil {
+		t.Fatalf("PersistScanReport(none coverage): %v", err)
+	}
+	noneResponse := apiRequest(server, http.MethodGet, "/api/scans/"+noneScan.ID+"/execution", dashboardTestHost, origin, nil, cookie, "")
+	var noneDetails struct {
+		ExecutionStatus report.ExecutionStatus `json:"execution_status"`
+		Coverage        report.CoverageSummary `json:"coverage"`
+		Limitations     []string               `json:"limitations"`
+	}
+	if noneResponse.Code != http.StatusOK || json.Unmarshal(noneResponse.Body.Bytes(), &noneDetails) != nil || noneDetails.ExecutionStatus != report.ExecutionFailedParse || noneDetails.Coverage.State != report.CoverageNone || noneDetails.Coverage.CompletedRequiredChecks != 0 || !strings.Contains(strings.Join(noneDetails.Limitations, "\n"), "No required checks completed") {
+		t.Fatalf("Dashboard did not preserve failed/none coverage: status=%d details=%#v body=%s", noneResponse.Code, noneDetails, noneResponse.Body.String())
 	}
 }
 
@@ -233,14 +485,12 @@ func TestDashboardEvidenceAPIKeepsUnknownCollectionTimeAbsent(t *testing.T) {
 	if err := store.CreateScan(ctx, scan); err != nil {
 		t.Fatalf("CreateScan(): %v", err)
 	}
-	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, report.Report{
-		ID: scan.ID, Title: "Fixture", GeneratedAt: started, Scope: report.AuditScope{Engagement: scan.EngagementName, Targets: scan.Targets},
-		Evidence: []report.Evidence{{
-			ID: "evidence-1", Kind: "fixture", Summary: "synthetic observation",
-			Content:  "Set-Cookie: sid=private-dashboard-cookie; Secure",
-			Metadata: map[string]any{"session_token": "private-dashboard-session"},
-		}},
-	}); err != nil {
+	var importedReport report.Report
+	const reportInput = `{"id":"scan-unknown-api-time","title":"Fixture","generated_at":"2026-12-02T11:00:00Z","scope":{"engagement":"local fixture","targets":["127.0.0.1"]},"evidence":[{"id":"evidence-1","kind":"fixture","source_tool":"nmap","collector_id":"nmap","source_type":"nmap_service_probe","observation_type":"service_identification","observed_value":"http","interpretation":"Nmap identified service as http","upstream_confidence":"10","summary":"synthetic observation","content":"Set-Cookie: sid=private-dashboard-cookie; Secure","metadata":{"session_token":"private-dashboard-session"}}]}`
+	if err := json.Unmarshal([]byte(reportInput), &importedReport); err != nil {
+		t.Fatalf("decode imported report fixture: %v", err)
+	}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, importedReport); err != nil {
 		t.Fatalf("PersistScanReport(): %v", err)
 	}
 	graph, err := store.GetDashboardGraph(ctx, storage.GraphQuery{Types: []string{"evidence"}, Limit: 10})
@@ -275,6 +525,13 @@ func TestDashboardEvidenceAPIKeepsUnknownCollectionTimeAbsent(t *testing.T) {
 	wantDigest := sha256.Sum256([]byte(evidence.Content))
 	if evidence.SHA256 != hex.EncodeToString(wantDigest[:]) {
 		t.Fatalf("Dashboard evidence digest = %q, want SHA-256 of redacted content %q", evidence.SHA256, evidence.Content)
+	}
+	redaction, ok := evidence.Metadata["redaction"].(map[string]any)
+	if !ok || redaction["applied"] != true || redaction["policy"] != report.EvidenceRedactionPolicyV1 {
+		t.Fatalf("Dashboard evidence redaction metadata = %#v, want applied %s policy", evidence.Metadata["redaction"], report.EvidenceRedactionPolicyV1)
+	}
+	if evidence.Metadata["upstream_confidence"] != "10" {
+		t.Fatalf("Dashboard evidence omitted raw tool confidence: %#v", evidence.Metadata)
 	}
 }
 

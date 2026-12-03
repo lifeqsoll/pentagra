@@ -5,14 +5,72 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"penta/internal/report"
 )
+
+func TestCreateScanRollsBackParentRowsAfterAttemptInsertFailure(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER fail_initial_attempt BEFORE INSERT ON scan_attempts BEGIN SELECT RAISE(ABORT, 'synthetic initial attempt failure'); END`); err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+	scan := ScanRecord{
+		ID: "scan-create-atomic", EngagementID: "eng-create-atomic", EngagementName: "local fixture",
+		ProfileID: "dns-server", Status: "running", ScopeYAML: "engagement:\n  authorized: true\n",
+		Targets: []string{"127.0.0.1"}, StartedAt: time.Now().UTC(),
+	}
+	if err := store.CreateScan(ctx, scan); err == nil {
+		t.Fatal("CreateScan() ignored injected initial-attempt failure")
+	}
+	for _, table := range []string{"engagements", "scopes", "scans", "scan_attempts"} {
+		var count int
+		query := `SELECT COUNT(*) FROM ` + table
+		if table == "engagements" {
+			query += ` WHERE id=?`
+		} else if table == "scopes" {
+			query += ` WHERE id=?`
+		} else if table == "scans" {
+			query += ` WHERE id=?`
+		} else {
+			query += ` WHERE scan_id=?`
+		}
+		if err := store.db.QueryRowContext(ctx, query, map[string]string{"engagements": scan.EngagementID, "scopes": "scope-" + scan.ID, "scans": scan.ID, "scan_attempts": scan.ID}[table]).Scan(&count); err != nil {
+			t.Fatalf("count %s after rollback: %v", table, err)
+		}
+		if count != 0 {
+			t.Fatalf("failed CreateScan left %d %s rows", count, table)
+		}
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_initial_attempt`); err != nil {
+		t.Fatalf("drop failure trigger: %v", err)
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("retry CreateScan(): %v", err)
+	}
+	var scanCount, attemptCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scans WHERE id=?`, scan.ID).Scan(&scanCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_attempts WHERE scan_id=?`, scan.ID).Scan(&attemptCount); err != nil {
+		t.Fatal(err)
+	}
+	if scanCount != 1 || attemptCount != 1 {
+		t.Fatalf("retry created inconsistent scan rows: scans=%d attempts=%d", scanCount, attemptCount)
+	}
+}
 
 func TestPersistScanReportOmitsUnknownEvidenceTimestampFromJSONAndSQLite(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
@@ -53,6 +111,82 @@ func TestPersistScanReportOmitsUnknownEvidenceTimestampFromJSONAndSQLite(t *test
 	}
 	if strings.Contains(metadata, "0001-01-01T00:00:00Z") || !strings.Contains(metadata, `"collected_at":null`) {
 		t.Fatalf("SQLite evidence metadata does not preserve unknown time explicitly: %s", metadata)
+	}
+}
+
+func TestGetScanReportNormalizesLegacyUnknownCoverageAndLimitations(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	started := time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC)
+	scan := ScanRecord{
+		ID: "scan-legacy-coverage", EngagementID: "eng-legacy-coverage", EngagementName: "local fixture",
+		ProfileID: "web-application", Status: "failed", ScopeYAML: "engagement:\n  authorized: true\n", StartedAt: started,
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	legacy := report.Report{ID: scan.ID, Title: "Legacy report", GeneratedAt: started, ExecutionStatus: report.ExecutionFailedExit}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, legacy); err != nil {
+		t.Fatalf("PersistScanReport(): %v", err)
+	}
+	legacyJSON, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatalf("marshal pre-coverage report fixture: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE scan_reports SET report_json=? WHERE scan_id=?`, string(legacyJSON), scan.ID); err != nil {
+		t.Fatalf("restore legacy report JSON without coverage metadata: %v", err)
+	}
+	saved, err := store.GetScanReport(ctx, scan.ID)
+	if err != nil || saved.SchemaVersion != report.ReportSchemaVersion || saved.ToolVersions["penta"] != "unknown" || saved.Coverage == nil || saved.Coverage.State != report.CoverageUnknown || len(saved.Limitations) == 0 {
+		t.Fatalf("legacy report was not normalized to explicit unknown coverage/limitations: report=%#v error=%v", saved, err)
+	}
+}
+
+func TestPersistScanReportPreservesUpstreamConfidenceInJSONAndGraphMetadata(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	scan := ScanRecord{
+		ID: "scan-upstream-confidence", EngagementID: "eng-upstream-confidence", EngagementName: "synthetic lab",
+		ProfileID: "web-application", Preset: "passive", Status: "running",
+		ScopeYAML: "engagement:\n  name: synthetic lab\n  authorized: true\n", Targets: []string{"127.0.0.1"},
+		StartedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
+	}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	var input report.Report
+	const raw = `{"generated_at":"2026-12-03T10:00:00Z","evidence":[{"id":"evidence-nmap-confidence","kind":"nmap_service","source_tool":"nmap","collector_id":"nmap","subject_id":"service-1","source_type":"nmap_service_probe","observation_type":"service_identification","observed_value":"http","interpretation":"Nmap identified service as http","upstream_confidence":"10"}]}`
+	if err := json.Unmarshal([]byte(raw), &input); err != nil {
+		t.Fatalf("decode report fixture: %v", err)
+	}
+	input.ID = scan.ID
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, input); err != nil {
+		t.Fatalf("PersistScanReport(): %v", err)
+	}
+	var reportJSON, graphJSON string
+	if err := store.db.QueryRowContext(ctx, `SELECT report_json FROM scan_reports WHERE scan_id=?`, scan.ID).Scan(&reportJSON); err != nil {
+		t.Fatalf("read saved report JSON: %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT metadata FROM graph_nodes WHERE scan_id=? AND type='evidence'`, scan.ID).Scan(&graphJSON); err != nil {
+		t.Fatalf("read evidence graph metadata: %v", err)
+	}
+	var reportFields struct {
+		Evidence []map[string]any `json:"evidence"`
+	}
+	if err := json.Unmarshal([]byte(reportJSON), &reportFields); err != nil || len(reportFields.Evidence) != 1 || reportFields.Evidence[0]["upstream_confidence"] != "10" {
+		t.Fatalf("saved report lost raw upstream confidence: fields=%#v error=%v", reportFields, err)
+	}
+	var graphFields map[string]any
+	if err := json.Unmarshal([]byte(graphJSON), &graphFields); err != nil || graphFields["upstream_confidence"] != "10" {
+		t.Fatalf("saved graph metadata lost raw upstream confidence: fields=%#v error=%v", graphFields, err)
 	}
 }
 
@@ -159,6 +293,14 @@ func TestPersistScanReportRedactsCookieAndSessionSecretsAcrossStorageViews(t *te
 	var graphMetadata map[string]any
 	if err := json.Unmarshal([]byte(persisted[2]), &graphMetadata); err != nil || graphMetadata["sha256"] != expectedDigest {
 		t.Fatalf("saved evidence graph digest = %#v, want %q (error=%v)", graphMetadata["sha256"], expectedDigest, err)
+	}
+	redaction, ok := graphMetadata["redaction"].(map[string]any)
+	if !ok || redaction["applied"] != true || redaction["policy"] != "credential-redaction-v1" {
+		t.Fatalf("saved evidence redaction metadata = %#v, want applied credential-redaction-v1 policy", graphMetadata["redaction"])
+	}
+	apiRedaction, ok := evidence.Metadata["redaction"].(map[string]any)
+	if !ok || apiRedaction["applied"] != true || apiRedaction["policy"] != "credential-redaction-v1" {
+		t.Fatalf("Dashboard evidence redaction metadata = %#v, want applied credential-redaction-v1 policy", evidence.Metadata["redaction"])
 	}
 	view, err := json.Marshal(evidence)
 	if err != nil {
@@ -388,6 +530,113 @@ func TestPersistScanReportRollsBackGraphAndEvidenceAfterInjectedWriteFailure(t *
 	}
 	if nodes != 2 || evidence != 1 {
 		t.Fatalf("failed report replacement changed row counts: graph nodes=%d evidence=%d", nodes, evidence)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_fixture_graph_node`); err != nil {
+		t.Fatalf("remove injected failure: %v", err)
+	}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, newer); err != nil {
+		t.Fatalf("retry report replacement after rollback: %v", err)
+	}
+	saved, err = store.GetScanReport(ctx, scan.ID)
+	if err != nil || saved.Title != "replacement snapshot" || len(saved.Assets) != 1 || saved.Assets[0].ID != "asset-new" || len(saved.Evidence) != 1 || saved.Evidence[0].ID != "evidence-new" {
+		t.Fatalf("retry did not persist replacement snapshot: saved=%#v error=%v", saved, err)
+	}
+}
+
+func TestConcurrentReadReportWhilePersistingSnapshots(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "penta.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open(writer): %v", err)
+	}
+	defer writer.Close()
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatalf("OpenReadOnly(): %v", err)
+	}
+	defer reader.Close()
+	ctx := context.Background()
+	startedAt := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	scan := ScanRecord{
+		ID: "scan-concurrent-report-read", EngagementID: "eng-concurrent-report-read", EngagementName: "local fixture",
+		ProfileID: "web-application", Status: "running", ScopeYAML: "engagement:\n  name: local fixture\n  authorized: true\n",
+		Targets: []string{"127.0.0.1"}, StartedAt: startedAt,
+	}
+	if err := writer.CreateScan(ctx, scan); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	makeReport := func(revision int) report.Report {
+		return report.Report{
+			ID: scan.ID, Title: fmt.Sprintf("revision %d", revision), GeneratedAt: startedAt.Add(time.Duration(revision) * time.Second),
+			Scope:    scanReportScope(scan),
+			Assets:   []report.Asset{{ID: fmt.Sprintf("asset-%d", revision), Type: "host", Name: "fixture host", EvidenceIDs: []string{fmt.Sprintf("evidence-%d", revision)}}},
+			Evidence: []report.Evidence{{ID: fmt.Sprintf("evidence-%d", revision), Kind: "fixture", Summary: fmt.Sprintf("revision %d", revision)}},
+		}
+	}
+	if err := writer.PersistScanReport(ctx, scan.ID, scan.EngagementID, makeReport(0)); err != nil {
+		t.Fatalf("PersistScanReport(initial): %v", err)
+	}
+
+	const readerCount, readsPerReader, writes = 3, 40, 12
+	start := make(chan struct{})
+	errorsFound := make(chan error, readerCount+1)
+	var activeWrite atomic.Bool
+	var writerDone atomic.Bool
+	var overlappingReads atomic.Int64
+	var group sync.WaitGroup
+	group.Add(1)
+	go func() {
+		defer group.Done()
+		<-start
+		activeWrite.Store(true)
+		for revision := 1; revision <= writes; revision++ {
+			if err := writer.PersistScanReport(ctx, scan.ID, scan.EngagementID, makeReport(revision)); err != nil {
+				errorsFound <- fmt.Errorf("persist revision %d: %w", revision, err)
+				activeWrite.Store(false)
+				writerDone.Store(true)
+				return
+			}
+		}
+		activeWrite.Store(false)
+		writerDone.Store(true)
+	}()
+	for readerIndex := 0; readerIndex < readerCount; readerIndex++ {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			<-start
+			for index := 0; index < readsPerReader; index++ {
+				snapshot, err := reader.GetScanReport(ctx, scan.ID)
+				if err != nil {
+					errorsFound <- fmt.Errorf("read report snapshot: %w", err)
+					return
+				}
+				var revision int
+				if _, err := fmt.Sscanf(snapshot.Title, "revision %d", &revision); err != nil || revision < 0 || revision > writes ||
+					len(snapshot.Assets) != 1 || snapshot.Assets[0].ID != fmt.Sprintf("asset-%d", revision) ||
+					len(snapshot.Evidence) != 1 || snapshot.Evidence[0].ID != fmt.Sprintf("evidence-%d", revision) ||
+					len(snapshot.Assets[0].EvidenceIDs) != 1 || snapshot.Assets[0].EvidenceIDs[0] != snapshot.Evidence[0].ID {
+					errorsFound <- fmt.Errorf("read inconsistent snapshot: %#v", snapshot)
+					return
+				}
+				if activeWrite.Load() && !writerDone.Load() {
+					overlappingReads.Add(1)
+				}
+			}
+		}()
+	}
+	close(start)
+	group.Wait()
+	close(errorsFound)
+	for err := range errorsFound {
+		t.Error(err)
+	}
+	if overlappingReads.Load() == 0 {
+		t.Fatal("no report read overlapped the active report replacement sequence")
+	}
+	final, err := reader.GetScanReport(ctx, scan.ID)
+	if err != nil || final.Title != fmt.Sprintf("revision %d", writes) {
+		t.Fatalf("final report snapshot = %#v, error=%v", final, err)
 	}
 }
 

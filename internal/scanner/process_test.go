@@ -55,8 +55,41 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 	case "stdin":
 		data, _ := io.ReadAll(os.Stdin)
 		_, _ = os.Stdout.Write(data)
+	case "empty":
+		os.Exit(0)
+	case "workspace":
+		workingDirectory, err := os.Getwd()
+		if err != nil {
+			os.Exit(97)
+		}
+		fmt.Fprint(os.Stdout, workingDirectory)
+	case "cancel-active":
+		readyFile := os.Getenv("PENTA_PROCESS_READY_FILE")
+		if readyFile == "" || os.WriteFile(readyFile, []byte("ready"), 0o600) != nil {
+			os.Exit(96)
+		}
+		time.Sleep(30 * time.Second)
 	default:
 		os.Exit(99)
+	}
+}
+
+func TestProcessRunnerRemovesIsolatedWorkspaceAfterExit(t *testing.T) {
+	workspace := t.TempDir()
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: workspace}
+	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
+		Environment: []string{"PENTA_PROCESS_HELPER_MODE=workspace"},
+	})
+	if result.Status != report.ExecutionCompleted {
+		t.Fatalf("workspace helper status = %s, reason=%q", result.Status, result.Reason)
+	}
+	workDir := strings.TrimSpace(string(result.Stdout))
+	base := filepath.Join(workspace, ".cache", "penta-process")
+	if !filepath.IsAbs(workDir) || !strings.HasPrefix(workDir, base+string(os.PathSeparator)) {
+		t.Fatalf("helper working directory %q is outside private workspace %q", workDir, base)
+	}
+	if _, err := os.Stat(workDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("isolated process directory remains after Run(): stat error = %v", err)
 	}
 }
 
@@ -120,6 +153,18 @@ func TestProcessRunnerCapturesSeparateStreams(t *testing.T) {
 	execution := result.ReportExecution("valid")
 	if execution.ToolName != "test helper" || execution.VersionDetectionStatus != report.VersionDetectionDetected || execution.Availability != report.ToolAvailabilityAvailable || execution.UsageStatus != report.ToolUsageUsed {
 		t.Fatalf("used tool snapshot = %#v", execution)
+	}
+}
+
+func TestProcessRunnerRecordsConfigurationValidationDuration(t *testing.T) {
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{Environment: []string{"PENTA_PROCESS_HELPER_MODE=success"}})
+	if result.Status != report.ExecutionCompleted || result.ConfigurationValidationDuration <= 0 {
+		t.Fatalf("configuration validation phase = %s / %s, want a completed process with a measured validation phase", result.Status, result.ConfigurationValidationDuration)
+	}
+	execution := result.ReportExecution("valid")
+	if execution.ConfigurationValidationDurationNS != result.ConfigurationValidationDuration.Nanoseconds() {
+		t.Fatalf("reported configuration validation duration = %d ns, process measurement = %d ns", execution.ConfigurationValidationDurationNS, result.ConfigurationValidationDuration.Nanoseconds())
 	}
 }
 
@@ -190,6 +235,63 @@ func TestProcessRunnerRecordsTimeoutAndCancellation(t *testing.T) {
 			t.Fatalf("result = %#v, want deadline outcome", result)
 		}
 	})
+}
+
+func TestProcessRunnerCancellationStopsActiveProcess(t *testing.T) {
+	readyFile := filepath.Join(t.TempDir(), "process-ready")
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	resultCh := make(chan ProcessResult, 1)
+	started := time.Now()
+	go func() {
+		resultCh <- runner.Run(ctx, "helper", helperArgs(), ProcessLimits{Environment: []string{
+			"PENTA_PROCESS_HELPER_MODE=cancel-active",
+			"PENTA_PROCESS_READY_FILE=" + readyFile,
+		}})
+	}()
+
+	readyDeadline := time.NewTimer(2 * time.Second)
+	defer readyDeadline.Stop()
+	readyPoll := time.NewTicker(5 * time.Millisecond)
+	defer readyPoll.Stop()
+	for {
+		if _, err := os.Stat(readyFile); err == nil {
+			break
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("stat helper readiness marker: %v", err)
+		}
+		select {
+		case result := <-resultCh:
+			t.Fatalf("helper exited before becoming cancellable: %#v", result)
+		case <-readyDeadline.C:
+			t.Fatal("helper did not become ready for cancellation")
+		case <-readyPoll.C:
+		}
+	}
+
+	cancel()
+	select {
+	case result := <-resultCh:
+		if result.Status != report.ExecutionCancelled || !result.Cancelled || result.TimedOut {
+			t.Fatalf("active cancellation result = %#v", result)
+		}
+		if elapsed := time.Since(started); elapsed > time.Second {
+			t.Fatalf("Run() took %s to stop after cancellation", elapsed)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not stop after cancelling an active helper process")
+	}
+}
+
+func TestProcessRunnerReportsEmptyOutput(t *testing.T) {
+	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
+	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
+		Environment: []string{"PENTA_PROCESS_HELPER_MODE=empty"},
+	})
+	if result.Status != report.ExecutionCompleted || result.OutputAvailable || len(result.Stdout) != 0 || len(result.Stderr) != 0 || result.OutputTruncated {
+		t.Fatalf("empty-output process result = %#v", result)
+	}
 }
 
 func TestProcessRunnerTimeoutStopsDescendantsHoldingOutputPipes(t *testing.T) {

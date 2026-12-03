@@ -226,6 +226,22 @@ func TestApplyConfidencePolicyDoesNotCombineDifferentSubjects(t *testing.T) {
 	}
 }
 
+func TestApplyConfidencePolicyLeavesUnlinkedClaimsUnknown(t *testing.T) {
+	asset := Asset{ID: "host-without-evidence", Type: "host", Confidence: 0.9, ConfidenceClass: ConfidenceVerified, VerificationStatus: VerificationVerified}
+	asset.Services = []Service{{ID: "service-without-evidence", Port: 443, Protocol: "tcp", Confidence: 0.9, ConfidenceClass: ConfidenceVerified, VerificationStatus: VerificationVerified}}
+	_, assets, _, _ := ApplyConfidencePolicy(nil, []Asset{asset}, nil, nil)
+	if len(assets) != 1 || len(assets[0].Services) != 1 {
+		t.Fatalf("normalized assets = %#v", assets)
+	}
+	if assets[0].Confidence != 0 || assets[0].ConfidenceClass != ConfidenceUnknown || assets[0].VerificationStatus != VerificationUnknown {
+		t.Errorf("asset without evidence assessment = %#v", assets[0])
+	}
+	service := assets[0].Services[0]
+	if service.Confidence != 0 || service.ConfidenceClass != ConfidenceUnknown || service.VerificationStatus != VerificationUnknown {
+		t.Errorf("service without evidence assessment = %#v", service)
+	}
+}
+
 func TestNormalizeAssessmentFillsOnlyMissingValues(t *testing.T) {
 	for _, test := range []struct {
 		name             string

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -52,7 +53,7 @@ func TestNucleiArgsPinLocalTemplatesAndDisableUpdatesAndCallbacks(t *testing.T) 
 		t.Fatal(err)
 	}
 	joined := strings.Join(args, " ")
-	for _, expected := range []string{"-u https://example.org", "-jsonl", "-t " + root, "-duc", "-no-interactsh", "-omit-raw", "-rl 3", "-c 2", "-timeout 8", "-retries 0"} {
+	for _, expected := range []string{"-u https://example.org", "-jsonl", "-t " + root, "-duc", "-no-interactsh", "-omit-raw", "-disable-redirects", "-rl 3", "-c 2", "-timeout 8", "-retries 0"} {
 		if !strings.Contains(joined, expected) {
 			t.Errorf("Nuclei args %q missing %q", joined, expected)
 		}
@@ -121,6 +122,114 @@ func TestNucleiRejectsTemplateWorkspaceDifferentFromRunnerWorkspace(t *testing.T
 	if result.Status != report.ExecutionFailedStart || !strings.Contains(result.Reason, "workspace") {
 		t.Fatalf("Nuclei accepted mismatched workspaces: %#v", result)
 	}
+}
+
+func TestNucleiAdapterMeasuresFixtureParsingAndNormalization(t *testing.T) {
+	if os.PathSeparator == '\\' {
+		t.Skip("shell helper fixture is Unix-specific")
+	}
+	workspace := t.TempDir()
+	root := filepath.Join(workspace, "templates", "nuclei-safe")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "health.yaml"), []byte(safeTemplate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(workspace, "nuclei-fixture")
+	output := `{"template-id":"penta-health-endpoint","info":{"name":"Health endpoint","severity":"info"},"type":"http","host":"127.0.0.1","matched-at":"http://127.0.0.1/health"}`
+	if err := os.WriteFile(binary, []byte("#!/bin/sh\nprintf '%s\\n' '"+output+"'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	task := scanner.Task{
+		ModuleID: "web-template-audit", Target: target.Target{Kind: target.KindAddress, Host: "127.0.0.1", Scheme: "http", Port: 80},
+		Port: 80, Action: scope.ActionActive, Method: "NUCLEI_HTTP_SAFE", Category: "vulnerability",
+		Rate: 1, Concurrency: 1, HostsRequested: 1, Preset: "standard", Timeout: time.Second,
+		AuthorizedScope: scope.Scope{
+			Engagement: scope.Engagement{Name: "local Nuclei timing fixture", Authorized: true},
+			Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+			Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{80}, AllowedMethods: []string{"NUCLEI_HTTP_SAFE"}, AllowedCategories: []string{"vulnerability"}},
+		},
+	}
+	result := (Adapter{
+		Runner:    &scanner.ProcessRunner{Tools: nucleiInstalledToolResolver{path: binary}, Workspace: workspace},
+		Workspace: workspace, TemplateRoot: root,
+	}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || result.ParsingDuration <= 0 || result.NormalizationDuration <= 0 {
+		t.Fatalf("Nuclei fixture outcome = status %s, parse %s, normalize %s, reason %q", result.Status, result.ParsingDuration, result.NormalizationDuration, result.Reason)
+	}
+}
+
+func TestNucleiDeniesOutOfScopeTargetAndDNSAnswerBeforeToolStart(t *testing.T) {
+	workspace := t.TempDir()
+	root := filepath.Join(workspace, "templates", "nuclei-safe")
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "health.yaml"), []byte(safeTemplate), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name              string
+		host              string
+		resolvedAddresses []netip.Addr
+		wantResolveCalls  int
+	}{
+		{name: "domain excluded by current scope", host: "outside.example.test"},
+		{name: "DNS answer excluded by current scope", host: "example.org", resolvedAddresses: []netip.Addr{netip.MustParseAddr("192.0.2.11")}, wantResolveCalls: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			toolResolver := &nucleiToolResolverProbe{}
+			resolver := &nucleiResolverProbe{addresses: test.resolvedAddresses}
+			adapter := Adapter{
+				Runner: &scanner.ProcessRunner{Tools: toolResolver, Workspace: workspace}, Resolver: resolver,
+				Workspace: workspace, TemplateRoot: root,
+			}
+			task := scanner.Task{
+				ModuleID: "web-template-audit", Target: target.Target{Kind: target.KindDomain, Host: test.host, Scheme: "https", Port: 443},
+				Port: 443, Action: scope.ActionActive, Method: "NUCLEI_HTTP_SAFE", Category: "vulnerability",
+				Rate: 5, Concurrency: 2, HostsRequested: 1, Preset: "standard", Timeout: 5 * time.Second,
+				AuthorizedScope: scope.Scope{
+					Engagement: scope.Engagement{Name: "Nuclei scope fixture", Authorized: true},
+					Targets:    scope.Targets{Domains: []string{"example.org"}, IPs: []string{"192.0.2.10"}},
+					Policy:     scope.Policy{ActiveScanning: true, MaxRate: 5, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"NUCLEI_HTTP_SAFE"}, AllowedCategories: []string{"vulnerability"}},
+				},
+			}
+			result := adapter.Run(context.Background(), task)
+			if result.Status != report.ExecutionDeniedScope || resolver.calls != test.wantResolveCalls || toolResolver.calls != 0 {
+				t.Fatalf("scope denial reached an unauthorized phase: status=%s resolver_calls=%d tool_calls=%d reason=%q", result.Status, resolver.calls, toolResolver.calls, result.Reason)
+			}
+		})
+	}
+}
+
+type nucleiResolverProbe struct {
+	addresses []netip.Addr
+	calls     int
+}
+
+func (resolver *nucleiResolverProbe) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	resolver.calls++
+	return append([]netip.Addr(nil), resolver.addresses...), nil
+}
+
+type nucleiToolResolverProbe struct{ calls int }
+
+type nucleiInstalledToolResolver struct{ path string }
+
+func (resolver nucleiInstalledToolResolver) StatusForIDs(_ context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
+	if len(ids) != 1 || ids[0] != "nuclei" {
+		return nil, fmt.Errorf("unexpected Tool Manager IDs: %v", ids)
+	}
+	return []toolmanager.ToolStatus{{ToolID: "nuclei", Status: toolmanager.StatusInstalled, Version: "fixture-1", Path: resolver.path}}, nil
+}
+
+func (resolver *nucleiToolResolverProbe) StatusForIDs(_ context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
+	resolver.calls++
+	if len(ids) != 1 || ids[0] != "nuclei" {
+		return nil, fmt.Errorf("unexpected Tool Manager IDs: %v", ids)
+	}
+	return []toolmanager.ToolStatus{{ToolID: "nuclei", Status: toolmanager.StatusInstalled}}, nil
 }
 
 func TestRepositorySafeTemplateSetIsExplicitAndVersioned(t *testing.T) {

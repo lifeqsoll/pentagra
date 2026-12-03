@@ -241,11 +241,12 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	results := make(map[string]scanner.TaskResult)
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
-	persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	finalizationStarted := time.Now()
 	status := scanStatus(cmd.Context(), results)
 	finalReport := buildScanReport(scanID, profileID, plan, results, dependencies.AppVersion)
-	summary, _ := json.Marshal(scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results)})
-	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, engagementID, status, summary, finalReport))
+	summary := scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results)}
+	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, engagementID, status, summary, checkpointPersistence, finalizationStarted, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("scan %s: persist progress: %w", scanID, persistErr)
 	}
@@ -446,9 +447,14 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	if savedReportErr == nil {
 		savedReportForCompatibility = &savedReport
 	}
-	checkpointCompatible := checkpointConfigurationCompatible(storedPlan, fullPlan, savedReportForCompatibility)
+	priorAttempts, err := store.ListScanAttempts(cmd.Context(), scanID)
+	if err != nil {
+		return fmt.Errorf("load saved scan attempt metadata: %w", err)
+	}
+	priorSchemaVersion := priorAttempts[len(priorAttempts)-1].SchemaVersion
+	checkpointCompatible := checkpointConfigurationCompatible(storedPlan, fullPlan, savedReportForCompatibility) && checkpointSchemaCompatible(priorSchemaVersion, savedReportForCompatibility)
 	if !checkpointCompatible {
-		const warning = "Saved task observations were not reused because the effective configuration or authorization scope changed."
+		const warning = "Saved task observations were not reused because the effective configuration, authorization scope, or report schema changed."
 		fullPlan.Warnings = append(append([]string(nil), fullPlan.Warnings...), warning)
 		basePlan.Warnings = append(append([]string(nil), basePlan.Warnings...), warning)
 	}
@@ -540,14 +546,15 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	}
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
-	persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	finalizationStarted := time.Now()
 	status := scanStatus(cmd.Context(), results)
 	if status == "completed" && len(basePlan.Tasks) == 0 {
 		status = "completed"
 	}
 	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
-	summary, _ := json.Marshal(scanSummary{Status: status, TaskCount: len(storedPlan.Tasks), ResultCount: len(results)})
-	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, saved.EngagementID, status, summary, finalReport))
+	summary := scanSummary{Status: status, TaskCount: len(storedPlan.Tasks), ResultCount: len(results)}
+	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, saved.EngagementID, status, summary, checkpointPersistence, finalizationStarted, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("resume %s: persist progress: %w", scanID, persistErr)
 	}
@@ -566,9 +573,11 @@ func failStartedResume(store *storage.Store, scanID string, cause error) error {
 }
 
 type scanSummary struct {
-	Status      string `json:"status"`
-	TaskCount   int    `json:"task_count"`
-	ResultCount int    `json:"result_count"`
+	Status                 string `json:"status"`
+	TaskCount              int    `json:"task_count"`
+	ResultCount            int    `json:"result_count"`
+	PersistenceDurationNS  *int64 `json:"persistence_duration_ns,omitempty"`
+	FinalizationDurationNS *int64 `json:"finalization_duration_ns,omitempty"`
 }
 
 func openScanStore(dependencies scanDependencies, root string) (*storage.Store, error) {
@@ -774,15 +783,32 @@ func (budget *scanFinalizationBudget) Close() {
 	}
 }
 
-func finalizeScanReport(budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID, status string, summary []byte, finalReport report.Report) error {
+func finalizeScanReport(budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID, status string, summary scanSummary, checkpointPersistence time.Duration, finalizationStarted time.Time, finalReport report.Report) error {
 	finalizeCtx, cancel := budget.Context()
 	defer cancel()
+	if finalizationStarted.IsZero() {
+		finalizationStarted = time.Now()
+	}
+	persistenceStarted := time.Now()
 	reportErr := store.PersistScanReport(finalizeCtx, scanID, engagementID, finalReport)
-	statusErr := store.UpdateScanStatus(finalizeCtx, scanID, status, time.Now().UTC(), summary)
+	checkpointPersistence += time.Since(persistenceStarted)
+	summary.PersistenceDurationNS = durationNanoseconds(checkpointPersistence)
+	summary.FinalizationDurationNS = durationNanoseconds(time.Since(finalizationStarted))
+	encodedSummary, summaryErr := json.Marshal(summary)
+	statusErr := store.UpdateScanStatus(finalizeCtx, scanID, status, time.Now().UTC(), encodedSummary)
 	return errors.Join(
 		persistenceFailure("could not persist the final scan report", reportErr),
+		persistenceFailure("could not encode the final scan summary", summaryErr),
 		persistenceFailure("could not finalize the scan status", statusErr),
 	)
+}
+
+func durationNanoseconds(duration time.Duration) *int64 {
+	if duration < 0 {
+		return nil
+	}
+	value := int64(duration)
+	return &value
 }
 
 func persistenceFailure(message string, cause error) error {
@@ -806,9 +832,10 @@ func shouldPersistProgressReport(completed, total int) bool {
 	return completed%interval == 0
 }
 
-func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) error {
+func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) (time.Duration, error) {
 	var mu sync.Mutex
 	var firstErr error
+	var persistenceDuration time.Duration
 	completed := 0
 	progress := func(taskResult scanner.TaskResult) {
 		mu.Lock()
@@ -836,17 +863,23 @@ func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, sto
 			attemptTask.Status, attemptTask.Reason = string(attemptResult.Status), attemptResult.Reason
 			attemptTask.ResultJSON = attemptEncoded
 			attemptTask.StartedAt, attemptTask.CompletedAt = attemptResult.StartedAt, attemptResult.CompletedAt
+			persistenceStarted := time.Now()
 			err = store.UpsertTaskForAttempt(safeContext, scanID, attemptNumber, currentTask, attemptTask)
+			persistenceDuration += time.Since(persistenceStarted)
 		}
 		if err == nil && shouldPersistProgressReport(completed, len(plan.Tasks)) {
 			currentReport := buildScanReport(scanID, plan.ProfileID, plan, results, appVersion)
+			persistenceStarted := time.Now()
 			err = store.PersistScanReport(safeContext, scanID, engagementID, currentReport)
+			persistenceDuration += time.Since(persistenceStarted)
 		}
 		if err == nil {
 			var summary []byte
-			summary, err = json.Marshal(scanSummary{Status: "running", TaskCount: len(plan.Tasks), ResultCount: len(results)})
+			summary, err = json.Marshal(scanSummary{Status: "running", TaskCount: len(plan.Tasks), ResultCount: len(results), PersistenceDurationNS: durationNanoseconds(persistenceDuration)})
 			if err == nil {
+				persistenceStarted := time.Now()
 				err = store.UpdateScanStatus(safeContext, scanID, "running", time.Time{}, summary)
+				persistenceDuration += time.Since(persistenceStarted)
 			}
 		}
 		if err != nil && firstErr == nil {
@@ -854,7 +887,7 @@ func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, sto
 		}
 	}
 	_ = (scanner.Scheduler{}).Run(ctx, plan, adapters, limits, progress)
-	return firstErr
+	return persistenceDuration, firstErr
 }
 
 func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[string]scanner.TaskResult, appVersions ...string) report.Report {
@@ -896,7 +929,7 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 	}
 	result := report.Report{
 		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
-		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...)},
+		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...), Restrictions: cloneScopeRestrictions(plan.ScopeRestrictions)},
 		Methodology:     []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
 		ExecutionStatus: scanExecutionOutcome(len(plan.Tasks), resultList),
 		ToolVersions:    toolVersions, Tools: toolSnapshots,
@@ -916,6 +949,7 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 		result.ModuleExecutions = append(result.ModuleExecutions, report.ModuleExecution{
 			ID: task.TaskID, ModuleID: task.ModuleID, ModuleVersion: taskVersionOrUnknown(task.ModuleVersion), ToolID: moduleToolID(task.ModuleID), Status: task.Status,
 			Reason: task.Reason, Failure: task.Failure, StartedAt: task.StartedAt, CompletedAt: task.CompletedAt, DurationMS: task.DurationMS,
+			ParsingDurationNS: int64(task.ParsingDuration), NormalizationDurationNS: int64(task.NormalizationDuration),
 			Processes: append([]report.ProcessExecution(nil), task.ProcessExecutions...),
 			Checks:    append([]report.CheckResult(nil), task.Checks...),
 		})
@@ -990,6 +1024,18 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 	return result
 }
 
+func cloneScopeRestrictions(input *report.ScopeRestrictions) *report.ScopeRestrictions {
+	if input == nil {
+		return nil
+	}
+	result := *input
+	result.AllowedPorts = append([]int(nil), input.AllowedPorts...)
+	result.AllowedMethods = append([]string(nil), input.AllowedMethods...)
+	result.AllowedCategories = append([]string(nil), input.AllowedCategories...)
+	result.TimeWindows = append([]report.ScopeTimeWindow(nil), input.TimeWindows...)
+	return &result
+}
+
 func decodeStoredTaskResult(stored storage.StoredScanTask, expected scanner.Task) (scanner.TaskResult, bool, error) {
 	if len(stored.ResultJSON) == 0 {
 		return scanner.TaskResult{}, false, nil
@@ -1014,6 +1060,21 @@ func checkpointConfigurationCompatible(storedPlan, currentPlan scanner.Plan, sav
 		storedDigest = savedReport.Reproducibility.ConfigurationDigest
 	}
 	return storedDigest == scanConfigurationDigest(currentPlan)
+}
+
+func checkpointSchemaCompatible(attemptSchemaVersion string, savedReport *report.Report) bool {
+	currentSchemaVersion := report.ReportSchemaVersion
+	attemptSchemaVersion = strings.TrimSpace(attemptSchemaVersion)
+	reportSchemaVersion := ""
+	if savedReport != nil {
+		reportSchemaVersion = strings.TrimSpace(savedReport.ToolVersions["report_schema"])
+	}
+	for _, version := range []string{attemptSchemaVersion, reportSchemaVersion} {
+		if version != "" && version != "legacy" && version != "unknown" && version != currentSchemaVersion {
+			return false
+		}
+	}
+	return attemptSchemaVersion == currentSchemaVersion || reportSchemaVersion == currentSchemaVersion
 }
 
 func scanExecutionOutcome(plannedTasks int, results []scanner.TaskResult) report.ExecutionStatus {

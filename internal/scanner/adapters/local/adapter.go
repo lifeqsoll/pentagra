@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"penta/internal/audit"
@@ -43,6 +44,31 @@ type ManagedCommandRunner struct {
 	Timeout time.Duration
 }
 
+type processOutcomeRecorderKey struct{}
+
+type processOutcomeRecorder struct {
+	mu         sync.Mutex
+	executions []report.ProcessExecution
+}
+
+func (recorder *processOutcomeRecorder) record(execution report.ProcessExecution) {
+	if recorder == nil {
+		return
+	}
+	recorder.mu.Lock()
+	recorder.executions = append(recorder.executions, execution)
+	recorder.mu.Unlock()
+}
+
+func (recorder *processOutcomeRecorder) snapshot() []report.ProcessExecution {
+	if recorder == nil {
+		return nil
+	}
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+	return append([]report.ProcessExecution(nil), recorder.executions...)
+}
+
 func (runner ManagedCommandRunner) Run(ctx context.Context, toolID string, args []string) ([]byte, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -55,6 +81,9 @@ func (runner ManagedCommandRunner) Run(ctx context.Context, toolID string, args 
 		timeout = 3 * time.Second
 	}
 	result := runner.Runner.Run(ctx, toolID, args, scanner.ProcessLimits{Timeout: timeout, MaxOutputBytes: 1 << 20})
+	if recorder, ok := ctx.Value(processOutcomeRecorderKey{}).(*processOutcomeRecorder); ok {
+		recorder.record(result.ReportExecution(""))
+	}
 	if result.Status == report.ExecutionCompleted {
 		return result.Stdout, nil
 	}
@@ -111,16 +140,18 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if adapter.Collector == nil {
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "local inventory source provider is unavailable"}
 	}
+	processOutcomes := &processOutcomeRecorder{}
+	ctx = context.WithValue(ctx, processOutcomeRecorderKey{}, processOutcomes)
 	snapshot, err := adapter.Collector.CollectModule(ctx, task.ModuleID)
 	if err != nil {
 		if ctx.Err() != nil {
-			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "local inventory collection was cancelled"}
+			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "local inventory collection was cancelled", ProcessExecutions: processOutcomes.snapshot()}
 		}
-		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error())}
+		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: security.Redact(err.Error()), ProcessExecutions: processOutcomes.snapshot()}
 	}
 	snapshot, encoded, err := sanitizeSnapshot(snapshot)
 	if err != nil {
-		return scanner.ModuleResult{Status: report.ExecutionFailedParse, Reason: "local inventory could not be encoded safely"}
+		return scanner.ModuleResult{Status: report.ExecutionFailedParse, Reason: "local inventory could not be encoded safely", ProcessExecutions: processOutcomes.snapshot()}
 	}
 	now := time.Now().UTC()
 	if adapter.Now != nil {
@@ -133,7 +164,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		Summary: fmt.Sprintf("Allowlisted local observations for %s with per-source collection status.", task.ModuleID),
 		Content: encoded, CollectedAt: now, SHA256: digest(encoded),
 	}
-	result := scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{evidence}}
+	result := scanner.ModuleResult{Status: report.ExecutionCompleted, Evidence: []report.Evidence{evidence}, ProcessExecutions: processOutcomes.snapshot()}
 	result.Reason = sourceDegradationReason(snapshot.Sources)
 	if (task.ModuleID == "container-inventory" || task.ModuleID == "kubernetes-inventory") && result.Reason != "" {
 		result.Status = report.ExecutionPartial
@@ -142,7 +173,7 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	if task.ModuleID == "core-inventory" {
 		statusEvidence, statusReason, toolSnapshots := adapter.coreToolEvidence(ctx, now)
 		if ctx.Err() != nil {
-			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "local inventory collection was cancelled during Tool Manager status lookup"}
+			return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "local inventory collection was cancelled during Tool Manager status lookup", ProcessExecutions: processOutcomes.snapshot()}
 		}
 		result.Evidence = append(result.Evidence, statusEvidence)
 		result.ToolSnapshots = append(result.ToolSnapshots, toolSnapshots...)

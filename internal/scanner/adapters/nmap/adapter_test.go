@@ -25,7 +25,7 @@ const nmapFixture = `<?xml version="1.0"?>
   <host><status state="up"/><address addr="192.0.2.10" addrtype="ipv4"/>
     <hostnames><hostname name="app.example.org" type="PTR"/></hostnames>
     <ports>
-      <port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.25.2"/></port>
+      <port protocol="tcp" portid="80"><state state="open" reason="syn-ack"/><service name="http" product="nginx" version="1.25.2" conf="10"/></port>
       <port protocol="tcp" portid="443"><state state="closed" reason="reset"/><service name="https" tunnel="ssl"/></port>
       <port protocol="udp" portid="53"><state state="filtered" reason="no-response"/></port>
     </ports>
@@ -43,6 +43,23 @@ type resolverStub struct {
 type statusResolverStub struct{ status toolmanager.ToolStatus }
 
 type countingRequestGate struct{ calls int }
+
+type countingNmapResolver struct{ calls int }
+
+func (resolver *countingNmapResolver) LookupNetIP(context.Context, string, string) ([]netip.Addr, error) {
+	resolver.calls++
+	return nil, nil
+}
+
+type countingNmapToolResolver struct{ calls int }
+
+func (resolver *countingNmapToolResolver) StatusForIDs(_ context.Context, ids []string) ([]toolmanager.ToolStatus, error) {
+	resolver.calls++
+	if len(ids) != 1 || ids[0] != "nmap" {
+		return nil, fmt.Errorf("unexpected tool resolution request: %v", ids)
+	}
+	return []toolmanager.ToolStatus{{ToolID: "nmap", Status: toolmanager.StatusMissing}}, nil
+}
 
 func (gate *countingRequestGate) Wait(ctx context.Context) error {
 	gate.calls++
@@ -83,6 +100,17 @@ func TestParseXMLReadsIPv4IPv6PortStatesAndServiceMetadata(t *testing.T) {
 	}
 	if ports[443].Tunnel != "ssl" {
 		t.Fatalf("Nmap TLS tunnel metadata was not parsed: %#v", ports[443])
+	}
+	portJSON, err := json.Marshal(ports[80])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var portFields map[string]any
+	if err := json.Unmarshal(portJSON, &portFields); err != nil {
+		t.Fatal(err)
+	}
+	if portFields["UpstreamConfidence"] != "10" {
+		t.Fatalf("raw Nmap service confidence = %#v, want original value %q", portFields["UpstreamConfidence"], "10")
 	}
 }
 
@@ -292,6 +320,9 @@ func TestNmapAdapterPreservesValidPartialXMLOnTimeout(t *testing.T) {
 		!result.ProcessExecutions[0].TimedOut || !result.ProcessExecutions[0].OutputAvailable {
 		t.Fatalf("process outcome did not preserve version, timeout, output and parser state: %#v", result.ProcessExecutions)
 	}
+	if result.ParsingDuration <= 0 || result.NormalizationDuration <= 0 {
+		t.Fatalf("Nmap adapter did not measure partial XML parsing and normalization: parse=%s normalize=%s", result.ParsingDuration, result.NormalizationDuration)
+	}
 }
 
 func TestBuildArgsUsesScopedConnectAndStructuredOutput(t *testing.T) {
@@ -462,7 +493,7 @@ func TestNormalizeCreatesEvidenceAndGraphRelations(t *testing.T) {
 }
 
 func TestNormalizeTreatsNmapBannerAsSelfReportedObservation(t *testing.T) {
-	fixture := `<?xml version="1.0"?><nmaprun scanner="nmap"><host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="8080"><state state="open" reason="syn-ack"/><service name="http" product="PHP" version="7.4.33"/></port></ports></host></nmaprun>`
+	fixture := `<?xml version="1.0"?><nmaprun scanner="nmap"><host><status state="up"/><address addr="127.0.0.1" addrtype="ipv4"/><ports><port protocol="tcp" portid="8080"><state state="open" reason="syn-ack"/><service name="http" product="PHP" version="7.4.33" conf="10"/></port></ports></host></nmaprun>`
 	hosts, err := ParseXML([]byte(fixture))
 	if err != nil {
 		t.Fatal(err)
@@ -481,17 +512,33 @@ func TestNormalizeTreatsNmapBannerAsSelfReportedObservation(t *testing.T) {
 	if service.Confidence != 0 {
 		t.Errorf("self-reported banner confidence = %.2f, want unknown numeric confidence", service.Confidence)
 	}
-	var bannerEvidence, portEvidence report.Evidence
+	var bannerEvidence, portEvidence, identificationEvidence report.Evidence
 	for _, evidence := range result.Evidence {
 		switch evidence.ObservationType {
 		case "service_banner":
 			bannerEvidence = evidence
 		case "port_state":
 			portEvidence = evidence
+		case "service_identification":
+			identificationEvidence = evidence
 		}
 	}
-	if bannerEvidence.ID == "" || portEvidence.ID == "" {
+	if bannerEvidence.ID == "" || portEvidence.ID == "" || identificationEvidence.ID == "" {
 		t.Fatalf("service identity and port state were not recorded as separate observations: %#v", result.Evidence)
+	}
+	identificationJSON, err := json.Marshal(identificationEvidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var identificationFields map[string]any
+	if err := json.Unmarshal(identificationJSON, &identificationFields); err != nil {
+		t.Fatal(err)
+	}
+	if identificationFields["upstream_confidence"] != "10" {
+		t.Fatalf("Nmap's original confidence was not retained on its identification evidence: %s", identificationJSON)
+	}
+	if identificationEvidence.ConfidenceClass != report.ConfidenceInferred || bannerEvidence.ConfidenceClass != report.ConfidenceSelfReported {
+		t.Fatalf("upstream tool confidence was mixed with PENTAGRA confidence: identification=%#v banner=%#v", identificationEvidence, bannerEvidence)
 	}
 	if bannerEvidence.SourceType != report.EvidenceSourceSelfReported || bannerEvidence.CollectorID != "nmap" || bannerEvidence.ObservationType != "service_banner" {
 		t.Errorf("banner provenance = %#v", bannerEvidence)
@@ -572,6 +619,20 @@ func TestNormalizeDoesNotPromoteRepeatedOrInvalidServiceBanners(t *testing.T) {
 			name:      "missing banner remains unknown",
 			hosts:     []Host{{Address: "127.0.0.1", State: "up", Ports: []Port{{Port: 8080, Protocol: "tcp", State: "open"}}}},
 			wantClass: report.ConfidenceUnknown,
+		},
+		{
+			name: "consistent service banner remains self-reported",
+			hosts: []Host{{Address: "127.0.0.1", State: "up", Ports: []Port{{
+				Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "nginx", Version: "1.25.2",
+			}}}},
+			wantVersion: "nginx 1.25.2", wantBanners: 1, wantClass: report.ConfidenceSelfReported,
+		},
+		{
+			name: "missing version keeps only the self-reported product",
+			hosts: []Host{{Address: "127.0.0.1", State: "up", Ports: []Port{{
+				Port: 8080, Protocol: "tcp", State: "open", Service: "http", Product: "nginx",
+			}}}},
+			wantVersion: "nginx", wantBanners: 1, wantClass: report.ConfidenceSelfReported,
 		},
 		{
 			name:        "invalid version is retained as a self-reported string",
@@ -770,6 +831,26 @@ func TestAuthorizedAddressFilterUsesOnlyExplicitlyScopedIPs(t *testing.T) {
 	resolved := filterAuthorizedAddresses(task, addresses)
 	if len(resolved) != 1 || resolved[0] != "192.0.2.10" {
 		t.Fatalf("authorized targets = %v", resolved)
+	}
+}
+
+func TestNmapDeniesOutOfScopeIPBeforeToolResolutionOrDNS(t *testing.T) {
+	toolResolver := &countingNmapToolResolver{}
+	dnsResolver := &countingNmapResolver{}
+	task := scanner.Task{
+		ModuleID: "network-service-audit", Target: target.Target{Kind: target.KindAddress, Host: "198.51.100.4"},
+		Port: 443, Action: scope.ActionActive, Method: "NETWORK_SERVICE_AUDIT", Category: "network",
+		Rate: 1, Concurrency: 1, HostsRequested: 1, Preset: "standard", Timeout: time.Second,
+		AuthorizedScope: scope.Scope{
+			Engagement: scope.Engagement{Name: "Nmap denied target fixture", Authorized: true},
+			Targets:    scope.Targets{IPs: []string{"192.0.2.10"}},
+			Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"NETWORK_SERVICE_AUDIT"}, AllowedCategories: []string{"network"}},
+		},
+	}
+	runner := &scanner.ProcessRunner{Tools: toolResolver, Workspace: t.TempDir()}
+	result := (Adapter{Runner: runner, Resolver: dnsResolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || toolResolver.calls != 0 || dnsResolver.calls != 0 {
+		t.Fatalf("out-of-scope Nmap target reached a resolver or tool: status=%s tool calls=%d DNS calls=%d reason=%q", result.Status, toolResolver.calls, dnsResolver.calls, result.Reason)
 	}
 }
 

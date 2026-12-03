@@ -740,7 +740,10 @@ func (r Runner) baseReport(profile profiles.Profile, targets []string, authorize
 	return report.Report{
 		ID:    fmt.Sprintf("penta-%s-%s", profile.ID, generatedAt.Format("20060102T150405.000000000Z")),
 		Title: profile.Name + " profile report", Summary: "Evidence-backed read-only observations; no vulnerability findings are inferred from metadata.",
-		GeneratedAt: generatedAt, Scope: report.AuditScope{Engagement: authorized.Engagement.Name, Targets: targets, Exclusions: scopeExclusions(authorized)},
+		GeneratedAt: generatedAt, Scope: report.AuditScope{
+			Engagement: authorized.Engagement.Name, Targets: targets, Exclusions: scopeExclusions(authorized),
+			Restrictions: report.ScopeRestrictionsFromPolicy(authorized.Policy),
+		},
 		Methodology: []string{methodology}, Appendix: []string{profile.Description},
 		Assets: []report.Asset{}, Evidence: []report.Evidence{}, Findings: []report.Finding{},
 	}

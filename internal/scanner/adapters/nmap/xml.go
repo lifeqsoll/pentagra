@@ -31,25 +31,27 @@ type Host struct {
 }
 
 type ServiceClaim struct {
-	Service   string
-	Tunnel    string
-	Product   string
-	Version   string
-	ExtraInfo string
+	Service            string
+	Tunnel             string
+	Product            string
+	Version            string
+	ExtraInfo          string
+	UpstreamConfidence string
 }
 
 type Port struct {
-	Port          int
-	Protocol      string
-	State         string
-	Reason        string
-	Service       string
-	Tunnel        string
-	Product       string
-	Version       string
-	ExtraInfo     string
-	Scripts       []ScriptResult
-	ServiceClaims []ServiceClaim
+	Port               int
+	Protocol           string
+	State              string
+	Reason             string
+	Service            string
+	Tunnel             string
+	Product            string
+	Version            string
+	ExtraInfo          string
+	UpstreamConfidence string
+	Scripts            []ScriptResult
+	ServiceClaims      []ServiceClaim
 }
 
 type wireHost struct {
@@ -73,11 +75,12 @@ type wireHost struct {
 				Reason string `xml:"reason,attr"`
 			} `xml:"state"`
 			Service struct {
-				Name      string `xml:"name,attr"`
-				Tunnel    string `xml:"tunnel,attr"`
-				Product   string `xml:"product,attr"`
-				Version   string `xml:"version,attr"`
-				ExtraInfo string `xml:"extrainfo,attr"`
+				Name       string `xml:"name,attr"`
+				Tunnel     string `xml:"tunnel,attr"`
+				Product    string `xml:"product,attr"`
+				Version    string `xml:"version,attr"`
+				ExtraInfo  string `xml:"extrainfo,attr"`
+				Confidence string `xml:"conf,attr"`
 			} `xml:"service"`
 			Scripts []wireScript `xml:"script"`
 		} `xml:"port"`
@@ -203,7 +206,8 @@ func normalizeHost(raw wireHost) (Host, bool, error) {
 			Service: safeText(rawPort.Service.Name), Product: safeText(rawPort.Service.Product),
 			Tunnel:  safeText(strings.ToLower(rawPort.Service.Tunnel)),
 			Version: safeText(rawPort.Service.Version), ExtraInfo: safeText(rawPort.Service.ExtraInfo),
-			Scripts: normalizeScriptResults(rawPort.Scripts),
+			UpstreamConfidence: safeText(rawPort.Service.Confidence),
+			Scripts:            normalizeScriptResults(rawPort.Scripts),
 		}
 		if claim := serviceClaimFromPort(portRecord); claim != (ServiceClaim{}) {
 			portRecord.ServiceClaims = []ServiceClaim{claim}
@@ -349,7 +353,7 @@ func portKey(port Port) string {
 func serviceClaimFromPort(port Port) ServiceClaim {
 	return ServiceClaim{
 		Service: port.Service, Tunnel: port.Tunnel, Product: port.Product,
-		Version: port.Version, ExtraInfo: port.ExtraInfo,
+		Version: port.Version, ExtraInfo: port.ExtraInfo, UpstreamConfidence: port.UpstreamConfidence,
 	}
 }
 
@@ -379,8 +383,8 @@ func mergeServiceClaims(groups ...[]ServiceClaim) []ServiceClaim {
 		}
 	}
 	sort.Slice(result, func(i, j int) bool {
-		left := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", result[i].Service, result[i].Product, result[i].Version, result[i].ExtraInfo, result[i].Tunnel)
-		right := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s", result[j].Service, result[j].Product, result[j].Version, result[j].ExtraInfo, result[j].Tunnel)
+		left := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", result[i].Service, result[i].Product, result[i].Version, result[i].ExtraInfo, result[i].Tunnel, result[i].UpstreamConfidence)
+		right := fmt.Sprintf("%s\x00%s\x00%s\x00%s\x00%s\x00%s", result[j].Service, result[j].Product, result[j].Version, result[j].ExtraInfo, result[j].Tunnel, result[j].UpstreamConfidence)
 		return left < right
 	})
 	return result

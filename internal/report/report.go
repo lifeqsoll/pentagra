@@ -6,9 +6,12 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"penta/internal/scope"
 )
 
 type Report struct {
+	SchemaVersion      string            `json:"schema_version"`
 	ID                 string            `json:"id,omitempty"`
 	Title              string            `json:"title,omitempty"`
 	Summary            string            `json:"summary,omitempty"`
@@ -22,6 +25,7 @@ type Report struct {
 	ModuleExecutions   []ModuleExecution `json:"module_executions,omitempty"`
 	ExecutionStatus    ExecutionStatus   `json:"execution_status,omitempty"`
 	Coverage           *CoverageSummary  `json:"coverage,omitempty"`
+	Limitations        []string          `json:"limitations,omitempty"`
 	Warnings           []string          `json:"warnings,omitempty"`
 	Recommendations    []string          `json:"recommendations,omitempty"`
 	RemediationRoadmap []RoadmapItem     `json:"remediation_roadmap,omitempty"`
@@ -32,7 +36,7 @@ type Report struct {
 	Appendix           []string          `json:"appendix,omitempty"`
 }
 
-const ReportSchemaVersion = "2"
+const ReportSchemaVersion = "3"
 
 const (
 	VersionDetectionDetected    = "detected"
@@ -68,9 +72,50 @@ type Reproducibility struct {
 }
 
 type AuditScope struct {
-	Engagement string   `json:"engagement,omitempty"`
-	Targets    []string `json:"targets,omitempty"`
-	Exclusions []string `json:"exclusions,omitempty"`
+	Engagement   string             `json:"engagement,omitempty"`
+	Targets      []string           `json:"targets,omitempty"`
+	Exclusions   []string           `json:"exclusions,omitempty"`
+	Restrictions *ScopeRestrictions `json:"restrictions,omitempty"`
+}
+
+// ScopeRestrictions snapshots the authorization policy that bounded a scan.
+// It contains only policy limits and permissions, never credentials.
+type ScopeRestrictions struct {
+	Passive            bool              `json:"passive"`
+	ActiveScanning     bool              `json:"active_scanning"`
+	AuthenticatedAudit bool              `json:"authenticated_audit"`
+	Exploitation       bool              `json:"exploitation"`
+	DoS                bool              `json:"dos"`
+	CredentialAttacks  bool              `json:"credential_attacks"`
+	MaxRate            int               `json:"max_rate"`
+	MaxConcurrency     int               `json:"max_concurrency"`
+	MaxHosts           int               `json:"max_hosts"`
+	AllowedPorts       []int             `json:"allowed_ports,omitempty"`
+	AllowedMethods     []string          `json:"allowed_methods,omitempty"`
+	AllowedCategories  []string          `json:"allowed_categories,omitempty"`
+	TimeWindows        []ScopeTimeWindow `json:"time_windows,omitempty"`
+}
+
+type ScopeTimeWindow struct {
+	Start string `json:"start"`
+	End   string `json:"end"`
+}
+
+// ScopeRestrictionsFromPolicy snapshots an authorized policy for report output.
+// Slices are copied so later plan or policy mutation cannot change the report.
+func ScopeRestrictionsFromPolicy(policy scope.Policy) *ScopeRestrictions {
+	restrictions := &ScopeRestrictions{
+		Passive: policy.Passive, ActiveScanning: policy.ActiveScanning, AuthenticatedAudit: policy.AuthenticatedAudit,
+		Exploitation: policy.Exploitation, DoS: policy.DoS, CredentialAttacks: policy.CredentialAttacks,
+		MaxRate: policy.MaxRate, MaxConcurrency: policy.MaxConcurrency, MaxHosts: policy.MaxHosts,
+		AllowedPorts: append([]int(nil), policy.AllowedPorts...), AllowedMethods: append([]string(nil), policy.AllowedMethods...),
+		AllowedCategories: append([]string(nil), policy.AllowedCategories...),
+		TimeWindows:       make([]ScopeTimeWindow, 0, len(policy.TimeWindows)),
+	}
+	for _, window := range policy.TimeWindows {
+		restrictions.TimeWindows = append(restrictions.TimeWindows, ScopeTimeWindow{Start: window.Start, End: window.End})
+	}
+	return restrictions
 }
 
 type Asset struct {
@@ -135,6 +180,17 @@ type Finding struct {
 	LifecycleRationale   string                `json:"lifecycle_rationale,omitempty"`
 }
 
+// EvidenceRedactionPolicyV1 identifies the credential sanitizer used by
+// canonical report serialization.
+const EvidenceRedactionPolicyV1 = "credential-redaction-v1"
+
+// EvidenceRedaction records that canonical report serialization applied the
+// named redaction policy before evidence was persisted or presented.
+type EvidenceRedaction struct {
+	Applied bool   `json:"applied"`
+	Policy  string `json:"policy"`
+}
+
 type Evidence struct {
 	ID                  string             `json:"id,omitempty"`
 	Kind                string             `json:"kind"`
@@ -145,6 +201,7 @@ type Evidence struct {
 	ObservationType     string             `json:"observation_type,omitempty"`
 	ObservedValue       string             `json:"observed_value,omitempty"`
 	Interpretation      string             `json:"interpretation,omitempty"`
+	UpstreamConfidence  string             `json:"upstream_confidence,omitempty"`
 	ConfidenceClass     ConfidenceClass    `json:"confidence_class,omitempty"`
 	ConfidenceRationale string             `json:"confidence_rationale,omitempty"`
 	VerificationStatus  VerificationStatus `json:"verification_status,omitempty"`
@@ -153,6 +210,8 @@ type Evidence struct {
 	CollectedAt         time.Time          `json:"collected_at,omitempty"`
 	SHA256              string             `json:"sha256,omitempty"`
 	Metadata            map[string]any     `json:"metadata,omitempty"`
+	Redaction           EvidenceRedaction  `json:"redaction"`
+	Imported            bool               `json:"imported,omitempty"`
 }
 
 func (evidence Evidence) MarshalJSON() ([]byte, error) {
@@ -166,6 +225,16 @@ func (evidence Evidence) MarshalJSON() ([]byte, error) {
 		evidenceAlias
 		CollectedAt *time.Time `json:"collected_at,omitempty"`
 	}{evidenceAlias: evidenceAlias(evidence), CollectedAt: collectedAt})
+}
+
+// MarkImported marks evidence from a user-supplied report file as externally
+// imported so its claimed provenance cannot establish local verification.
+func MarkImported(input Report) Report {
+	input.Evidence = append([]Evidence(nil), input.Evidence...)
+	for index := range input.Evidence {
+		input.Evidence[index].Imported = true
+	}
+	return input
 }
 
 type RelationType string
@@ -228,20 +297,22 @@ const (
 // ModuleExecution records a module or tool adapter outcome, including skips
 // and failures, so partial scans remain understandable.
 type ModuleExecution struct {
-	ID            string             `json:"id"`
-	ModuleID      string             `json:"module_id"`
-	ModuleVersion string             `json:"module_version,omitempty"`
-	ToolID        string             `json:"tool_id,omitempty"`
-	Status        ExecutionStatus    `json:"status"`
-	Reason        string             `json:"reason,omitempty"`
-	Failure       *ExecutionFailure  `json:"failure,omitempty"`
-	StartedAt     time.Time          `json:"started_at,omitempty"`
-	CompletedAt   time.Time          `json:"completed_at,omitempty"`
-	DurationMS    int64              `json:"duration_ms,omitempty"`
-	ExitCode      *int               `json:"exit_code,omitempty"`
-	Processes     []ProcessExecution `json:"processes,omitempty"`
-	Checks        []CheckResult      `json:"checks,omitempty"`
-	Coverage      *CoverageSummary   `json:"coverage,omitempty"`
+	ID                      string             `json:"id"`
+	ModuleID                string             `json:"module_id"`
+	ModuleVersion           string             `json:"module_version,omitempty"`
+	ToolID                  string             `json:"tool_id,omitempty"`
+	Status                  ExecutionStatus    `json:"status"`
+	Reason                  string             `json:"reason,omitempty"`
+	Failure                 *ExecutionFailure  `json:"failure,omitempty"`
+	StartedAt               time.Time          `json:"started_at,omitempty"`
+	CompletedAt             time.Time          `json:"completed_at,omitempty"`
+	DurationMS              int64              `json:"duration_ms,omitempty"`
+	ParsingDurationNS       int64              `json:"parsing_duration_ns,omitempty"`
+	NormalizationDurationNS int64              `json:"normalization_duration_ns,omitempty"`
+	ExitCode                *int               `json:"exit_code,omitempty"`
+	Processes               []ProcessExecution `json:"processes,omitempty"`
+	Checks                  []CheckResult      `json:"checks,omitempty"`
+	Coverage                *CoverageSummary   `json:"coverage,omitempty"`
 }
 
 func (execution ModuleExecution) MarshalJSON() ([]byte, error) {
@@ -266,30 +337,31 @@ func (execution ModuleExecution) MarshalJSON() ([]byte, error) {
 // process invocation. Output bytes and command arguments are deliberately not
 // included; parsing is recorded by the adapter that consumed the output.
 type ProcessExecution struct {
-	ToolID                     string          `json:"tool_id"`
-	ToolName                   string          `json:"tool_name,omitempty"`
-	ToolVersion                string          `json:"tool_version,omitempty"`
-	VersionDetectionStatus     string          `json:"version_detection_status,omitempty"`
-	Availability               string          `json:"availability,omitempty"`
-	DetectionError             string          `json:"detection_error,omitempty"`
-	UsageStatus                string          `json:"usage_status,omitempty"`
-	Status                     ExecutionStatus `json:"status"`
-	StartedAt                  *time.Time      `json:"started_at,omitempty"`
-	ProcessStartedAt           *time.Time      `json:"process_started_at,omitempty"`
-	CompletedAt                *time.Time      `json:"completed_at,omitempty"`
-	DurationMS                 int64           `json:"duration_ms,omitempty"`
-	ToolResolutionDurationMS   int64           `json:"tool_resolution_duration_ms,omitempty"`
-	PreparationDurationMS      int64           `json:"preparation_duration_ms,omitempty"`
-	StartupDurationMS          int64           `json:"startup_duration_ms,omitempty"`
-	ExecutionDurationMS        int64           `json:"execution_duration_ms,omitempty"`
-	OutputCollectionDurationMS int64           `json:"output_collection_duration_ms,omitempty"`
-	ExitCode                   *int            `json:"exit_code,omitempty"`
-	TerminationReason          string          `json:"termination_reason,omitempty"`
-	TimedOut                   bool            `json:"timed_out,omitempty"`
-	Cancelled                  bool            `json:"cancelled,omitempty"`
-	OutputAvailable            bool            `json:"output_available"`
-	OutputTruncated            bool            `json:"output_truncated,omitempty"`
-	ParsingStatus              string          `json:"parsing_status,omitempty"`
+	ToolID                            string          `json:"tool_id"`
+	ToolName                          string          `json:"tool_name,omitempty"`
+	ToolVersion                       string          `json:"tool_version,omitempty"`
+	VersionDetectionStatus            string          `json:"version_detection_status,omitempty"`
+	Availability                      string          `json:"availability,omitempty"`
+	DetectionError                    string          `json:"detection_error,omitempty"`
+	UsageStatus                       string          `json:"usage_status,omitempty"`
+	Status                            ExecutionStatus `json:"status"`
+	StartedAt                         *time.Time      `json:"started_at,omitempty"`
+	ProcessStartedAt                  *time.Time      `json:"process_started_at,omitempty"`
+	CompletedAt                       *time.Time      `json:"completed_at,omitempty"`
+	DurationMS                        int64           `json:"duration_ms,omitempty"`
+	ConfigurationValidationDurationNS int64           `json:"configuration_validation_duration_ns,omitempty"`
+	ToolResolutionDurationMS          int64           `json:"tool_resolution_duration_ms,omitempty"`
+	PreparationDurationMS             int64           `json:"preparation_duration_ms,omitempty"`
+	StartupDurationMS                 int64           `json:"startup_duration_ms,omitempty"`
+	ExecutionDurationMS               int64           `json:"execution_duration_ms,omitempty"`
+	OutputCollectionDurationMS        int64           `json:"output_collection_duration_ms,omitempty"`
+	ExitCode                          *int            `json:"exit_code,omitempty"`
+	TerminationReason                 string          `json:"termination_reason,omitempty"`
+	TimedOut                          bool            `json:"timed_out,omitempty"`
+	Cancelled                         bool            `json:"cancelled,omitempty"`
+	OutputAvailable                   bool            `json:"output_available"`
+	OutputTruncated                   bool            `json:"output_truncated,omitempty"`
+	ParsingStatus                     string          `json:"parsing_status,omitempty"`
 }
 
 type RoadmapItem struct {
@@ -319,6 +391,9 @@ func (r Report) validate() error {
 	if r.Reproducibility.AttemptNumber < 0 {
 		return fmt.Errorf("reproducibility.attempt_number cannot be negative")
 	}
+	if err := validateScopeRestrictions(r.Scope.Restrictions); err != nil {
+		return err
+	}
 	if err := validateCoverageSummary("coverage", r.Coverage); err != nil {
 		return err
 	}
@@ -328,6 +403,11 @@ func (r Report) validate() error {
 	for i, warning := range r.Warnings {
 		if strings.TrimSpace(warning) == "" {
 			return fmt.Errorf("warnings[%d] must not be empty", i)
+		}
+	}
+	for i, limitation := range r.Limitations {
+		if strings.TrimSpace(limitation) == "" {
+			return fmt.Errorf("limitations[%d] must not be empty", i)
 		}
 	}
 	toolIDs := make(map[string]struct{}, len(r.Tools))
@@ -532,8 +612,8 @@ func (r Report) validate() error {
 		if err := validateCoverageSummary(fmt.Sprintf("module_executions[%d].coverage", i), execution.Coverage); err != nil {
 			return err
 		}
-		if execution.DurationMS < 0 {
-			return fmt.Errorf("module_executions[%d].duration_ms cannot be negative", i)
+		if execution.DurationMS < 0 || execution.ParsingDurationNS < 0 || execution.NormalizationDurationNS < 0 {
+			return fmt.Errorf("module_executions[%d] durations cannot be negative", i)
 		}
 		for j, process := range execution.Processes {
 			if strings.TrimSpace(process.ToolID) == "" || !validExecutionStatus(process.Status) {
@@ -542,7 +622,7 @@ func (r Report) validate() error {
 			if process.Status != ExecutionCompleted && process.Status != ExecutionRunning && strings.TrimSpace(process.TerminationReason) == "" {
 				return fmt.Errorf("module_executions[%d].processes[%d] requires a termination reason for status %q", i, j, process.Status)
 			}
-			if process.DurationMS < 0 || process.ToolResolutionDurationMS < 0 || process.PreparationDurationMS < 0 ||
+			if process.DurationMS < 0 || process.ConfigurationValidationDurationNS < 0 || process.ToolResolutionDurationMS < 0 || process.PreparationDurationMS < 0 ||
 				process.StartupDurationMS < 0 || process.ExecutionDurationMS < 0 || process.OutputCollectionDurationMS < 0 {
 				return fmt.Errorf("module_executions[%d].processes[%d] durations cannot be negative", i, j)
 			}
@@ -621,6 +701,36 @@ func validRelationType(value RelationType) bool {
 	default:
 		return false
 	}
+}
+
+func validateScopeRestrictions(value *ScopeRestrictions) error {
+	if value == nil {
+		return nil
+	}
+	if value.MaxRate < 0 || value.MaxRate > 1000 || value.MaxConcurrency < 0 || value.MaxConcurrency > 64 || value.MaxHosts < 0 || value.MaxHosts > 1_000_000 {
+		return fmt.Errorf("scope.restrictions contains a limit outside supported bounds")
+	}
+	for index, port := range value.AllowedPorts {
+		if port < 1 || port > 65535 {
+			return fmt.Errorf("scope.restrictions.allowed_ports[%d] is invalid", index)
+		}
+	}
+	for _, values := range []struct {
+		name  string
+		items []string
+	}{{"allowed_methods", value.AllowedMethods}, {"allowed_categories", value.AllowedCategories}} {
+		for index, item := range values.items {
+			if strings.TrimSpace(item) == "" || len(item) > 128 {
+				return fmt.Errorf("scope.restrictions.%s[%d] is invalid", values.name, index)
+			}
+		}
+	}
+	for index, window := range value.TimeWindows {
+		if strings.TrimSpace(window.Start) == "" || strings.TrimSpace(window.End) == "" || len(window.Start) > 64 || len(window.End) > 64 {
+			return fmt.Errorf("scope.restrictions.time_windows[%d] is invalid", index)
+		}
+	}
+	return nil
 }
 
 func validExecutionStatus(value ExecutionStatus) bool {

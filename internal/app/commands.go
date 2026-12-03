@@ -524,6 +524,7 @@ func newReportCommand() *cobra.Command {
 				}
 				return fmt.Errorf("decode report trailing data: %w", err)
 			}
+			auditReport = report.MarkImported(auditReport)
 			var writer io.Writer = cmd.OutOrStdout()
 			var file *os.File
 			if outputPath != "" {

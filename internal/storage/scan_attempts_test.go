@@ -88,6 +88,28 @@ func TestScanAttemptHistoryAndTransitions(t *testing.T) {
 	}
 }
 
+func TestListScanAttemptsReadsMeasuredPersistenceAndFinalizationDurations(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "attempt-phases.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.CreateScan(ctx, ScanRecord{
+		ID: "scan-attempt-phases", EngagementID: "eng-attempt-phases", EngagementName: "local fixture",
+		ProfileID: "dns-server", Status: "running", ScopeYAML: "engagement:\n  authorized: true\n",
+	}); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	if err := store.UpdateScanStatus(ctx, "scan-attempt-phases", "partial", time.Now().UTC(), []byte(`{"status":"partial","persistence_duration_ns":1234,"finalization_duration_ns":5678}`)); err != nil {
+		t.Fatalf("UpdateScanStatus(): %v", err)
+	}
+	attempts, err := store.ListScanAttempts(ctx, "scan-attempt-phases")
+	if err != nil || len(attempts) != 1 || attempts[0].PersistenceDurationNS == nil || *attempts[0].PersistenceDurationNS != 1234 || attempts[0].FinalizationDurationNS == nil || *attempts[0].FinalizationDurationNS != 5678 {
+		t.Fatalf("attempt timing metadata = %#v, %v", attempts, err)
+	}
+}
+
 func TestScanStatusTransitionTable(t *testing.T) {
 	tests := []struct {
 		name, current, next, attempt string
@@ -138,6 +160,112 @@ func TestUpdateScanStatusRollsBackBothRowsAfterAttemptFailure(t *testing.T) {
 	}
 	if scanStatus != "running" || attemptStatus != "running" {
 		t.Fatalf("partial transition was not atomic: scan=%q attempt=%q", scanStatus, attemptStatus)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_attempt_status`); err != nil {
+		t.Fatalf("drop failure trigger: %v", err)
+	}
+	completedAt := time.Now().UTC()
+	if err := store.UpdateScanStatus(ctx, "scan-attempt-atomic", "partial", completedAt, []byte(`{"status":"partial"}`)); err != nil {
+		t.Fatalf("retry UpdateScanStatus(): %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM scans WHERE id='scan-attempt-atomic'`).Scan(&scanStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM scan_attempts WHERE scan_id='scan-attempt-atomic' AND attempt_number=1`).Scan(&attemptStatus); err != nil {
+		t.Fatal(err)
+	}
+	if scanStatus != "partial" || attemptStatus != "partial" {
+		t.Fatalf("retry did not update both rows: scan=%q attempt=%q", scanStatus, attemptStatus)
+	}
+}
+
+func TestUpsertTaskForAttemptRollsBackCheckpointAfterHistoryFailure(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	if err := store.CreateScan(ctx, ScanRecord{
+		ID: "scan-task-atomic", EngagementID: "eng-task-atomic", EngagementName: "local fixture",
+		ProfileID: "dns-server", Status: "running", ScopeYAML: "engagement:\n  authorized: true\n",
+	}); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER fail_attempt_task BEFORE INSERT ON scan_attempt_tasks BEGIN SELECT RAISE(ABORT, 'synthetic task history failure'); END`); err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+	task := TaskRecord{ID: "task-atomic", ModuleID: "dns-inventory", Status: "completed", ResultJSON: []byte(`{"synthetic":true}`)}
+	if err := store.UpsertTaskForAttempt(ctx, "scan-task-atomic", 1, task, task); err == nil {
+		t.Fatal("UpsertTaskForAttempt() ignored injected attempt-history failure")
+	}
+	var checkpointCount, attemptHistoryCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE scan_id=? AND id=?`, "scan-task-atomic", task.ID).Scan(&checkpointCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_attempt_tasks WHERE scan_id=? AND task_id=?`, "scan-task-atomic", task.ID).Scan(&attemptHistoryCount); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointCount != 0 || attemptHistoryCount != 0 {
+		t.Fatalf("failed task write left partial rows: checkpoint=%d attempt history=%d", checkpointCount, attemptHistoryCount)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_attempt_task`); err != nil {
+		t.Fatalf("drop failure trigger: %v", err)
+	}
+	if err := store.UpsertTaskForAttempt(ctx, "scan-task-atomic", 1, task, task); err != nil {
+		t.Fatalf("retry UpsertTaskForAttempt(): %v", err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM tasks WHERE scan_id=? AND id=?`, "scan-task-atomic", task.ID).Scan(&checkpointCount); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_attempt_tasks WHERE scan_id=? AND task_id=?`, "scan-task-atomic", task.ID).Scan(&attemptHistoryCount); err != nil {
+		t.Fatal(err)
+	}
+	if checkpointCount != 1 || attemptHistoryCount != 1 {
+		t.Fatalf("retry did not persist both task rows: checkpoint=%d attempt history=%d", checkpointCount, attemptHistoryCount)
+	}
+}
+
+func TestBeginScanAttemptRollsBackInsertedAttemptAfterScanUpdateFailure(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	started := time.Now().UTC()
+	if err := store.CreateScan(ctx, ScanRecord{
+		ID: "scan-resume-atomic", EngagementID: "eng-resume-atomic", EngagementName: "local fixture",
+		ProfileID: "dns-server", Status: "running", ScopeYAML: "engagement:\n  authorized: true\n", StartedAt: started,
+	}); err != nil {
+		t.Fatalf("CreateScan(): %v", err)
+	}
+	if err := store.UpdateScanStatus(ctx, "scan-resume-atomic", "partial", started.Add(time.Second), []byte(`{"status":"partial"}`)); err != nil {
+		t.Fatalf("UpdateScanStatus(): %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `CREATE TRIGGER fail_resume_scan_update BEFORE UPDATE ON scans WHEN NEW.id='scan-resume-atomic' AND NEW.status='running' BEGIN SELECT RAISE(ABORT, 'synthetic scan update failure'); END`); err != nil {
+		t.Fatalf("create failure trigger: %v", err)
+	}
+	if _, err := store.BeginScanAttempt(ctx, "scan-resume-atomic", "scope-fixture", "config-fixture", "2"); err == nil {
+		t.Fatal("BeginScanAttempt() ignored injected scan-row update failure")
+	}
+	var scanStatus string
+	var attemptCount int
+	if err := store.db.QueryRowContext(ctx, `SELECT status FROM scans WHERE id=?`, "scan-resume-atomic").Scan(&scanStatus); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM scan_attempts WHERE scan_id=?`, "scan-resume-atomic").Scan(&attemptCount); err != nil {
+		t.Fatal(err)
+	}
+	if scanStatus != "partial" || attemptCount != 1 {
+		t.Fatalf("failed resume left partial state: scan status=%q attempt rows=%d", scanStatus, attemptCount)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP TRIGGER fail_resume_scan_update`); err != nil {
+		t.Fatalf("drop failure trigger: %v", err)
+	}
+	attemptNumber, err := store.BeginScanAttempt(ctx, "scan-resume-atomic", "scope-fixture", "config-fixture", "2")
+	if err != nil || attemptNumber != 2 {
+		t.Fatalf("retry BeginScanAttempt()=%d, %v; want attempt 2", attemptNumber, err)
 	}
 }
 

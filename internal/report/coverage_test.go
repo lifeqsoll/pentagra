@@ -36,6 +36,118 @@ func TestSummarizeCoverageUsesCompletedRequiredChecks(t *testing.T) {
 	}
 }
 
+func TestCanonicalWritersExposeUnknownCoverageWhenNoChecksAreDeclared(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		executions []ModuleExecution
+	}{
+		{name: "execution without declared checks", executions: []ModuleExecution{{ID: "execution-1", ModuleID: "http-analysis", Status: ExecutionCompleted}}},
+		{name: "legacy report without execution metadata"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			input := sampleReport()
+			input.ModuleExecutions = test.executions
+			var jsonOutput bytes.Buffer
+			if err := WriteJSON(&jsonOutput, input); err != nil {
+				t.Fatalf("WriteJSON(): %v", err)
+			}
+			var saved Report
+			if err := json.Unmarshal(jsonOutput.Bytes(), &saved); err != nil {
+				t.Fatalf("decode JSON report: %v", err)
+			}
+			if saved.Coverage == nil || saved.Coverage.State != CoverageUnknown || saved.Coverage.TotalChecks != 0 {
+				t.Fatalf("canonical JSON coverage = %#v, want explicit unknown with no checks", saved.Coverage)
+			}
+			if len(saved.ModuleExecutions) == 1 && (saved.ModuleExecutions[0].Coverage == nil || saved.ModuleExecutions[0].Coverage.State != CoverageUnknown) {
+				t.Fatalf("module coverage = %#v, want explicit unknown with no declared checks", saved.ModuleExecutions)
+			}
+			var markdownOutput bytes.Buffer
+			if err := WriteMarkdown(&markdownOutput, input); err != nil {
+				t.Fatalf("WriteMarkdown(): %v", err)
+			}
+			if !bytes.Contains(markdownOutput.Bytes(), []byte("Overall check coverage: **unknown**")) {
+				t.Fatalf("Markdown did not disclose unknown coverage: %s", markdownOutput.String())
+			}
+		})
+	}
+}
+
+func TestCanonicalWritersDeriveAllKnownCoverageFromCheckOutcomes(t *testing.T) {
+	fixtures := []struct {
+		name      string
+		status    ExecutionStatus
+		reason    string
+		checks    []CheckResult
+		wantState CoverageState
+	}{
+		{
+			name: "full with optional check skipped", status: ExecutionCompleted,
+			checks: []CheckResult{
+				{ID: "http-root", Name: "Required root check", ModuleID: "http-analysis", Required: true, Status: CheckCompleted},
+				{ID: "http-optional", Name: "Optional check", ModuleID: "http-analysis", Status: CheckSkipped, SkipReason: "not enabled by fixture"},
+			}, wantState: CoverageFull,
+		},
+		{
+			name: "partial after timeout", status: ExecutionPartial, reason: "one required check timed out",
+			checks: []CheckResult{
+				{ID: "http-root", Name: "Required root check", ModuleID: "http-analysis", Required: true, Status: CheckCompleted},
+				{ID: "http-health", Name: "Required health check", ModuleID: "http-analysis", Required: true, Status: CheckTimedOut, ErrorCode: "deadline_exceeded"},
+			}, wantState: CoveragePartial,
+		},
+		{
+			name: "none after cancellation", status: ExecutionCancelled, reason: "cancelled before any required check completed",
+			checks: []CheckResult{
+				{ID: "http-root", Name: "Required root check", ModuleID: "http-analysis", Required: true, Status: CheckCancelled, ErrorCode: "cancelled"},
+			}, wantState: CoverageNone,
+		},
+		{
+			name: "failed parse with no completed checks", status: ExecutionFailedParse, reason: "adapter output could not be parsed",
+			checks: []CheckResult{
+				{ID: "http-root", Name: "Required root check", ModuleID: "http-analysis", Required: true, Status: CheckFailed, ErrorCode: string(ErrorOutputInvalid), ErrorMessage: "fixture output was malformed"},
+			}, wantState: CoverageNone,
+		},
+	}
+	for _, fixture := range fixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			input := sampleReport()
+			input.ExecutionStatus = fixture.status
+			input.Coverage = &CoverageSummary{State: CoverageFull, TotalChecks: 1, RequiredChecks: 1, CompletedRequiredChecks: 1}
+			input.ModuleExecutions = []ModuleExecution{{
+				ID: "execution-http", ModuleID: "http-analysis", Status: fixture.status, Reason: fixture.reason, Checks: fixture.checks,
+			}}
+			var jsonOutput bytes.Buffer
+			if err := WriteJSON(&jsonOutput, input); err != nil {
+				t.Fatalf("WriteJSON(): %v", err)
+			}
+			var saved Report
+			if err := json.Unmarshal(jsonOutput.Bytes(), &saved); err != nil {
+				t.Fatalf("decode JSON report: %v", err)
+			}
+			if saved.Coverage == nil || saved.Coverage.State != fixture.wantState || len(saved.ModuleExecutions) != 1 || saved.ModuleExecutions[0].Coverage == nil || saved.ModuleExecutions[0].Coverage.State != fixture.wantState {
+				t.Fatalf("JSON coverage disagrees with check outcomes: report=%#v modules=%#v want=%q", saved.Coverage, saved.ModuleExecutions, fixture.wantState)
+			}
+			if !strings.Contains(strings.Join(saved.Limitations, "\n"), CoverageLimitation(fixture.wantState)) {
+				t.Fatalf("JSON limitations do not describe %s coverage: %#v", fixture.wantState, saved.Limitations)
+			}
+			var markdownOutput bytes.Buffer
+			if err := WriteMarkdown(&markdownOutput, input); err != nil {
+				t.Fatalf("WriteMarkdown(): %v", err)
+			}
+			if !bytes.Contains(markdownOutput.Bytes(), []byte("Overall check coverage: **"+string(fixture.wantState)+"**")) {
+				t.Fatalf("Markdown coverage did not match check outcomes: %s", markdownOutput.String())
+			}
+			if !strings.Contains(markdownOutput.String(), escapeMarkdown(CoverageLimitation(fixture.wantState))) {
+				t.Fatalf("Markdown limitations do not describe %s coverage: %s", fixture.wantState, markdownOutput.String())
+			}
+			for _, check := range fixture.checks {
+				if !bytes.Contains(markdownOutput.Bytes(), []byte(escapeMarkdown(check.ID))) {
+					t.Errorf("Markdown hid %s check %q", check.Status, check.ID)
+				}
+			}
+		})
+	}
+}
+
 func TestCompletedCheckCanRepresentNoFindingsWithoutEvidence(t *testing.T) {
 	input := sampleReport()
 	input.ModuleExecutions = []ModuleExecution{{
