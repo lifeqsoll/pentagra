@@ -79,7 +79,7 @@ From the repository root, build the Linux executables and open the dashboard:
 ./dist/linux-amd64/penta ui
 ```
 
-The build supports Linux x86-64, ARM64, and ARMv7. The executable is named `penta`. Linux builds use `CGO_ENABLED=0`.
+The build script creates static Linux x86-64, ARM64, and ARMv7 executables with `CGO_ENABLED=0`. Native runtime checks cover x86-64; ARM64 and ARMv7 are cross-build targets whose runtime behavior has not been validated on matching hardware.
 
 The dashboard provides a one-time local URL and listens on `127.0.0.1`. Keep the process running while using the interface. A fixed local port can be selected with `--port`.
 
@@ -147,6 +147,7 @@ This roadmap describes the intended direction, including improvements to feature
 | [Architecture](docs/ARCHITECTURE.md) | Internal components and system design. |
 | [Current Execution Coverage](docs/CAPABILITIES.md) | Implemented modules and their limitations. |
 | [Security Model](docs/SECURITY_MODEL.md) | Scope, safety boundaries, and data handling. |
+| [Compatibility and Migrations](docs/MIGRATIONS.md) | Legacy input behavior and SQLite upgrades. |
 | [Master Specification](docs/PENTA_MASTER_SPEC.md) | Project specification. |
 
 ## Development
@@ -159,6 +160,8 @@ npm --prefix internal/dashboard/web test
 ./scripts/build-dashboard.sh
 ./scripts/build-linux.sh
 ```
+
+The Go wrapper stores module and build caches in the workspace. It uses `PENTA_GO_TMPDIR` when set, then `TMPDIR`, and otherwise `/tmp` for Go temporary files.
 
 Feedback, bug reports, and suggestions are welcome through [GitHub Issues](https://github.com/lifeqsoll/pentagra/issues).
 
@@ -262,7 +265,7 @@ Replace placeholders only with targets and scope limits approved by the asset ow
 
 External executables are resolved through the Tool Manager. Missing or unverified binaries, launch errors, timeouts, non-zero exits, and parse failures are reported as explicit module outcomes; they do not silently become fabricated results. Scans do not install or update tools automatically.
 
-The database, reports, managed tools, Go caches, temporary files, and build outputs stay in the workspace by default. Sensitive values are redacted before persistence and export.
+The database, reports, managed tools, Go caches, and build outputs stay in the workspace by default. The development Go wrapper uses the configured system temporary directory for short-lived files. Sensitive values are redacted before persistence and export.
 
 ## Documentation
 
@@ -271,6 +274,7 @@ The database, reports, managed tools, Go caches, temporary files, and build outp
 - [Architecture](docs/ARCHITECTURE.md)
 - [Current Execution Coverage](docs/CAPABILITIES.md)
 - [Security Model](docs/SECURITY_MODEL.md)
+- [Compatibility and Migrations](docs/MIGRATIONS.md)
 - [Master Specification](docs/PENTA_MASTER_SPEC.md)
 
 ## Development checks

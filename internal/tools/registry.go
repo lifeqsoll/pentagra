@@ -11,6 +11,8 @@ import (
 	"sort"
 	"strings"
 
+	"penta/internal/fsutil"
+
 	"go.yaml.in/yaml/v3"
 )
 
@@ -44,12 +46,9 @@ func LoadFS(source fs.FS) (*Registry, error) {
 		if entry.IsDir() || !isYAML(name) {
 			return nil
 		}
-		data, err := fs.ReadFile(source, name)
+		data, err := fsutil.ReadFileBounded(source, name, maxCatalogFileBytes)
 		if err != nil {
 			return fmt.Errorf("read tool catalog %q: %w", name, err)
-		}
-		if len(data) > maxCatalogFileBytes {
-			return fmt.Errorf("tool catalog %q exceeds 1 MiB", name)
 		}
 		var decoded catalogFile
 		decoder := yaml.NewDecoder(bytes.NewReader(data))

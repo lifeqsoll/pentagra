@@ -93,6 +93,114 @@ func TestDashboardScanAPIIncludesEngagementMetadata(t *testing.T) {
 	}
 }
 
+func TestDashboardReportsViewListsViewsExportsAndComparesSavedReports(t *testing.T) {
+	server, store := newTestServer(t)
+	ctx := t.Context()
+	started := time.Date(2026, 12, 13, 10, 0, 0, 0, time.UTC)
+
+	makeSavedReport := func(id, engagement, title, assetName string, at time.Time) {
+		t.Helper()
+		scan := storage.ScanRecord{
+			ID: id, EngagementID: "eng-" + id, EngagementName: engagement,
+			ProfileID: "web-application", Preset: "passive", Status: "completed",
+			ScopeYAML: "engagement:\n  name: " + engagement + "\n  authorized: true\n",
+			Targets:   []string{"127.0.0.1"}, Modules: []string{"http-analysis"},
+			PlanJSON:  []byte(`{"profile_id":"web-application","preset":"passive","targets":[{"kind":"ip","host":"127.0.0.1"}],"include_modules":["http-analysis"],"tasks":[{"module_id":"http-analysis","target":{"kind":"ip","host":"127.0.0.1"},"port":80}]}`),
+			StartedAt: at, CompletedAt: at.Add(time.Minute),
+		}
+		if err := store.CreateScan(ctx, scan); err != nil {
+			t.Fatalf("CreateScan(%s): %v", id, err)
+		}
+		evidenceID := "evidence-" + id
+		if err := store.PersistScanReport(ctx, id, scan.EngagementID, report.Report{
+			ID: id, Title: title, Summary: "Synthetic local report", GeneratedAt: at.Add(time.Minute),
+			Scope:        report.AuditScope{Engagement: engagement, Targets: scan.Targets},
+			ToolVersions: map[string]string{"penta": "test-build", "fixture-tool": "1.2.3"},
+			Assets:       []report.Asset{{ID: "asset-loopback", Type: "host", Name: assetName, EvidenceIDs: []string{evidenceID}}},
+			Evidence:     []report.Evidence{{ID: evidenceID, Kind: "fixture", Summary: "Synthetic response", Content: "Authorization: Bearer synthetic-report-secret"}},
+		}); err != nil {
+			t.Fatalf("PersistScanReport(%s): %v", id, err)
+		}
+	}
+
+	makeSavedReport("scan-report-base", "Local fixture", "Baseline report", "loopback service", started)
+	makeSavedReport("scan-report-current", "Local fixture", "Current report", "updated loopback service", started.Add(2*time.Minute))
+	if err := store.CreateScan(ctx, storage.ScanRecord{
+		ID: "scan-without-report", EngagementID: "eng-no-report", EngagementName: "Local fixture",
+		ProfileID: "web-application", Status: "failed", ScopeYAML: "engagement:\n  authorized: true\n",
+		Targets: []string{"127.0.0.1"}, StartedAt: started.Add(4 * time.Minute),
+	}); err != nil {
+		t.Fatalf("CreateScan(without report): %v", err)
+	}
+
+	origin := "http://" + dashboardTestHost
+	bootstrapBody, _ := json.Marshal(map[string]string{"token": server.BootstrapToken()})
+	bootstrap := apiRequest(server, http.MethodPost, "/api/session", dashboardTestHost, origin, bootstrapBody, nil, "")
+	var session struct {
+		Session string `json:"session"`
+	}
+	if bootstrap.Code != http.StatusOK || json.Unmarshal(bootstrap.Body.Bytes(), &session) != nil || session.Session == "" {
+		t.Fatalf("session bootstrap failed: status=%d body=%s", bootstrap.Code, bootstrap.Body.String())
+	}
+	cookie := &http.Cookie{Value: session.Session}
+
+	unauthenticated := apiRequest(server, http.MethodGet, "/api/reports", dashboardTestHost, origin, nil, nil, "")
+	if unauthenticated.Code != http.StatusUnauthorized {
+		t.Fatalf("reports without session returned %d, want 401", unauthenticated.Code)
+	}
+
+	list := apiRequest(server, http.MethodGet, "/api/reports?limit=10", dashboardTestHost, origin, nil, cookie, "")
+	var summaries []struct {
+		Scan struct {
+			ID         string `json:"id"`
+			Engagement string `json:"engagement"`
+		} `json:"scan"`
+		Title           string                 `json:"title"`
+		ExecutionStatus report.ExecutionStatus `json:"execution_status"`
+		Coverage        report.CoverageSummary `json:"coverage"`
+		Limitations     []string               `json:"limitations"`
+		ToolVersions    map[string]string      `json:"tool_versions"`
+		AssetCount      int                    `json:"asset_count"`
+		EvidenceCount   int                    `json:"evidence_count"`
+	}
+	if list.Code != http.StatusOK || json.Unmarshal(list.Body.Bytes(), &summaries) != nil {
+		t.Fatalf("reports list failed: status=%d body=%s", list.Code, list.Body.String())
+	}
+	if len(summaries) != 2 || summaries[0].Scan.ID != "scan-report-current" || summaries[0].Title != "Current report" || summaries[0].Scan.Engagement != "Local fixture" || summaries[0].Coverage.State != report.CoverageUnknown || len(summaries[0].Limitations) == 0 || !strings.Contains(strings.Join(summaries[0].Limitations, "\n"), "does not establish that no issues exist") || summaries[0].ToolVersions["fixture-tool"] != "1.2.3" || summaries[0].AssetCount != 1 || summaries[0].EvidenceCount != 1 {
+		t.Fatalf("reports list did not expose actual saved report metadata: %#v", summaries)
+	}
+	if strings.Contains(list.Body.String(), "synthetic-report-secret") {
+		t.Fatalf("reports list exposed saved evidence content: %s", list.Body.String())
+	}
+
+	markdown := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=markdown", dashboardTestHost, origin, nil, cookie, "")
+	if markdown.Code != http.StatusOK || !strings.Contains(markdown.Body.String(), "Current report") || !strings.Contains(markdown.Header().Get("Content-Type"), "text/markdown") || strings.Contains(markdown.Body.String(), "synthetic-report-secret") {
+		t.Fatalf("Markdown report export failed or was unsafe: status=%d type=%q body=%s", markdown.Code, markdown.Header().Get("Content-Type"), markdown.Body.String())
+	}
+	jsonExport := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=json", dashboardTestHost, origin, nil, cookie, "")
+	var exported report.Report
+	if jsonExport.Code != http.StatusOK || json.Unmarshal(jsonExport.Body.Bytes(), &exported) != nil || exported.Title != "Current report" || !strings.Contains(jsonExport.Body.String(), `"title": "Current report"`) || strings.Contains(jsonExport.Body.String(), "synthetic-report-secret") {
+		t.Fatalf("JSON report export failed or was unsafe: status=%d body=%s", jsonExport.Code, jsonExport.Body.String())
+	}
+	invalidFormat := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=html", dashboardTestHost, origin, nil, cookie, "")
+	if invalidFormat.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported export format returned %d, want 400", invalidFormat.Code)
+	}
+
+	comparison := apiRequest(server, http.MethodGet, "/api/reports/compare?base=scan-report-base&current=scan-report-current&format=json", dashboardTestHost, origin, nil, cookie, "")
+	var compared report.ScanComparison
+	if comparison.Code != http.StatusOK || json.Unmarshal(comparison.Body.Bytes(), &compared) != nil {
+		t.Fatalf("report comparison failed: status=%d body=%s", comparison.Code, comparison.Body.String())
+	}
+	if compared.BaseScanID != "scan-report-base" || compared.CurrentScanID != "scan-report-current" || len(compared.Changed) != 1 || compared.Changed[0].Name != "updated loopback service" {
+		t.Fatalf("report comparison lost the saved asset change: %#v", compared)
+	}
+	comparisonMarkdown := apiRequest(server, http.MethodGet, "/api/reports/compare?base=scan-report-base&current=scan-report-current&format=markdown", dashboardTestHost, origin, nil, cookie, "")
+	if comparisonMarkdown.Code != http.StatusOK || !strings.Contains(comparisonMarkdown.Body.String(), "updated loopback service") || !strings.Contains(comparisonMarkdown.Header().Get("Content-Type"), "text/markdown") {
+		t.Fatalf("Markdown comparison failed: status=%d body=%s", comparisonMarkdown.Code, comparisonMarkdown.Body.String())
+	}
+}
+
 func TestDashboardGraphAPIReadsConsistentSnapshotDuringReportReplacement(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "graph-snapshot.db")
 	writerStore, err := storage.Open(path)

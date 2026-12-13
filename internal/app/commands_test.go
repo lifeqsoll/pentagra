@@ -29,6 +29,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"penta/internal/audit"
+	"penta/internal/config"
 	"penta/internal/modules"
 	"penta/internal/profiles"
 	"penta/internal/report"
@@ -366,6 +367,19 @@ func TestConfigCommandShowsDefaults(t *testing.T) {
 	}
 	if !strings.Contains(output, "language: ru") || !strings.Contains(output, "bind: 127.0.0.1") || !strings.Contains(output, "timeout: 10s") {
 		t.Fatalf("config output does not show safe defaults: %q", output)
+	}
+}
+
+func TestConfiguredManagedDirectoryRejectsOversizedConfig(t *testing.T) {
+	root := t.TempDir()
+	configPath := filepath.Join(root, "config.yaml")
+	contents := strings.Repeat(" ", int(config.MaxConfigFileSize+1))
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatalf("write oversized config fixture: %v", err)
+	}
+	configured := filepath.Join(root, ".local", "share", "penta", "tools")
+	if _, err := configuredManagedDirectory(configPath, root, configured); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("configuredManagedDirectory() error = %v, want oversized config error", err)
 	}
 }
 

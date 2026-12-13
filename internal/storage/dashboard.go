@@ -61,6 +61,20 @@ type ScanSummary struct {
 	CompletedAt *time.Time `json:"completed_at,omitempty"`
 }
 
+type DashboardReportSummary struct {
+	Scan            ScanSummary             `json:"scan"`
+	Title           string                  `json:"title,omitempty"`
+	Summary         string                  `json:"summary,omitempty"`
+	GeneratedAt     *time.Time              `json:"generated_at,omitempty"`
+	ExecutionStatus report.ExecutionStatus  `json:"execution_status,omitempty"`
+	Coverage        *report.CoverageSummary `json:"coverage,omitempty"`
+	Limitations     []string                `json:"limitations,omitempty"`
+	ToolVersions    map[string]string       `json:"tool_versions,omitempty"`
+	AssetCount      int                     `json:"asset_count"`
+	FindingCount    int                     `json:"finding_count"`
+	EvidenceCount   int                     `json:"evidence_count"`
+}
+
 type GraphQuery struct {
 	Search string
 	Types  []string
@@ -382,6 +396,99 @@ func (store *Store) ListDashboardScans(ctx context.Context, limit int) ([]ScanSu
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate dashboard scan history: %w", err)
+	}
+	return result, nil
+}
+
+func (store *Store) ListDashboardReports(ctx context.Context, limit int) ([]DashboardReportSummary, error) {
+	if limit == 0 {
+		limit = 20
+	}
+	if limit < 1 || limit > maxDashboardScans {
+		return nil, fmt.Errorf("report list limit must be 1..%d", maxDashboardScans)
+	}
+	rows, err := store.db.QueryContext(ctx, `SELECT
+		s.id, COALESCE(e.name,''), s.profile_id, COALESCE(s.preset,''), s.status, s.targets_json, s.started_at, s.completed_at,
+		COALESCE(json_extract(r.report_json, '$.title'), ''), COALESCE(json_extract(r.report_json, '$.summary'), ''),
+		json_extract(r.report_json, '$.generated_at'), COALESCE(json_extract(r.report_json, '$.execution_status'), ''),
+		json_extract(r.report_json, '$.coverage'), json_extract(r.report_json, '$.limitations'), json_extract(r.report_json, '$.tool_versions'),
+		COALESCE(json_array_length(r.report_json, '$.assets'), 0), COALESCE(json_array_length(r.report_json, '$.findings'), 0), COALESCE(json_array_length(r.report_json, '$.evidence'), 0)
+		FROM scan_reports r JOIN scans s ON s.id=r.scan_id LEFT JOIN engagements e ON e.id=s.engagement_id
+		ORDER BY r.updated_at DESC, s.started_at DESC, s.id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query dashboard reports: %w", err)
+	}
+	defer rows.Close()
+	result := make([]DashboardReportSummary, 0)
+	for rows.Next() {
+		var item DashboardReportSummary
+		var targets, started string
+		var completed, generated, coverage, limitations, toolVersions sql.NullString
+		var executionStatus string
+		if err := rows.Scan(
+			&item.Scan.ID, &item.Scan.Engagement, &item.Scan.Profile, &item.Scan.Preset, &item.Scan.Status, &targets, &started, &completed,
+			&item.Title, &item.Summary, &generated, &executionStatus, &coverage, &limitations, &toolVersions,
+			&item.AssetCount, &item.FindingCount, &item.EvidenceCount,
+		); err != nil {
+			return nil, fmt.Errorf("read dashboard report summary: %w", err)
+		}
+		item.Scan.Engagement = security.Redact(item.Scan.Engagement)
+		item.Title = security.Redact(item.Title)
+		item.Summary = security.Redact(item.Summary)
+		if err := json.Unmarshal([]byte(targets), &item.Scan.Targets); err != nil {
+			return nil, fmt.Errorf("decode dashboard report targets")
+		}
+		for index, target := range item.Scan.Targets {
+			item.Scan.Targets[index] = security.Redact(target)
+		}
+		item.Scan.StartedAt, err = parseTime(started)
+		if err != nil {
+			return nil, fmt.Errorf("parse dashboard report started_at: %w", err)
+		}
+		if completed.Valid {
+			parsed, err := parseTime(completed.String)
+			if err != nil {
+				return nil, fmt.Errorf("parse dashboard report completed_at: %w", err)
+			}
+			item.Scan.CompletedAt = &parsed
+		}
+		if generated.Valid {
+			parsed, err := parseTime(generated.String)
+			if err != nil {
+				return nil, fmt.Errorf("parse dashboard report generated_at: %w", err)
+			}
+			if !parsed.IsZero() {
+				item.GeneratedAt = &parsed
+			}
+		}
+		item.ExecutionStatus = report.ExecutionStatus(executionStatus)
+		if coverage.Valid && coverage.String != "null" {
+			var value report.CoverageSummary
+			if err := json.Unmarshal([]byte(coverage.String), &value); err != nil {
+				return nil, fmt.Errorf("decode dashboard report coverage")
+			}
+			item.Coverage = &value
+		}
+		if limitations.Valid && limitations.String != "null" {
+			if err := json.Unmarshal([]byte(limitations.String), &item.Limitations); err != nil {
+				return nil, fmt.Errorf("decode dashboard report limitations")
+			}
+		}
+		for index, limitation := range item.Limitations {
+			item.Limitations[index] = security.Redact(limitation)
+		}
+		if toolVersions.Valid && toolVersions.String != "null" {
+			if err := json.Unmarshal([]byte(toolVersions.String), &item.ToolVersions); err != nil {
+				return nil, fmt.Errorf("decode dashboard report tool versions")
+			}
+			for tool, version := range item.ToolVersions {
+				item.ToolVersions[tool] = security.Redact(version)
+			}
+		}
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate dashboard reports: %w", err)
 	}
 	return result, nil
 }

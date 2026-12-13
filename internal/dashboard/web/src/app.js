@@ -1,13 +1,14 @@
 import Graph from "graphology";
 import Sigma from "sigma";
 import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatLimitations, formatModulePhaseOutcome, formatProcessOutcome, formatReportSchemaVersion, formatScopeSummary, formatToolVersions } from "./execution-details.mjs";
-import { resetGraphView } from "./graph-controls.mjs";
+import { filteredGraphNodePage, minimapPoints, resetGraphView } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
+import { createPanelRequests, createViewRequests } from "./view-requests.mjs";
 
 const $ = (selector) => document.querySelector(selector);
-const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
+const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], edgesByID: new Map(), selected: "", moving: "", graphNodePage: 0, saveTimer: 0, reports: [], reportListRequest: 0, reportPreviewRequest: 0, compareRequest: 0, activeView: "overview", viewRequests: createViewRequests(), panelRequests: createPanelRequests() };
 const palette = { domain: "#69d8c6", subdomain: "#69d8c6", ip: "#79a9ff", ip_address: "#79a9ff", host: "#71d8a5", server: "#71d8a5", service: "#eebd73", port: "#eebd73", finding: "#ff758b", evidence: "#b9a4ff", note: "#ef91c9", certificate: "#6bc7ed", container: "#8da3b3", default: "#99aabd" };
 
 function toast(message, isError = false) {
@@ -63,9 +64,29 @@ function addText(parent, tag, value, className = "") {
 function setView(view, reloadGraph = true) {
   const supported = ["overview", "infrastructure", "graph", "findings", "notes", "evidence", "scans", "timeline", "reports"];
   if (!supported.includes(view)) view = "overview";
+  const previousView = state.activeView;
+  if (view !== "reports") {
+    state.reportListRequest += 1;
+    state.reportPreviewRequest += 1;
+    state.compareRequest += 1;
+  }
+  if (previousView !== view) {
+    const details = $("#details");
+    state.panelRequests.invalidateAll();
+    if (details.hasAttribute("aria-busy")) {
+      details.removeAttribute("aria-busy");
+      renderEmptyGraphDetails();
+    }
+  }
   state.activeView = view;
+  state.viewRequests.activate(view);
   document.querySelectorAll(".view").forEach((section) => { section.hidden = section.id !== `view-${view}`; });
-  document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
+  document.querySelectorAll(".nav-item").forEach((button) => {
+    const active = button.dataset.view === view;
+    button.classList.toggle("active", active);
+    if (active) button.setAttribute("aria-current", "page");
+    else button.removeAttribute("aria-current");
+  });
   const titles = { overview: "Overview", infrastructure: "Infrastructure map", graph: "Knowledge graph", findings: "Findings", notes: "Notes", evidence: "Evidence", scans: "Scan history", timeline: "Audit timeline", reports: "Reports" };
   $("#page-title").textContent = titles[view];
   const query = new URLSearchParams(location.search);
@@ -77,40 +98,67 @@ function setView(view, reloadGraph = true) {
   if (view === "timeline") loadTimeline();
   if (view === "findings") loadFindings();
   if (view === "evidence") loadEvidence();
-  if (view === "notes") loadNotes();
+  if (view === "notes") {
+    loadNotes();
+    if (previousView !== "notes" && state.note) void loadNoteHistory(state.note, state.noteSelection);
+  }
+  if (view === "reports") loadReports();
 }
 
 async function loadOverview() {
+  const request = state.viewRequests.begin("overview");
+  const grid = $("#kpis");
+  const recent = $("#recent-scans");
+  const severity = $("#severity-summary");
+  grid.setAttribute("aria-busy", "true");
+  recent.setAttribute("aria-busy", "true");
+  severity.setAttribute("aria-busy", "true");
+  grid.replaceChildren(); addText(grid, "p", "Loading workspace overview…", "muted");
+  recent.replaceChildren(); addText(recent, "p", "Loading saved audits…", "muted");
   try {
-    const data = await api("/api/overview");
+    const data = await api("/api/overview", { signal: request.signal });
+    if (!request.isCurrent()) return;
     const kpis = [
       ["Assets", data.assets, "Recorded graph entities"], ["Domains", data.domains, "Domains and subdomains"],
       ["IP addresses", data.ips, "Resolved or observed"], ["Hosts", data.hosts, "Systems in audit data"],
       ["Services", data.services, "Ports and services"], ["Management panels", data.panels, "Detected candidates"],
       ["VPN / proxy nodes", data.vpn_nodes, "Observed components"], ["Findings", data.findings, "Evidence-backed results"],
     ];
-    const grid = $("#kpis");
     grid.replaceChildren();
     for (const [label, value, sub] of kpis) {
       const card = document.createElement("article"); card.className = "kpi";
       addText(card, "div", label, "kpi-label"); addText(card, "div", number(value), "kpi-value"); addText(card, "div", sub, "kpi-sub"); grid.append(card);
     }
-    const scans = $("#recent-scans"); scans.replaceChildren();
-    if (!data.recent_scans.length) addText(scans, "p", "No scans have been saved yet.", "muted");
-    for (const scan of data.recent_scans) {
+    const scans = Array.isArray(data.recent_scans) ? data.recent_scans : [];
+    recent.replaceChildren();
+    if (!scans.length) addText(recent, "p", "No scans have been saved yet.", "muted");
+    for (const scan of scans) {
       const row = document.createElement("div"); row.className = "scan-row";
-      const detail = document.createElement("div"); addText(detail, "strong", scan.engagement || "Engagement unavailable"); addText(detail, "small", `${scan.profile} · ${scan.targets.join(", ")} · ${new Date(scan.started_at).toLocaleString()}`); row.append(detail);
-      addText(row, "span", scan.status, `badge ${scan.status}`); scans.append(row);
+      const targets = Array.isArray(scan.targets) ? scan.targets.join(", ") : "Targets unavailable";
+      const started = scan.started_at ? new Date(scan.started_at).toLocaleString() : "Time unknown";
+      const profile = scan.profile || "Profile unavailable";
+      const status = scan.status || "unknown";
+      const detail = document.createElement("div"); addText(detail, "strong", scan.engagement || "Engagement unavailable"); addText(detail, "small", `${profile} · ${targets} · ${started}`); row.append(detail);
+      addText(row, "span", status, `badge ${status}`); recent.append(row);
     }
-    const severity = $("#severity-summary"); severity.replaceChildren();
+    severity.replaceChildren();
     const levels = ["critical", "high", "medium", "low", "info"];
-    const max = Math.max(1, ...levels.map((level) => Number(data.by_severity[level] || 0)));
+    const bySeverity = data.by_severity && typeof data.by_severity === "object" ? data.by_severity : {};
+    const max = Math.max(1, ...levels.map((level) => Number(bySeverity[level] || 0)));
     for (const level of levels) {
-      const count = Number(data.by_severity[level] || 0); const row = document.createElement("div"); row.className = `severity-row ${level}`;
+      const count = Number(bySeverity[level] || 0); const row = document.createElement("div"); row.className = `severity-row ${level}`;
       addText(row, "span", level); const track = document.createElement("div"); track.className = "severity-track"; const fill = document.createElement("div"); fill.className = "severity-fill"; fill.style.width = `${count / max * 100}%`; track.append(fill); row.append(track); addText(row, "span", number(count)); severity.append(row);
     }
-    $("#updated-at").textContent = `Updated ${new Date(data.updated_at).toLocaleTimeString()}`;
-  } catch (error) { toast(error.message, true); }
+    $("#updated-at").textContent = data.updated_at ? `Updated ${new Date(data.updated_at).toLocaleTimeString()}` : "Update time unknown";
+    grid.removeAttribute("aria-busy"); recent.removeAttribute("aria-busy"); severity.removeAttribute("aria-busy");
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    grid.replaceChildren(); addText(grid, "p", `Overview could not be loaded: ${error.message}`, "muted");
+    recent.replaceChildren(); addText(recent, "p", `Saved audits could not be loaded: ${error.message}`, "muted");
+    severity.replaceChildren();
+    grid.removeAttribute("aria-busy"); recent.removeAttribute("aria-busy"); severity.removeAttribute("aria-busy");
+    toast(error.message, true);
+  }
 }
 
 function graphLayout(nodes) {
@@ -143,6 +191,32 @@ function renderLegend(nodes) {
   select.value = counts.has(selected) ? selected : "";
 }
 
+function renderAccessibleGraphNodes() {
+  const list = $("#graph-accessible-list");
+  const status = $("#graph-list-status");
+  if (!list || !status) return;
+  const page = filteredGraphNodePage(state.nodes, {
+    query: $("#graph-search").value,
+    type: $("#type-filter").value,
+    page: state.graphNodePage,
+    pageSize: 100,
+  });
+  state.graphNodePage = page.page;
+  list.replaceChildren();
+  for (const node of page.items) {
+    const item = document.createElement("li");
+    const button = addText(item, "button", `${node.type || "entity"}: ${node.label || node.id}`);
+    button.type = "button";
+    button.addEventListener("click", () => showNodeDetails(node.id));
+    list.append(item);
+  }
+  status.textContent = page.total
+    ? `Showing ${page.page * 100 + 1}–${page.page * 100 + page.items.length} of ${number(page.total)} matching graph entities.`
+    : "No graph entities match the current filters.";
+  $("#graph-list-previous").disabled = page.page === 0;
+  $("#graph-list-next").disabled = page.page + 1 >= page.pageCount;
+}
+
 function graphReducer(nodeKey, attributes) {
   const attrs = { ...attributes };
   const query = $("#graph-search").value.trim().toLowerCase();
@@ -154,10 +228,18 @@ function graphReducer(nodeKey, attributes) {
   return attrs;
 }
 
+function renderEmptyGraphDetails() {
+  const panel = $("#details");
+  panel.replaceChildren();
+  addText(panel, "div", "⌖", "empty-icon");
+  addText(panel, "h2", "Select a node or edge");
+  addText(panel, "p", "Details, provenance, relationships, and linked evidence will appear here.");
+}
+
 function showNodeDetails(id) {
   const node = state.nodes.find((item) => item.id === id); if (!node) return;
   state.selected = id; if (state.renderer) state.renderer.refresh();
-  const panel = $("#details"); panel.replaceChildren();
+  const panel = $("#details"); state.panelRequests.invalidate(panel); panel.removeAttribute("aria-busy"); panel.replaceChildren();
   addText(panel, "div", node.type, "detail-type"); addText(panel, "div", node.label, "detail-title");
   const fields = [["Severity", node.severity], ["CVSS", node.cvss], ["Source tool", node.source_tool], ["First seen", node.first_seen], ["Last seen", node.last_seen], ...confidenceDetails(node)];
   if (node.scan_id) fields.push(["Scan", node.scan_id]);
@@ -179,27 +261,57 @@ function showNodeDetails(id) {
     for (const evidenceID of [...evidenceIDs].slice(0, 20)) { const button = addText(list, "button", `Open evidence · ${evidenceID.slice(0, 13)}`, "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(evidenceID, panel)); }
     panel.append(list);
   }
+  const adjacentEdges = state.graph?.edges(id) || [];
+  if (adjacentEdges.length) {
+    addText(panel, "h3", "Relationships", "eyebrow");
+    const list = document.createElement("div"); list.className = "neighbor-list";
+    for (const edgeID of adjacentEdges.slice(0, 50)) {
+      const edge = state.edgesByID.get(edgeID);
+      if (!edge) continue;
+      const source = state.nodes.find((item) => item.id === edge.source);
+      const target = state.nodes.find((item) => item.id === edge.target);
+      const from = source ? `${source.type}: ${source.label}` : edge.source;
+      const to = target ? `${target.type}: ${target.label}` : edge.target;
+      const button = addText(list, "button", `${edge.type}: ${from} → ${to}`, "neighbor-button");
+      button.type = "button";
+      button.addEventListener("click", () => showEdgeDetails(edgeID));
+    }
+    panel.append(list);
+  }
 }
 
 function showEdgeDetails(id) {
-  const edge = state.edges.find((item) => item.id === id); if (!edge) return;
+  const edge = state.edgesByID.get(id) || state.edges.find((item) => item.id === id); if (!edge) return;
   const source = state.nodes.find((node) => node.id === edge.source); const target = state.nodes.find((node) => node.id === edge.target);
-  const panel = $("#details"); panel.replaceChildren(); addText(panel, "div", "RELATIONSHIP", "detail-type"); addText(panel, "div", edge.type, "detail-title");
+  const panel = $("#details"); state.panelRequests.invalidate(panel); panel.removeAttribute("aria-busy"); panel.replaceChildren(); addText(panel, "div", "RELATIONSHIP", "detail-type"); addText(panel, "div", edge.type, "detail-title");
   const details = [["From", source ? `${source.type}: ${source.label}` : edge.source], ["To", target ? `${target.type}: ${target.label}` : edge.target], ["Provenance", edge.metadata?.source || "Recorded graph relation"], ...confidenceDetails(edge)];
   for (const [label, value] of details) { const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field); }
   if (edge.evidence_id) { const button = addText(panel, "button", "Open linked evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(edge.evidence_id, panel)); }
 }
 
 async function openEvidence(id, panel = $("#details")) {
+  const request = state.panelRequests.begin(panel);
+  const view = state.activeView;
+  panel.setAttribute("aria-busy", "true");
+  panel.replaceChildren(); addText(panel, "p", "Loading evidence…", "muted");
   try {
-    const evidence = await api(`/api/evidence/${encodeURIComponent(id)}`); panel.replaceChildren();
+    const evidence = await api(`/api/evidence/${encodeURIComponent(id)}`, { signal: request.signal });
+    if (!request.isCurrent() || state.activeView !== view) return;
+    panel.removeAttribute("aria-busy"); panel.replaceChildren();
     addText(panel, "div", "COLLECTED EVIDENCE", "detail-type"); addText(panel, "div", evidence.kind, "detail-title");
     const details = evidenceDetails({ ...evidence, created_at: evidence.created_at ? new Date(evidence.created_at).toLocaleString() : "" });
     for (const [label, value] of details) {
       if (!value) continue; const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field);
     }
     const pre = addText(panel, "pre", evidence.content || "No inline content was stored.", "evidence-content"); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.fontSize = "10px"; pre.style.color = "#bfccd8";
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (!request.isCurrent() || state.activeView !== view) return;
+    panel.removeAttribute("aria-busy"); panel.replaceChildren();
+    addText(panel, "p", `Evidence could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+  } finally {
+    request.finish();
+  }
 }
 
 function createGraph(nodes, edges) {
@@ -216,11 +328,18 @@ function createGraph(nodes, edges) {
   return { graph, positions };
 }
 
-async function loadGraph() {
+async function loadGraph(view = state.activeView) {
+  const request = state.viewRequests.begin(view);
+  const status = $("#graph-status");
+  status.hidden = false;
+  status.setAttribute("aria-busy", "true");
+  status.textContent = "Loading graph data…";
   try {
     const query = new URLSearchParams(); query.set("limit", "50000");
-    const data = await api(`/api/graph?${query.toString()}`);
-    state.nodes = data.nodes || []; state.edges = data.edges || [];
+    const data = await api(`/api/graph?${query.toString()}`, { signal: request.signal });
+    if (!request.isCurrent()) return;
+    state.nodes = Array.isArray(data?.nodes) ? data.nodes : []; state.edges = Array.isArray(data?.edges) ? data.edges : [];
+    state.edgesByID = new Map(state.edges.map((edge) => [edge.id, edge]));
     $("#graph-empty").hidden = state.nodes.length !== 0;
     if (data.more) toast("Graph display is capped at 50,000 nodes. Use filters to focus the view.");
     if (state.renderer) { state.renderer.kill(); state.renderer = null; }
@@ -228,6 +347,8 @@ async function loadGraph() {
     state.graph = built.graph;
     const positions = built.positions;
     renderLegend(state.nodes);
+    state.graphNodePage = 0;
+    renderAccessibleGraphNodes();
     $("#graph-container").querySelector("#sigma-container")?.remove();
     const container = document.createElement("div"); container.id = "sigma-container"; $("#graph-container").prepend(container);
     state.renderer = new Sigma(state.graph, container, { renderEdgeLabels: false, labelDensity: 0.08, labelGridCellSize: 90, labelRenderedSizeThreshold: 7, defaultNodeColor: palette.default, defaultEdgeColor: "#455565", nodeReducer: graphReducer, minCameraRatio: 0.08, maxCameraRatio: 8, stagePadding: 40 });
@@ -245,15 +366,24 @@ async function loadGraph() {
     container.addEventListener("pointerup", () => { state.moving = ""; });
     drawMinimap(positions);
     if (state.activeView === "infrastructure") renderInfrastructureSummary();
-  } catch (error) { toast(error.message, true); }
+    status.hidden = true;
+    status.removeAttribute("aria-busy");
+    status.textContent = "";
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    status.hidden = false;
+    status.removeAttribute("aria-busy");
+    status.textContent = `Graph data could not be loaded: ${error.message}`;
+    toast(error.message, true);
+  }
 }
 
 function drawMinimap(positions) {
   const host = $("#mini-map"); host.replaceChildren(); const canvas = document.createElement("canvas"); canvas.width = 240; canvas.height = 144; canvas.style.width = "100%"; canvas.style.height = "100%"; host.append(canvas);
   const context = canvas.getContext("2d"); if (!context) return;
-  const points = [...positions.entries()]; if (!points.length) return;
-  const xs = points.map(([, point]) => point.x), ys = points.map(([, point]) => point.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
-  for (const [id, point] of points) { const node = state.nodes.find((item) => item.id === id); context.fillStyle = nodeColor(node?.type); const x = 8 + (point.x - minX) / Math.max(.01, maxX - minX) * 224; const y = 8 + (point.y - minY) / Math.max(.01, maxY - minY) * 128; context.fillRect(x, y, 3, 3); }
+  const points = minimapPoints(state.nodes, positions); if (!points.length) return;
+  const xs = points.map(({ point }) => point.x), ys = points.map(({ point }) => point.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  for (const { type, point } of points) { context.fillStyle = nodeColor(type); const x = 8 + (point.x - minX) / Math.max(.01, maxX - minX) * 224; const y = 8 + (point.y - minY) / Math.max(.01, maxY - minY) * 128; context.fillRect(x, y, 3, 3); }
 }
 
 function renderInfrastructureSummary() {
@@ -267,29 +397,49 @@ function renderInfrastructureSummary() {
   target.append(list);
 }
 
-function applyGraphFilters() { if (state.renderer) state.renderer.refresh(); }
+function applyGraphFilters() {
+  if (state.renderer) state.renderer.refresh();
+  state.graphNodePage = 0;
+  renderAccessibleGraphNodes();
+}
 
 async function loadScans() {
+  const request = state.viewRequests.begin("scans");
+  const target = $("#scans-list");
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(); addText(target, "p", "Loading scan history…", "muted");
   try {
-    const data = await api("/api/scans?limit=100"); const target = $("#scans-list"); target.replaceChildren();
-    if (!data.length) { addText(target, "p", "No saved audit sessions.", "muted"); return; }
+    const data = await api("/api/scans?limit=100", { signal: request.signal });
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    const scans = Array.isArray(data) ? data : [];
+    if (!scans.length) { addText(target, "p", "No saved audit sessions.", "muted"); return; }
     const table = document.createElement("table"); const head = document.createElement("thead"); const row = document.createElement("tr");
     for (const title of ["Engagement", "Profile", "Targets", "Preset", "Status", "Started", "Completed", "Execution"]) addText(row, "th", title);
     head.append(row); table.append(head); const body = document.createElement("tbody");
-    for (const scan of data) {
+    for (const scan of scans) {
       const tr = document.createElement("tr");
-      for (const value of [scan.engagement || "Engagement unavailable", scan.profile, scan.targets.join(", "), scan.preset || "—", scan.status, new Date(scan.started_at).toLocaleString(), scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "—"]) addText(tr, "td", value);
+      const targets = Array.isArray(scan.targets) ? scan.targets.join(", ") : "Targets unavailable";
+      const started = scan.started_at ? new Date(scan.started_at).toLocaleString() : "Time unknown";
+      const completed = scan.completed_at ? new Date(scan.completed_at).toLocaleString() : "—";
+      for (const value of [scan.engagement || "Engagement unavailable", scan.profile || "Profile unavailable", targets, scan.preset || "—", scan.status || "unknown", started, completed]) addText(tr, "td", value);
       const action = document.createElement("td"); const button = addText(action, "button", "View execution", "button quiet"); button.type = "button"; button.setAttribute("aria-expanded", "false"); tr.append(action); body.append(tr);
       const detailRow = document.createElement("tr"); detailRow.hidden = true; const detailCell = document.createElement("td"); detailCell.colSpan = 8;
       const panel = document.createElement("div"); panel.className = "panel"; detailCell.append(panel); detailRow.append(detailCell); body.append(detailRow);
       button.addEventListener("click", async () => {
+        if (state.activeView !== "scans") return;
         const expanded = button.getAttribute("aria-expanded") === "true";
         button.setAttribute("aria-expanded", String(!expanded)); detailRow.hidden = expanded;
         button.textContent = expanded ? "View execution" : "Hide execution";
-        if (expanded || panel.dataset.loaded === "true") return;
-        panel.dataset.loaded = "true"; panel.replaceChildren(); addText(panel, "p", "Loading execution details…", "muted");
+        if (expanded) { state.panelRequests.invalidate(panel); panel.dataset.loaded = "false"; panel.removeAttribute("aria-busy"); return; }
+        if (panel.dataset.loaded === "true") return;
+        const detailRequest = state.panelRequests.begin(panel);
+        panel.dataset.loaded = "loading"; panel.setAttribute("aria-busy", "true"); panel.replaceChildren(); addText(panel, "p", "Loading execution details…", "muted");
         try {
-          const details = await api(`/api/scans/${encodeURIComponent(scan.id)}/execution`); panel.replaceChildren();
+          const details = await api(`/api/scans/${encodeURIComponent(scan.id)}/execution`, { signal: detailRequest.signal });
+          if (!detailRequest.isCurrent() || state.activeView !== "scans") return;
+          panel.dataset.loaded = "true"; panel.removeAttribute("aria-busy");
+          panel.replaceChildren();
           addText(panel, "p", `Execution outcome: ${details.execution_status || "unknown"}`, "muted");
           addText(panel, "p", formatReportSchemaVersion(details.schema_version), "muted");
           const toolVersions = formatToolVersions(details.tool_versions);
@@ -349,31 +499,211 @@ async function loadScans() {
             }
             panel.append(section);
           }
-        } catch (error) { panel.dataset.loaded = "false"; panel.replaceChildren(); addText(panel, "p", error.message, "muted"); }
+        } catch (error) {
+          if (!detailRequest.isCurrent() || state.activeView !== "scans") return;
+          panel.dataset.loaded = "false"; panel.replaceChildren(); addText(panel, "p", error.message, "muted");
+          panel.removeAttribute("aria-busy");
+        } finally {
+          detailRequest.finish();
+        }
       });
     }
     table.append(body); target.append(table);
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    addText(target, "p", `Scan history could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+  }
 }
 
 async function loadTimeline() {
+  const request = state.viewRequests.begin("timeline");
+  const target = $("#timeline-list");
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(); addText(target, "p", "Loading audit timeline…", "muted");
   try {
-    const data = await api("/api/timeline?limit=500"); const target = $("#timeline-list"); target.replaceChildren();
-    if (!data.length) { addText(target, "p", "No scan events have been recorded yet.", "muted"); return; }
-    for (const event of data) {
-      const row = document.createElement("article"); row.className = `timeline-event ${event.event_type}`;
-      addText(row, "strong", `${event.event_type.replaceAll("_", " ")} · ${event.label}`);
-      addText(row, "small", `${event.timestamp ? new Date(event.timestamp).toLocaleString() : "Time unknown"} · ${event.entity_type}${event.scan_id ? ` · ${event.scan_id}` : ""}`);
+    const data = await api("/api/timeline?limit=500", { signal: request.signal });
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    const events = Array.isArray(data) ? data : [];
+    if (!events.length) { addText(target, "p", "No scan events have been recorded yet.", "muted"); return; }
+    for (const event of events) {
+      const eventType = String(event.event_type || "unknown").replaceAll("_", " ");
+      const row = document.createElement("article"); row.className = `timeline-event ${eventType.replaceAll(" ", "-")}`;
+      addText(row, "strong", `${eventType} · ${event.label || "Unnamed event"}`);
+      addText(row, "small", `${event.timestamp ? new Date(event.timestamp).toLocaleString() : "Time unknown"} · ${event.entity_type || "Entity type unknown"}${event.scan_id ? ` · ${event.scan_id}` : ""}`);
       if (event.details) addText(row, "p", event.details);
       target.append(row);
     }
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    addText(target, "p", `Audit timeline could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+  }
+}
+
+async function loadReports() {
+  const request = ++state.reportListRequest;
+  state.reportPreviewRequest += 1;
+  state.compareRequest += 1;
+  const list = $("#reports-list");
+  const preview = $("#report-preview");
+  const comparison = $("#report-compare-preview");
+  state.reports = [];
+  renderReportSelectors();
+  list.replaceChildren();
+  addText(list, "p", "Loading saved reports…", "muted");
+  preview.hidden = true;
+  preview.textContent = "";
+  comparison.hidden = true;
+  comparison.textContent = "";
+  $("#report-preview-title").textContent = "Select a report to view its Markdown preview.";
+  $("#report-compare-state").textContent = "Select two different saved reports to compare.";
+  try {
+    const reports = await api("/api/reports?limit=100");
+    if (request !== state.reportListRequest || state.activeView !== "reports") return;
+    state.reports = Array.isArray(reports) ? reports : [];
+    list.replaceChildren();
+    renderReportSelectors();
+    if (!state.reports.length) {
+      addText(list, "p", "No saved reports are available yet. Completed and partial scan reports appear here.", "muted");
+      return;
+    }
+    for (const item of state.reports) {
+      const card = document.createElement("article"); card.className = "report-card";
+      const heading = document.createElement("div"); heading.className = "report-card-heading";
+      addText(heading, "h3", item.title || `Report ${item.scan?.id || "unknown"}`);
+      addText(heading, "span", item.execution_status || item.scan?.status || "unknown", `badge ${item.execution_status || item.scan?.status || ""}`);
+      card.append(heading);
+      addText(card, "p", `${item.scan?.engagement || "Engagement unavailable"} · ${item.scan?.profile || "Profile unavailable"} · ${item.scan?.targets?.join(", ") || "Targets unavailable"}`, "muted");
+      if (item.summary) addText(card, "p", item.summary, "muted");
+      addText(card, "p", formatCoverageSummary(item.coverage), "muted");
+      addText(card, "small", `${number(item.asset_count)} assets · ${number(item.finding_count)} findings · ${number(item.evidence_count)} evidence${item.generated_at ? ` · generated ${new Date(item.generated_at).toLocaleString()}` : " · generation time unknown"}`, "muted");
+      const versions = formatToolVersions(item.tool_versions);
+      if (versions.length) addText(card, "small", `Tools: ${versions.join(" · ")}`, "muted");
+      if (item.limitations?.length) {
+        addText(card, "small", "Limitations", "eyebrow");
+        const limitations = document.createElement("ul"); limitations.className = "report-limitations";
+        for (const limitation of item.limitations) addText(limitations, "li", limitation);
+        card.append(limitations);
+      }
+      const actions = document.createElement("div"); actions.className = "report-actions";
+      const view = addText(actions, "button", "View report", "button primary"); view.type = "button"; view.addEventListener("click", () => viewReport(item));
+      for (const format of ["json", "markdown"]) {
+        const download = addText(actions, "button", `Download ${format === "json" ? "JSON" : "Markdown"}`, "button quiet");
+        download.type = "button"; download.addEventListener("click", () => downloadReport(item.scan.id, format));
+      }
+      card.append(actions); list.append(card);
+    }
+  } catch (error) {
+    if (request !== state.reportListRequest || state.activeView !== "reports") return;
+    list.replaceChildren();
+    addText(list, "p", `Saved reports could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+    renderReportSelectors();
+  }
+}
+
+function renderReportSelectors() {
+  const base = $("#report-compare-base");
+  const current = $("#report-compare-current");
+  for (const [select, placeholder] of [[base, "Choose baseline report"], [current, "Choose current report"]]) {
+    select.replaceChildren();
+    const empty = document.createElement("option"); empty.value = ""; empty.textContent = placeholder; select.append(empty);
+    for (const item of state.reports) {
+      const option = document.createElement("option"); option.value = item.scan.id;
+      option.textContent = `${item.title || item.scan.id} · ${item.scan.engagement || "Engagement unavailable"} · ${item.scan.id}`;
+      select.append(option);
+    }
+  }
+  if (state.reports.length > 1) {
+    base.value = state.reports[1].scan.id;
+    current.value = state.reports[0].scan.id;
+  }
+  const update = () => {
+    state.compareRequest += 1;
+    $("#report-compare-preview").hidden = true;
+    $("#compare-saved-reports").disabled = !base.value || !current.value || base.value === current.value;
+    $("#report-compare-state").textContent = base.value && current.value && base.value !== current.value ? "Ready to compare the selected saved reports." : "Select two different saved reports to compare.";
+  };
+  base.onchange = update;
+  current.onchange = update;
+  update();
+}
+
+async function viewReport(item) {
+  const request = ++state.reportPreviewRequest;
+  const preview = $("#report-preview");
+  preview.hidden = false;
+  preview.textContent = "Loading report preview…";
+  $("#report-preview-title").textContent = item.title || `Report ${item.scan.id}`;
+  try {
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?format=markdown`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report request failed (${response.status})`); }
+    const markdown = await response.text();
+    if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
+    preview.textContent = markdown;
+  } catch (error) {
+    if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
+    preview.textContent = `Report preview is unavailable: ${error.message}`;
+    toast(error.message, true);
+  }
+}
+
+async function downloadReport(id, format) {
+  try {
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report export failed (${response.status})`); }
+    downloadBlob(await response.blob(), `pentagra-report.${format === "markdown" ? "md" : "json"}`);
+    toast(`${format === "markdown" ? "Markdown" : "JSON"} report downloaded.`);
   } catch (error) { toast(error.message, true); }
 }
 
-async function loadFindings() {
+async function compareSavedReports() {
+  const base = $("#report-compare-base").value;
+  const current = $("#report-compare-current").value;
+  const output = $("#report-compare-preview");
+  const status = $("#report-compare-state");
+  if (!base || !current || base === current) {
+    status.textContent = "Choose two different saved reports.";
+    output.hidden = true;
+    return;
+  }
+  const request = ++state.compareRequest;
+  output.hidden = false;
+  output.textContent = "Comparing saved reports…";
+  status.textContent = "The comparison preserves coverage and scope limitations.";
+  const query = new URLSearchParams({ base, current, format: "markdown" });
   try {
-    const data = await api("/api/graph?types=finding&limit=50000"); const search = $("#finding-search").value.trim().toLowerCase(); const severity = $("#severity-filter").value; const target = $("#findings-list"); target.replaceChildren();
-    const items = data.nodes.filter((node) => (!severity || node.severity === severity) && (!search || `${node.label} ${node.metadata?.rationale || ""}`.toLowerCase().includes(search)));
+    const response = await authenticatedFetch(`/api/reports/compare?${query}`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Comparison failed (${response.status})`); }
+    const markdown = await response.text();
+    if (request !== state.compareRequest || state.activeView !== "reports") return;
+    output.textContent = markdown;
+    status.textContent = "Comparison ready. Review scope and coverage warnings before treating missing items as removed.";
+  } catch (error) {
+    if (request !== state.compareRequest || state.activeView !== "reports") return;
+    output.textContent = `Report comparison is unavailable: ${error.message}`;
+    status.textContent = "Comparison failed.";
+    toast(error.message, true);
+  }
+}
+
+async function loadFindings() {
+  const request = state.viewRequests.begin("findings");
+  const searchValue = $("#finding-search").value.trim().toLowerCase();
+  const severityValue = $("#severity-filter").value;
+  const target = $("#findings-list");
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(); addText(target, "p", "Loading findings…", "muted");
+  try {
+    const data = await api("/api/graph?types=finding&limit=50000", { signal: request.signal });
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    const nodes = Array.isArray(data?.nodes) ? data.nodes : [];
+    const items = nodes.filter((node) => (!severityValue || node.severity === severityValue) && (!searchValue || `${node.label} ${node.metadata?.rationale || ""}`.toLowerCase().includes(searchValue)));
     if (!items.length) addText(target, "p", "No matching findings were recorded.", "muted");
     for (const finding of items) {
       const card = document.createElement("article"); card.className = `finding-card ${finding.severity}`;
@@ -388,18 +718,32 @@ async function loadFindings() {
         const history = document.createElement("details"); history.className = "finding-history";
         addText(history, "summary", "Finding history");
         history.addEventListener("toggle", async () => {
-          if (!history.open || history.dataset.loaded === "true") return;
-          history.dataset.loaded = "true"; addText(history, "p", "Loading finding history…", "muted");
+          if (!history.open) { state.panelRequests.invalidate(history); history.dataset.loaded = "false"; history.removeAttribute("aria-busy"); return; }
+          if (history.dataset.loaded === "true") return;
+          const historyRequest = state.panelRequests.begin(history);
+          history.dataset.loaded = "loading"; history.setAttribute("aria-busy", "true"); addText(history, "p", "Loading finding history…", "muted");
           try {
-            const saved = await api(`/api/findings/${encodeURIComponent(canonicalID)}/history`);
+            const saved = await api(`/api/findings/${encodeURIComponent(canonicalID)}/history`, { signal: historyRequest.signal });
+            if (!historyRequest.isCurrent() || state.activeView !== "findings") return;
+            history.dataset.loaded = "true"; history.removeAttribute("aria-busy");
             renderFindingHistory(history, saved);
-          } catch (error) { history.dataset.loaded = "false"; history.replaceChildren(); addText(history, "summary", "Finding history"); addText(history, "p", error.message, "muted"); }
+          } catch (error) {
+            if (!historyRequest.isCurrent() || state.activeView !== "findings") return;
+            history.dataset.loaded = "false"; history.replaceChildren(); addText(history, "summary", "Finding history"); addText(history, "p", error.message, "muted"); history.removeAttribute("aria-busy");
+          } finally {
+            historyRequest.finish();
+          }
         });
         card.append(history);
       } else addText(card, "small", "Longitudinal history is unavailable for this legacy finding.", "muted");
       target.append(card);
     }
-  } catch (error) { toast(error.message, true); }
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    addText(target, "p", `Findings could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+  }
 }
 
 function renderFindingHistory(target, history) {
@@ -420,11 +764,23 @@ function renderFindingHistory(target, history) {
 }
 
 async function loadEvidence() {
+  const request = state.viewRequests.begin("evidence");
+  const target = $("#evidence-list");
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(); addText(target, "p", "Loading evidence…", "muted");
   try {
-    const data = await api("/api/graph?types=evidence&limit=50000"); const target = $("#evidence-list"); target.replaceChildren();
-    if (!data.nodes.length) { addText(target, "p", "No evidence has been saved yet.", "muted"); return; }
-    for (const item of data.nodes) { const row = document.createElement("div"); row.className = "evidence-row"; const detail = document.createElement("div"); addText(detail, "strong", item.label); addText(detail, "small", `${item.metadata?.source_tool || "unknown source"} · ${item.id}`); row.append(detail); const button = addText(row, "button", "View", "button quiet"); button.type = "button"; button.addEventListener("click", () => openEvidence(item.id, row)); target.append(row); }
-  } catch (error) { toast(error.message, true); }
+    const data = await api("/api/graph?types=evidence&limit=50000", { signal: request.signal });
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    const nodes = Array.isArray(data?.nodes) ? data.nodes : [];
+    if (!nodes.length) { addText(target, "p", "No evidence has been saved yet.", "muted"); return; }
+    for (const item of nodes) { const row = document.createElement("div"); row.className = "evidence-row"; const detail = document.createElement("div"); addText(detail, "strong", item.label); addText(detail, "small", `${item.metadata?.source_tool || "unknown source"} · ${item.id}`); row.append(detail); const button = addText(row, "button", "View", "button quiet"); button.type = "button"; button.addEventListener("click", () => openEvidence(item.id, row)); target.append(row); }
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren();
+    addText(target, "p", `Evidence could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+  }
 }
 
 function markdownPreview(content) {
@@ -536,19 +892,47 @@ async function selectNote(note) {
   $("#delete-note").disabled = false;
   $("#note-title").value = note.title; $("#note-content").value = note.content; $("#note-tags").value = note.tags.join(", "); $("#save-state").textContent = "Saved locally"; markdownPreview(note.content); renderNoteLinks(note);
   renderAttachments(note);
-  const history = await api(`/api/notes/${encodeURIComponent(note.id)}/history`);
-	if (selection !== state.noteSelection || state.note?.id !== note.id) return;
-	renderNoteHistory(history);
+  await loadNoteHistory(note, selection);
+	if (state.activeView !== "notes" || selection !== state.noteSelection || state.note?.id !== note.id) return;
   document.querySelectorAll(".note-row").forEach((row) => row.classList.toggle("selected", row.dataset.id === note.id));
 }
 
-async function loadNotes(search = $("#note-search").value) {
+async function loadNoteHistory(note, selection) {
+  if (!note || selection !== state.noteSelection || state.note?.id !== note.id || state.activeView !== "notes") return;
+  const historyTarget = $("#note-history");
+  const historyRequest = state.panelRequests.begin(historyTarget);
+  historyTarget.setAttribute("aria-busy", "true");
+  historyTarget.replaceChildren(); addText(historyTarget, "p", "Loading note history…", "muted");
   try {
-    const data = await api(`/api/notes?limit=200&search=${encodeURIComponent(search || "")}`); state.notes = data; const target = $("#notes-list"); target.replaceChildren();
-    if (!data.length) addText(target, "p", "No notes match this search.", "muted");
-    for (const note of data) { const row = document.createElement("button"); row.className = `note-row ${state.note?.id === note.id ? "selected" : ""}`; row.dataset.id = note.id; addText(row, "strong", note.title); addText(row, "small", `${note.tags.join(" · ") || "No tags"} · ${new Date(note.updated_at).toLocaleDateString()}`); row.addEventListener("click", () => selectNote(note).catch((error) => toast(error.message, true))); target.append(row); }
-    if (!state.note && data.length) await selectNote(data[0]);
-  } catch (error) { toast(error.message, true); }
+    const history = await api(`/api/notes/${encodeURIComponent(note.id)}/history`, { signal: historyRequest.signal });
+    if (!historyRequest.isCurrent() || selection !== state.noteSelection || state.note?.id !== note.id || state.activeView !== "notes") return;
+    historyTarget.removeAttribute("aria-busy");
+    renderNoteHistory(history);
+  } catch (error) {
+    if (!historyRequest.isCurrent() || selection !== state.noteSelection || state.note?.id !== note.id || state.activeView !== "notes") return;
+    historyTarget.removeAttribute("aria-busy");
+    historyTarget.replaceChildren(); addText(historyTarget, "p", `Note history could not be loaded: ${error.message}`, "muted");
+  } finally {
+    historyRequest.finish();
+  }
+}
+
+async function loadNotes(search = $("#note-search").value) {
+  const request = state.viewRequests.begin("notes");
+  const target = $("#notes-list");
+  target.setAttribute("aria-busy", "true");
+  target.replaceChildren(); addText(target, "p", "Loading notes…", "muted");
+  try {
+    const data = await api(`/api/notes?limit=200&search=${encodeURIComponent(search || "")}`, { signal: request.signal });
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); state.notes = Array.isArray(data) ? data : []; target.replaceChildren();
+    if (!state.notes.length) addText(target, "p", "No notes match this search.", "muted");
+    for (const note of state.notes) { const row = document.createElement("button"); row.className = `note-row ${state.note?.id === note.id ? "selected" : ""}`; row.dataset.id = note.id; addText(row, "strong", note.title); addText(row, "small", `${(Array.isArray(note.tags) ? note.tags : []).join(" · ") || "No tags"} · ${note.updated_at ? new Date(note.updated_at).toLocaleDateString() : "Date unknown"}`); row.addEventListener("click", () => selectNote(note).catch((error) => toast(error.message, true))); target.append(row); }
+    if (!state.note && state.notes.length && request.isCurrent()) await selectNote(state.notes[0]);
+  } catch (error) {
+    if (!request.isCurrent()) return;
+    target.removeAttribute("aria-busy"); target.replaceChildren(); addText(target, "p", `Notes could not be loaded: ${error.message}`, "muted"); toast(error.message, true);
+  }
 }
 
 function markUnsaved() {
@@ -689,7 +1073,10 @@ async function initialize() {
   for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => setView(button.dataset.view));
   for (const button of document.querySelectorAll("[data-open-view]")) button.addEventListener("click", () => setView(button.dataset.openView));
   $("#refresh").addEventListener("click", () => setView(state.activeView));
+  $("#compare-saved-reports").addEventListener("click", compareSavedReports);
   $("#graph-search").addEventListener("input", applyGraphFilters); $("#type-filter").addEventListener("change", applyGraphFilters);
+  $("#graph-list-previous").addEventListener("click", () => { state.graphNodePage -= 1; renderAccessibleGraphNodes(); });
+  $("#graph-list-next").addEventListener("click", () => { state.graphNodePage += 1; renderAccessibleGraphNodes(); });
   $("#fit-graph").addEventListener("click", () => resetGraphView(state.renderer)); $("#show-all").addEventListener("click", () => { $("#graph-search").value = ""; $("#type-filter").value = ""; applyGraphFilters(); });
   $("#graph-export").addEventListener("change", (event) => { if (event.target.value) exportGraph(event.target.value); event.target.value = ""; });
   $("#finding-search").addEventListener("input", () => loadFindings()); $("#severity-filter").addEventListener("change", () => loadFindings());

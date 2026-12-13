@@ -59,6 +59,16 @@ func TestRegistryRejectsMalformedAndDuplicateTools(t *testing.T) {
 	}
 }
 
+func TestRegistryRejectsOversizedCatalog(t *testing.T) {
+	largeCatalog := validToolYAML + "\n#" + strings.Repeat("x", maxCatalogFileBytes+64)
+	source := fstest.MapFS{
+		"tool.yaml": {Data: []byte(largeCatalog)},
+	}
+	if _, err := LoadFS(source); err == nil || !strings.Contains(err.Error(), "exceeds 1048576 bytes") {
+		t.Fatalf("LoadFS() error = %v, want oversized-catalog rejection", err)
+	}
+}
+
 func TestRegistryAllowsVersionParsingWithoutOutputMarker(t *testing.T) {
 	yaml := strings.Replace(validToolYAML, "version_marker: Sample Tool", `version_marker: ""`, 1)
 	yaml = strings.Replace(yaml, "    go_source:\n      module: example.org/sample/cmd/sample\n      version: v1.2.3\n      minimum_go: \"1.26.0\"\n", "", 1)

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -137,24 +136,7 @@ func savedScanContext(scan storage.ScanRecord) (report.ScanContext, error) {
 			return report.ScanContext{}, fmt.Errorf("invalid saved plan")
 		}
 	}
-	tasks := make([]string, 0, len(plan.Tasks))
-	for _, task := range plan.Tasks {
-		endpoint := task.Target
-		label := endpoint.Host
-		if endpoint.Port != 0 {
-			label = netJoinHostPort(endpoint.Host, endpoint.Port)
-		}
-		if endpoint.Scheme != "" {
-			label = endpoint.Scheme + "://" + label
-		}
-		tasks = append(tasks, fmt.Sprintf("%s|%s|%d", task.ModuleID, label, task.Port))
-	}
-	sort.Strings(tasks)
-	return report.ScanContext{
-		ProfileID: scan.ProfileID, Preset: scan.Preset, Modules: scan.Modules,
-		IncludeModules: plan.IncludeModules, ExcludeModules: plan.ExcludeModules,
-		Targets: targetLabels(plan.Targets), Ports: plan.Ports, TaskSelection: tasks,
-	}, nil
+	return plan.ReportCompareContext(scan.ProfileID, scan.Preset, scan.Modules), nil
 }
 
 type ComparisonChangesError struct {

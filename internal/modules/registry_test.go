@@ -73,6 +73,14 @@ func TestModuleTargetKindsAreValidated(t *testing.T) {
 	}
 }
 
+func TestModuleRegistryRejectsOversizedFile(t *testing.T) {
+	data := moduleYAML("bounded-module", "passive", "", "low") + "\n#" + strings.Repeat("x", 1<<20)
+	files := fstest.MapFS{"module.yaml": {Data: []byte(data)}}
+	if _, err := LoadFS(files); err == nil || !strings.Contains(err.Error(), "exceeds 1048576 bytes") {
+		t.Fatalf("LoadFS() error = %v, want oversized-module rejection", err)
+	}
+}
+
 func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	registry, err := LoadFS(builtinmodules.Builtins)
 	if err != nil {
@@ -92,6 +100,25 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	want := []string{"http-analysis"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Resolve(builtins) IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestHistoricalBuiltInModuleIDsRemainAvailable(t *testing.T) {
+	registry, err := LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("LoadFS(builtins) error = %v", err)
+	}
+	legacyIDs := []string{
+		"container-inventory", "core-inventory", "dns-inventory", "dns-zone-transfer", "dnssec-audit",
+		"docker-api-audit", "email-dns-audit", "http-analysis", "kubernetes-api-audit", "kubernetes-inventory",
+		"linux-inventory", "mail-starttls-audit", "mongodb-capability", "mysql-capability", "network-inventory",
+		"network-service-audit", "panel-fingerprint", "passive-subdomain-discovery", "postgres-capability",
+		"postgres-inventory", "proxy-inventory", "search-api-audit", "tls-audit", "vpn-inventory", "web-template-audit",
+	}
+	for _, id := range legacyIDs {
+		if _, ok := registry.Get(id); !ok {
+			t.Errorf("historical module ID %q is no longer available", id)
+		}
 	}
 }
 

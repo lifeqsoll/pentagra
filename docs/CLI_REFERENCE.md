@@ -24,11 +24,11 @@ From a source checkout:
 cd dist && sha256sum -c SHA256SUMS
 ```
 
-The build script produces Linux x86-64, ARM64, and ARMv7 executables. Add the matching directory to `PATH` to use `penta` directly.
+The build script produces static Linux x86-64, ARM64, and ARMv7 executables. Add the matching directory to `PATH` to use `penta` directly. Native runtime checks cover x86-64; ARM64 and ARMv7 outputs are cross-compiled and checksum-verified, but runtime behavior has not been validated on matching hardware.
 
 ## Dashboard views and exports
 
-The local dashboard includes an overview, infrastructure inventory, interactive knowledge graph, findings, evidence, scan history, audit timeline, notes, and reports. The graph view supports node-type filters, text search, selection, connected-node inspection, evidence navigation, node dragging, and camera reset.
+The local dashboard includes an overview, infrastructure inventory, interactive knowledge graph, findings, evidence, scan history, audit timeline, notes, and reports. The Reports view lists saved report metadata, coverage and limitations, tool versions, and entity counts; it provides a plain-text Markdown preview, JSON/Markdown download, and comparison of two saved scans. Report comparison uses the saved scope and execution plan and retains coverage comparability warnings. The graph view supports node-type filters, text search, selection, connected-node inspection, evidence navigation, node dragging, and camera reset.
 
 Available graph exports are JSON, GraphML, CSV, Mermaid, and DOT. SVG and PNG images are generated in the browser. Notes export to a Markdown ZIP with frontmatter, tags, `[[wikilinks]]`, and stored attachments.
 

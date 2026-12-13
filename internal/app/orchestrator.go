@@ -1370,7 +1370,7 @@ func writeScanResult(cmd *cobra.Command, scanReport report.Report, outputPath st
 }
 
 func readScopeDocument(path string) (scope.Scope, string, error) {
-	data, err := readBoundedFile(path, 1<<20)
+	data, err := readBoundedFile(path, scope.MaxScopeDocumentSize)
 	if err != nil {
 		return scope.Scope{}, "", fmt.Errorf("read authorization scope: %w", err)
 	}

@@ -11,8 +11,12 @@ import (
 	"strings"
 	"time"
 
+	"penta/internal/fsutil"
+
 	"go.yaml.in/yaml/v3"
 )
+
+const maxModuleFileBytes int64 = 1 << 20
 
 var moduleIDPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
@@ -30,12 +34,9 @@ func LoadFS(source fs.FS) (*Registry, error) {
 		if entry.IsDir() || !isYAML(name) {
 			return nil
 		}
-		data, err := fs.ReadFile(source, name)
+		data, err := fsutil.ReadFileBounded(source, name, maxModuleFileBytes)
 		if err != nil {
 			return fmt.Errorf("read module %q: %w", name, err)
-		}
-		if len(data) > 1<<20 {
-			return fmt.Errorf("module %q exceeds 1 MiB", name)
 		}
 		module, err := decodeModule(data)
 		if err != nil {

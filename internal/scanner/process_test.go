@@ -48,6 +48,11 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 		if err := child.Start(); err != nil {
 			os.Exit(98)
 		}
+		if pidPath := os.Getenv("PENTA_PROCESS_CHILD_PID_FILE"); pidPath != "" {
+			if err := os.WriteFile(pidPath, []byte(fmt.Sprint(child.Process.Pid)), 0o600); err != nil {
+				os.Exit(95)
+			}
+		}
 		fmt.Fprintln(os.Stdout, "child started")
 		os.Exit(0)
 	case "large":
@@ -287,7 +292,7 @@ func TestProcessRunnerCancellationStopsActiveProcess(t *testing.T) {
 func TestProcessRunnerReportsEmptyOutput(t *testing.T) {
 	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
 	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
-		Environment: []string{"PENTA_PROCESS_HELPER_MODE=empty"},
+		Environment: []string{"PENTA_PROCESS_HELPER_MODE=empty", "GOCOVERDIR=" + t.TempDir()},
 	})
 	if result.Status != report.ExecutionCompleted || result.OutputAvailable || len(result.Stdout) != 0 || len(result.Stderr) != 0 || result.OutputTruncated {
 		t.Fatalf("empty-output process result = %#v", result)

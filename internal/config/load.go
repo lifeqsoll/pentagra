@@ -11,7 +11,7 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-const maxConfigFileSize int64 = 1 << 20
+const MaxConfigFileSize int64 = 1 << 20
 
 // Load reads a strict YAML file. An omitted path reads the standard user
 // configuration file and returns conservative defaults if that file is absent.
@@ -60,12 +60,12 @@ func readConfigFile(path string) ([]byte, error) {
 	}
 	defer file.Close()
 
-	contents, err := io.ReadAll(io.LimitReader(file, maxConfigFileSize+1))
+	contents, err := io.ReadAll(io.LimitReader(file, MaxConfigFileSize+1))
 	if err != nil {
 		return nil, err
 	}
-	if int64(len(contents)) > maxConfigFileSize {
-		return nil, fmt.Errorf("config file exceeds the maximum config size of %d bytes", maxConfigFileSize)
+	if int64(len(contents)) > MaxConfigFileSize {
+		return nil, fmt.Errorf("config file exceeds the maximum config size of %d bytes", MaxConfigFileSize)
 	}
 	return contents, nil
 }

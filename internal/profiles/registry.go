@@ -10,8 +10,12 @@ import (
 	"sort"
 	"strings"
 
+	"penta/internal/fsutil"
+
 	"go.yaml.in/yaml/v3"
 )
+
+const maxProfileFileBytes int64 = 1 << 20
 
 var profileIDPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
@@ -29,12 +33,9 @@ func LoadFS(source fs.FS) (*Registry, error) {
 		if entry.IsDir() || !isYAML(name) {
 			return nil
 		}
-		data, err := fs.ReadFile(source, name)
+		data, err := fsutil.ReadFileBounded(source, name, maxProfileFileBytes)
 		if err != nil {
 			return fmt.Errorf("read profile %q: %w", name, err)
-		}
-		if len(data) > 1<<20 {
-			return fmt.Errorf("profile %q exceeds 1 MiB", name)
 		}
 		profile, err := decodeProfile(data)
 		if err != nil {
