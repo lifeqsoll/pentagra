@@ -24,7 +24,7 @@ From a source checkout:
 cd dist && sha256sum -c SHA256SUMS
 ```
 
-The build script produces Linux x86-64, ARM64, and ARMv7 executables. Add the matching directory to `PATH` to use `penta` directly.
+The build script produces static Linux x86-64, ARM64, and ARMv7 executables. Add the matching directory to `PATH` to use `penta` directly. Native runtime checks cover x86-64; ARM64 and ARMv7 outputs are cross-compiled and checksum-verified, but runtime behavior has not been validated on matching hardware.
 
 ## Dashboard views and exports
 

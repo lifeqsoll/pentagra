@@ -79,7 +79,7 @@ From the repository root, build the Linux executables and open the dashboard:
 ./dist/linux-amd64/penta ui
 ```
 
-The build supports Linux x86-64, ARM64, and ARMv7. The executable is named `penta`. Linux builds use `CGO_ENABLED=0`.
+The build script creates static Linux x86-64, ARM64, and ARMv7 executables with `CGO_ENABLED=0`. Native runtime checks cover x86-64; ARM64 and ARMv7 are cross-build targets whose runtime behavior has not been validated on matching hardware.
 
 The dashboard provides a one-time local URL and listens on `127.0.0.1`. Keep the process running while using the interface. A fixed local port can be selected with `--port`.
 
