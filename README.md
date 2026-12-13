@@ -147,6 +147,7 @@ This roadmap describes the intended direction, including improvements to feature
 | [Architecture](docs/ARCHITECTURE.md) | Internal components and system design. |
 | [Current Execution Coverage](docs/CAPABILITIES.md) | Implemented modules and their limitations. |
 | [Security Model](docs/SECURITY_MODEL.md) | Scope, safety boundaries, and data handling. |
+| [Compatibility and Migrations](docs/MIGRATIONS.md) | Legacy input behavior and SQLite upgrades. |
 | [Master Specification](docs/PENTA_MASTER_SPEC.md) | Project specification. |
 
 ## Development
@@ -273,6 +274,7 @@ The database, reports, managed tools, Go caches, and build outputs stay in the w
 - [Architecture](docs/ARCHITECTURE.md)
 - [Current Execution Coverage](docs/CAPABILITIES.md)
 - [Security Model](docs/SECURITY_MODEL.md)
+- [Compatibility and Migrations](docs/MIGRATIONS.md)
 - [Master Specification](docs/PENTA_MASTER_SPEC.md)
 
 ## Development checks

@@ -95,6 +95,25 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	}
 }
 
+func TestHistoricalBuiltInModuleIDsRemainAvailable(t *testing.T) {
+	registry, err := LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("LoadFS(builtins) error = %v", err)
+	}
+	legacyIDs := []string{
+		"container-inventory", "core-inventory", "dns-inventory", "dns-zone-transfer", "dnssec-audit",
+		"docker-api-audit", "email-dns-audit", "http-analysis", "kubernetes-api-audit", "kubernetes-inventory",
+		"linux-inventory", "mail-starttls-audit", "mongodb-capability", "mysql-capability", "network-inventory",
+		"network-service-audit", "panel-fingerprint", "passive-subdomain-discovery", "postgres-capability",
+		"postgres-inventory", "proxy-inventory", "search-api-audit", "tls-audit", "vpn-inventory", "web-template-audit",
+	}
+	for _, id := range legacyIDs {
+		if _, ok := registry.Get(id); !ok {
+			t.Errorf("historical module ID %q is no longer available", id)
+		}
+	}
+}
+
 func TestLocalAndDatabaseModulesAreCatalogued(t *testing.T) {
 	registry, err := LoadFS(builtinmodules.Builtins)
 	if err != nil {
