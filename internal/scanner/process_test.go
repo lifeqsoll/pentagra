@@ -48,6 +48,11 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 		if err := child.Start(); err != nil {
 			os.Exit(98)
 		}
+		if pidPath := os.Getenv("PENTA_PROCESS_CHILD_PID_FILE"); pidPath != "" {
+			if err := os.WriteFile(pidPath, []byte(fmt.Sprint(child.Process.Pid)), 0o600); err != nil {
+				os.Exit(95)
+			}
+		}
 		fmt.Fprintln(os.Stdout, "child started")
 		os.Exit(0)
 	case "large":
