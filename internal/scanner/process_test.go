@@ -287,7 +287,7 @@ func TestProcessRunnerCancellationStopsActiveProcess(t *testing.T) {
 func TestProcessRunnerReportsEmptyOutput(t *testing.T) {
 	runner := ProcessRunner{Tools: helperResolver(t), Workspace: t.TempDir()}
 	result := runner.Run(context.Background(), "helper", helperArgs(), ProcessLimits{
-		Environment: []string{"PENTA_PROCESS_HELPER_MODE=empty"},
+		Environment: []string{"PENTA_PROCESS_HELPER_MODE=empty", "GOCOVERDIR=" + t.TempDir()},
 	})
 	if result.Status != report.ExecutionCompleted || result.OutputAvailable || len(result.Stdout) != 0 || len(result.Stderr) != 0 || result.OutputTruncated {
 		t.Fatalf("empty-output process result = %#v", result)
