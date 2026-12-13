@@ -1,7 +1,7 @@
 import Graph from "graphology";
 import Sigma from "sigma";
 import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatLimitations, formatModulePhaseOutcome, formatProcessOutcome, formatReportSchemaVersion, formatScopeSummary, formatToolVersions } from "./execution-details.mjs";
-import { resetGraphView } from "./graph-controls.mjs";
+import { minimapPoints, resetGraphView } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
@@ -257,9 +257,9 @@ async function loadGraph() {
 function drawMinimap(positions) {
   const host = $("#mini-map"); host.replaceChildren(); const canvas = document.createElement("canvas"); canvas.width = 240; canvas.height = 144; canvas.style.width = "100%"; canvas.style.height = "100%"; host.append(canvas);
   const context = canvas.getContext("2d"); if (!context) return;
-  const points = [...positions.entries()]; if (!points.length) return;
-  const xs = points.map(([, point]) => point.x), ys = points.map(([, point]) => point.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
-  for (const [id, point] of points) { const node = state.nodes.find((item) => item.id === id); context.fillStyle = nodeColor(node?.type); const x = 8 + (point.x - minX) / Math.max(.01, maxX - minX) * 224; const y = 8 + (point.y - minY) / Math.max(.01, maxY - minY) * 128; context.fillRect(x, y, 3, 3); }
+  const points = minimapPoints(state.nodes, positions); if (!points.length) return;
+  const xs = points.map(({ point }) => point.x), ys = points.map(({ point }) => point.y); const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  for (const { type, point } of points) { context.fillStyle = nodeColor(type); const x = 8 + (point.x - minX) / Math.max(.01, maxX - minX) * 224; const y = 8 + (point.y - minY) / Math.max(.01, maxY - minY) * 128; context.fillRect(x, y, 3, 3); }
 }
 
 function renderInfrastructureSummary() {
