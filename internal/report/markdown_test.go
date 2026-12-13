@@ -17,16 +17,20 @@ func TestMarkdownIncludesRequiredSections(t *testing.T) {
 	if !strings.Contains(output.String(), "Report schema: "+ReportSchemaVersion) {
 		t.Fatalf("Markdown report omitted its schema version: %s", output.String())
 	}
-	for _, section := range []string{
-		"Executive Summary", "Audit Scope", "Methodology", "Infrastructure Overview", "Asset Inventory",
-		"Network Findings", "Web Findings", "API Findings", "Proxy / VPN Findings", "Database Findings",
-		"PostgreSQL Findings", "Identity Findings", "Configuration Findings", "Vulnerability Assessment",
-		"Risk Classification", "Evidence", "Recommendations", "Remediation Roadmap", "Retest Results",
-		"Tool Versions", "Appendix",
-	} {
-		if !strings.Contains(output.String(), "## "+section) {
-			t.Errorf("Markdown report is missing section %q", section)
+	expected := []string{
+		"Executive Summary", "Engagement Information", "Scope and Restrictions", "Methodology",
+		"Execution Overview", "Coverage and Limitations", "Asset Inventory", "Findings Summary",
+		"Detailed Findings", "Evidence References", "Remediation Recommendations", "Tool Versions",
+		"Execution Errors", "Conclusion",
+	}
+	var got []string
+	for _, line := range strings.Split(output.String(), "\n") {
+		if strings.HasPrefix(line, "## ") {
+			got = append(got, strings.TrimPrefix(line, "## "))
 		}
+	}
+	if strings.Join(got, "\n") != strings.Join(expected, "\n") {
+		t.Fatalf("Markdown sections = %q; want ordered sections %q", got, expected)
 	}
 }
 
@@ -139,9 +143,47 @@ func TestMarkdownShowsProvenanceRelationsAndModuleFailures(t *testing.T) {
 		t.Fatalf("WriteMarkdown() error = %v", err)
 	}
 	got := output.String()
-	for _, value := range []string{"## Module Execution", "## Relationships", "nmap", "failed\\_exit", "exit code 2", "The response omitted a security header", "relation\\-1", "443/tcp open https"} {
+	for _, value := range []string{"## Execution Overview", "## Execution Errors", "## Evidence References", "nmap", "failed\\_exit", "exit code 2", "The response omitted a security header", "relation\\-1", "443/tcp open https"} {
 		if !strings.Contains(got, value) {
 			t.Errorf("Markdown report omitted %q: %s", value, got)
+		}
+	}
+}
+
+func TestMarkdownShowsReasonOnCompletedModule(t *testing.T) {
+	input := sampleReport()
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-optional", ModuleID: "optional-metadata", ToolID: "fixture-tool",
+		Status: ExecutionCompleted, Reason: "optional metadata was unavailable",
+	}}
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	if !strings.Contains(output.String(), "Module optional\\-metadata — completed: optional metadata was unavailable") {
+		t.Fatalf("Markdown hid the completed module diagnostic: %s", output.String())
+	}
+}
+
+func TestMarkdownMakesMissingFindingFieldsExplicit(t *testing.T) {
+	input := sampleReport()
+	input.Findings[0].Description = "A synthetic issue with evidence intentionally omitted from the finding."
+	input.Findings[0].Category = ""
+	input.Findings[0].Rationale = ""
+	input.Findings[0].Asset = ""
+	input.Findings[0].Service = ""
+	input.Findings[0].Remediation = ""
+	var output bytes.Buffer
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatalf("WriteMarkdown(): %v", err)
+	}
+	for _, expected := range []string{
+		"Category: unknown", "Severity rationale: not recorded.", "Affected location: unknown",
+		"Confidence: unknown", "Evidence IDs: evidence\\-1", "Remediation: not recorded.",
+		"Assessment limitations: see Coverage and Limitations.",
+	} {
+		if !strings.Contains(output.String(), expected) {
+			t.Errorf("Markdown omitted explicit finding field %q: %s", expected, output.String())
 		}
 	}
 }
@@ -288,7 +330,7 @@ func TestMarkdownShowsReproducibilityAndToolUseStatus(t *testing.T) {
 	if err := WriteMarkdown(&output, input); err != nil {
 		t.Fatalf("WriteMarkdown(): %v", err)
 	}
-	for _, expected := range []string{`nmap: 7\.95`, "Nmap", "usage used", `Engagement ID: eng\-test`, "Execution attempt: 2", "Scope reference: sha256:abc", "Execution started", "Configuration digest"} {
+	for _, expected := range []string{`nmap: 7\.95`, "Nmap", "usage used", `Engagement ID: eng\-test`, "Execution attempt: 2", "Scope reference: sha256:abc", "Started:", "Finished:", "Configuration digest"} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("Markdown omitted reproducibility value %q: %s", expected, output.String())
 		}
