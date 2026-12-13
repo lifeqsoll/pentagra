@@ -1,6 +1,7 @@
 package profiles
 
 import (
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -91,6 +92,14 @@ func TestProfileRegistryRejectsDuplicateAndUnknownFields(t *testing.T) {
 			t.Fatal("LoadFS() accepted an unknown profile field")
 		}
 	})
+}
+
+func TestProfileRegistryRejectsOversizedFile(t *testing.T) {
+	data := profileYAML("bounded-profile") + "\n#" + strings.Repeat("x", int(maxProfileFileBytes))
+	files := fstest.MapFS{"profile.yaml": {Data: []byte(data)}}
+	if _, err := LoadFS(files); err == nil || !strings.Contains(err.Error(), "exceeds 1048576 bytes") {
+		t.Fatalf("LoadFS() error = %v, want oversized-profile rejection", err)
+	}
 }
 
 func TestBuiltInProfilesLoadFromEmbeddedYAML(t *testing.T) {
