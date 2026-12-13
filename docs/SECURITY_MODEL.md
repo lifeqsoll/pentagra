@@ -68,7 +68,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 
 ## CLI inputs and reports
 
-- Configuration YAML is capped at 1 MiB and oversized files are rejected before parsing. Imported JSON reports are capped at 16 MiB.
+- Configuration and authorization-scope YAML are capped at 1 MiB and oversized inputs are rejected before parsing. The scope parser itself also bounds reader consumption to 1 MiB plus one sentinel byte, even when called outside the file-loading CLI paths. Imported JSON reports are capped at 16 MiB.
 - Markdown export escapes Markdown syntax and renders Unicode control characters as visible `\\uXXXX` text. This also protects the default stdout path from terminal control sequences.
 - Human-readable scan, compare, detect, and tool status/install output escapes Unicode control characters before writing to the terminal. Detection observations and tool diagnostics also pass through the credential redactor; JSON output uses the standard encoder's escaping.
 - Dynamic TUI input, status, error, questionnaire, and result text passes through the credential redactor and terminal-control escape function at the rendering boundary.
@@ -79,7 +79,7 @@ The following map describes where untrusted values enter and which controls appl
 
 | Untrusted source | Sensitive sinks | Controls |
 | --- | --- | --- |
-| CLI flags, target files, configuration and authorization YAML | Planner state, network/process arguments, local inventory paths | Strict parsing and target validation; configuration reads are capped at 1 MiB; scope and action permissions are checked before adapter work; current scope is rechecked for resolved addresses, redirect hops and resumed tasks; subprocesses receive argument vectors without a shell. |
+| CLI flags, target files, configuration and authorization YAML | Planner state, network/process arguments, local inventory paths | Strict parsing and target validation; configuration and scope inputs are capped at 1 MiB; scope and action permissions are checked before adapter work; current scope is rechecked for resolved addresses, redirect hops and resumed tasks; subprocesses receive argument vectors without a shell. |
 | Imported reports and scanner/tool output (JSON, XML, JSONL, text) | Findings, evidence, graph links, Markdown/JSON output, SQLite | Input size and parser limits; schema and enum validation; unique IDs and referenced-node/evidence validation; canonical finding and relationship handling; central credential redaction before report serialization and persistence; terminal controls rendered visibly. |
 | HTTP responses and DNS answers | Follow-up requests, evidence, findings and API output | Response bodies are omitted or bounded by adapter; only allowlisted fields are retained; each resolved IP and redirect destination is reauthorized before a request; parser values are validated and raw server errors are discarded. |
 | Filenames, configured paths and environment variables | Filesystem reads/writes, executable selection and diagnostics | Paths are constrained to known workspace/config locations or explicit allowlists; sensitive config reads are bounded and symlinks rejected where required; external executables resolve through the Tool Manager catalog; secret values are not persisted, and diagnostics pass through redaction. |

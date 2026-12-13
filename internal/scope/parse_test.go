@@ -1,6 +1,7 @@
 package scope
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,22 @@ targets:
 	_, err := Parse(strings.NewReader(input))
 	if err == nil || !strings.Contains(err.Error(), "typo_field") {
 		t.Fatalf("Parse() error = %v, want unknown field error", err)
+	}
+}
+
+func TestParseRejectsOversizedScopeWithoutReadingWholeInput(t *testing.T) {
+	const maxScopeDocumentSize = 1 << 20
+	validScope := []byte("engagement:\n  name: lab\n  authorized: true\ntargets:\n  ips: [192.0.2.10]\n#")
+	input := append(validScope, bytes.Repeat([]byte("x"), maxScopeDocumentSize)...)
+	reader := bytes.NewReader(input)
+
+	_, err := Parse(reader)
+
+	if err == nil {
+		t.Fatal("Parse() accepted a scope document larger than 1 MiB")
+	}
+	if consumed := len(input) - reader.Len(); consumed > maxScopeDocumentSize+1 {
+		t.Fatalf("Parse() read %d bytes before rejecting an oversized document; maximum bounded read is %d", consumed, maxScopeDocumentSize+1)
 	}
 }
 

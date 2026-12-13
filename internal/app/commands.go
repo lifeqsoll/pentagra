@@ -465,7 +465,7 @@ func newScopeCommand() *cobra.Command {
 			if action != scope.ActionPassive && action != scope.ActionActive && action != scope.ActionAuthenticated && action != scope.ActionConfigRead {
 				return fmt.Errorf("unsupported scope action %q", actionText)
 			}
-			scopeData, err := readBoundedFile(file, 1<<20)
+			scopeData, err := readBoundedFile(file, scope.MaxScopeDocumentSize)
 			if err != nil {
 				return fmt.Errorf("read scope: %w", err)
 			}

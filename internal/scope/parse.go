@@ -11,12 +11,18 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// Parse decodes and validates one YAML scope document. Empty safety policy
-// limits receive conservative values; active scanning remains disabled.
+const MaxScopeDocumentSize int64 = 1 << 20
+
+// Parse reads at most MaxScopeDocumentSize bytes, then decodes and validates
+// one YAML scope document. Empty safety policy limits receive conservative
+// values; active scanning remains disabled.
 func Parse(r io.Reader) (Scope, error) {
-	data, err := io.ReadAll(r)
+	data, err := io.ReadAll(io.LimitReader(r, MaxScopeDocumentSize+1))
 	if err != nil {
 		return Scope{}, fmt.Errorf("read scope: %w", err)
+	}
+	if int64(len(data)) > MaxScopeDocumentSize {
+		return Scope{}, fmt.Errorf("scope document exceeds the maximum size of %d bytes", MaxScopeDocumentSize)
 	}
 	scope := Scope{Policy: Policy{Passive: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1}}
 	decoder := yaml.NewDecoder(bytes.NewReader(data))

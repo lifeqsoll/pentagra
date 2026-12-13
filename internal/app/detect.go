@@ -20,7 +20,7 @@ import (
 	"penta/internal/wizard"
 )
 
-const maxScopeFileSize = 1 << 20
+const maxScopeFileSize = scope.MaxScopeDocumentSize
 
 type detectOutput struct {
 	autodetect.DetectionResult
