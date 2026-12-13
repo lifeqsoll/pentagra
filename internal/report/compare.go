@@ -373,7 +373,7 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		finding.EvidenceIDs = uniqueSortedStrings(finding.EvidenceIDs)
 		id := finding.ID
 		if id == "" {
-			id = derivedComparisonID("finding", finding.Title, finding.Asset, finding.Service, finding.SourceTool)
+			id = comparisonFindingID(finding)
 		}
 		evidenceIDs := append([]string(nil), finding.EvidenceIDs...)
 		if finding.EvidenceID != "" {
@@ -446,6 +446,18 @@ func comparisonEntities(input Report, context ScanContext) (map[string]compariso
 		return nil, err
 	}
 	return entities, nil
+}
+
+func comparisonFindingID(finding Finding) string {
+	if identityKey := FindingIdentityKey(finding); identityKey != "" {
+		return stableReportFindingID(identityKey)
+	}
+	return derivedComparisonID(
+		"finding", normalizeFindingIdentityText(finding.Category), normalizeFindingIdentityText(finding.Title),
+		strings.TrimSpace(finding.Asset), strings.TrimSpace(finding.Service),
+		strings.ToUpper(strings.TrimSpace(finding.CVE)), strings.ToUpper(strings.TrimSpace(finding.CWE)),
+		normalizeFindingIdentityText(finding.SourceTool),
+	)
 }
 
 func normalizeObservationContent(content string) string {
