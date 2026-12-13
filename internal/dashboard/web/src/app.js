@@ -7,7 +7,7 @@ import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 
 const $ = (selector) => document.querySelector(selector);
-const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, activeView: "overview" };
+const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], selected: "", moving: "", saveTimer: 0, reports: [], reportListRequest: 0, reportPreviewRequest: 0, compareRequest: 0, activeView: "overview" };
 const palette = { domain: "#69d8c6", subdomain: "#69d8c6", ip: "#79a9ff", ip_address: "#79a9ff", host: "#71d8a5", server: "#71d8a5", service: "#eebd73", port: "#eebd73", finding: "#ff758b", evidence: "#b9a4ff", note: "#ef91c9", certificate: "#6bc7ed", container: "#8da3b3", default: "#99aabd" };
 
 function toast(message, isError = false) {
@@ -63,6 +63,11 @@ function addText(parent, tag, value, className = "") {
 function setView(view, reloadGraph = true) {
   const supported = ["overview", "infrastructure", "graph", "findings", "notes", "evidence", "scans", "timeline", "reports"];
   if (!supported.includes(view)) view = "overview";
+  if (view !== "reports") {
+    state.reportListRequest += 1;
+    state.reportPreviewRequest += 1;
+    state.compareRequest += 1;
+  }
   state.activeView = view;
   document.querySelectorAll(".view").forEach((section) => { section.hidden = section.id !== `view-${view}`; });
   document.querySelectorAll(".nav-item").forEach((button) => button.classList.toggle("active", button.dataset.view === view));
@@ -78,6 +83,7 @@ function setView(view, reloadGraph = true) {
   if (view === "findings") loadFindings();
   if (view === "evidence") loadEvidence();
   if (view === "notes") loadNotes();
+  if (view === "reports") loadReports();
 }
 
 async function loadOverview() {
@@ -368,6 +374,153 @@ async function loadTimeline() {
       target.append(row);
     }
   } catch (error) { toast(error.message, true); }
+}
+
+async function loadReports() {
+  const request = ++state.reportListRequest;
+  state.reportPreviewRequest += 1;
+  state.compareRequest += 1;
+  const list = $("#reports-list");
+  const preview = $("#report-preview");
+  const comparison = $("#report-compare-preview");
+  state.reports = [];
+  renderReportSelectors();
+  list.replaceChildren();
+  addText(list, "p", "Loading saved reports…", "muted");
+  preview.hidden = true;
+  preview.textContent = "";
+  comparison.hidden = true;
+  comparison.textContent = "";
+  $("#report-preview-title").textContent = "Select a report to view its Markdown preview.";
+  $("#report-compare-state").textContent = "Select two different saved reports to compare.";
+  try {
+    const reports = await api("/api/reports?limit=100");
+    if (request !== state.reportListRequest || state.activeView !== "reports") return;
+    state.reports = Array.isArray(reports) ? reports : [];
+    list.replaceChildren();
+    renderReportSelectors();
+    if (!state.reports.length) {
+      addText(list, "p", "No saved reports are available yet. Completed and partial scan reports appear here.", "muted");
+      return;
+    }
+    for (const item of state.reports) {
+      const card = document.createElement("article"); card.className = "report-card";
+      const heading = document.createElement("div"); heading.className = "report-card-heading";
+      addText(heading, "h3", item.title || `Report ${item.scan?.id || "unknown"}`);
+      addText(heading, "span", item.execution_status || item.scan?.status || "unknown", `badge ${item.execution_status || item.scan?.status || ""}`);
+      card.append(heading);
+      addText(card, "p", `${item.scan?.engagement || "Engagement unavailable"} · ${item.scan?.profile || "Profile unavailable"} · ${item.scan?.targets?.join(", ") || "Targets unavailable"}`, "muted");
+      if (item.summary) addText(card, "p", item.summary, "muted");
+      addText(card, "p", formatCoverageSummary(item.coverage), "muted");
+      addText(card, "small", `${number(item.asset_count)} assets · ${number(item.finding_count)} findings · ${number(item.evidence_count)} evidence${item.generated_at ? ` · generated ${new Date(item.generated_at).toLocaleString()}` : " · generation time unknown"}`, "muted");
+      const versions = formatToolVersions(item.tool_versions);
+      if (versions.length) addText(card, "small", `Tools: ${versions.join(" · ")}`, "muted");
+      if (item.limitations?.length) {
+        addText(card, "small", "Limitations", "eyebrow");
+        const limitations = document.createElement("ul"); limitations.className = "report-limitations";
+        for (const limitation of item.limitations) addText(limitations, "li", limitation);
+        card.append(limitations);
+      }
+      const actions = document.createElement("div"); actions.className = "report-actions";
+      const view = addText(actions, "button", "View report", "button primary"); view.type = "button"; view.addEventListener("click", () => viewReport(item));
+      for (const format of ["json", "markdown"]) {
+        const download = addText(actions, "button", `Download ${format === "json" ? "JSON" : "Markdown"}`, "button quiet");
+        download.type = "button"; download.addEventListener("click", () => downloadReport(item.scan.id, format));
+      }
+      card.append(actions); list.append(card);
+    }
+  } catch (error) {
+    if (request !== state.reportListRequest || state.activeView !== "reports") return;
+    list.replaceChildren();
+    addText(list, "p", `Saved reports could not be loaded: ${error.message}`, "muted");
+    toast(error.message, true);
+    renderReportSelectors();
+  }
+}
+
+function renderReportSelectors() {
+  const base = $("#report-compare-base");
+  const current = $("#report-compare-current");
+  for (const [select, placeholder] of [[base, "Choose baseline report"], [current, "Choose current report"]]) {
+    select.replaceChildren();
+    const empty = document.createElement("option"); empty.value = ""; empty.textContent = placeholder; select.append(empty);
+    for (const item of state.reports) {
+      const option = document.createElement("option"); option.value = item.scan.id;
+      option.textContent = `${item.title || item.scan.id} · ${item.scan.engagement || "Engagement unavailable"} · ${item.scan.id}`;
+      select.append(option);
+    }
+  }
+  if (state.reports.length > 1) {
+    base.value = state.reports[1].scan.id;
+    current.value = state.reports[0].scan.id;
+  }
+  const update = () => {
+    state.compareRequest += 1;
+    $("#report-compare-preview").hidden = true;
+    $("#compare-saved-reports").disabled = !base.value || !current.value || base.value === current.value;
+    $("#report-compare-state").textContent = base.value && current.value && base.value !== current.value ? "Ready to compare the selected saved reports." : "Select two different saved reports to compare.";
+  };
+  base.onchange = update;
+  current.onchange = update;
+  update();
+}
+
+async function viewReport(item) {
+  const request = ++state.reportPreviewRequest;
+  const preview = $("#report-preview");
+  preview.hidden = false;
+  preview.textContent = "Loading report preview…";
+  $("#report-preview-title").textContent = item.title || `Report ${item.scan.id}`;
+  try {
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?format=markdown`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report request failed (${response.status})`); }
+    const markdown = await response.text();
+    if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
+    preview.textContent = markdown;
+  } catch (error) {
+    if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
+    preview.textContent = `Report preview is unavailable: ${error.message}`;
+    toast(error.message, true);
+  }
+}
+
+async function downloadReport(id, format) {
+  try {
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report export failed (${response.status})`); }
+    downloadBlob(await response.blob(), `pentagra-report.${format === "markdown" ? "md" : "json"}`);
+    toast(`${format === "markdown" ? "Markdown" : "JSON"} report downloaded.`);
+  } catch (error) { toast(error.message, true); }
+}
+
+async function compareSavedReports() {
+  const base = $("#report-compare-base").value;
+  const current = $("#report-compare-current").value;
+  const output = $("#report-compare-preview");
+  const status = $("#report-compare-state");
+  if (!base || !current || base === current) {
+    status.textContent = "Choose two different saved reports.";
+    output.hidden = true;
+    return;
+  }
+  const request = ++state.compareRequest;
+  output.hidden = false;
+  output.textContent = "Comparing saved reports…";
+  status.textContent = "The comparison preserves coverage and scope limitations.";
+  const query = new URLSearchParams({ base, current, format: "markdown" });
+  try {
+    const response = await authenticatedFetch(`/api/reports/compare?${query}`, { credentials: "omit", cache: "no-store" });
+    if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Comparison failed (${response.status})`); }
+    const markdown = await response.text();
+    if (request !== state.compareRequest || state.activeView !== "reports") return;
+    output.textContent = markdown;
+    status.textContent = "Comparison ready. Review scope and coverage warnings before treating missing items as removed.";
+  } catch (error) {
+    if (request !== state.compareRequest || state.activeView !== "reports") return;
+    output.textContent = `Report comparison is unavailable: ${error.message}`;
+    status.textContent = "Comparison failed.";
+    toast(error.message, true);
+  }
 }
 
 async function loadFindings() {
@@ -689,6 +842,7 @@ async function initialize() {
   for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => setView(button.dataset.view));
   for (const button of document.querySelectorAll("[data-open-view]")) button.addEventListener("click", () => setView(button.dataset.openView));
   $("#refresh").addEventListener("click", () => setView(state.activeView));
+  $("#compare-saved-reports").addEventListener("click", compareSavedReports);
   $("#graph-search").addEventListener("input", applyGraphFilters); $("#type-filter").addEventListener("change", applyGraphFilters);
   $("#fit-graph").addEventListener("click", () => resetGraphView(state.renderer)); $("#show-all").addEventListener("click", () => { $("#graph-search").value = ""; $("#type-filter").value = ""; applyGraphFilters(); });
   $("#graph-export").addEventListener("change", (event) => { if (event.target.value) exportGraph(event.target.value); event.target.value = ""; });

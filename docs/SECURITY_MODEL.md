@@ -63,6 +63,7 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - The embedded dashboard binds only to `127.0.0.1`; requests with a different `Host` are rejected.
 - A random one-time capability in the startup URL bootstraps a bearer session held in origin-scoped `sessionStorage`. API calls send it in the `Authorization` header without ambient cookies. Mutating requests require the exact local `Origin` and CSRF token.
 - A restrictive Content Security Policy and response headers are set. Dashboard scripts, styles, and graph libraries are embedded; remote assets are not loaded.
+- Saved-report listing, export, preview, and comparison are authenticated read-only routes. The list returns metadata and counts without evidence bodies; JSON/Markdown uses canonical redacting writers; browser previews use `textContent` and do not render imported or report Markdown as HTML.
 - Attachments are restricted to text, common image, and PDF types, limited to 5 MiB each, and downloaded as attachments.
 
 ## CLI inputs and reports
