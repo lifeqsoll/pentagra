@@ -55,4 +55,4 @@ The stable relation vocabulary includes `EXPOSES`, `RUNS`, `CONNECTS_TO`, `RESOL
 
 ## Workspace data
 
-The scan database is stored at `.local/share/penta/penta.db` inside the workspace. Build and Go caches, temporary files, managed tools, and reports also stay inside the workspace by default. The `scripts/go.sh` wrapper is for development; the built application is a native Go executable.
+The scan database is stored at `.local/share/penta/penta.db` inside the workspace. Build and Go caches, managed tools, and reports also stay inside the workspace by default. The development `scripts/go.sh` wrapper uses `PENTA_GO_TMPDIR`, then `TMPDIR`, and otherwise `/tmp` for Go temporary files. The built application is a native Go executable.

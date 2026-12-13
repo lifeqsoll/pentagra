@@ -284,7 +284,7 @@ func configuredManagedDirectory(configPath, root, configured string) (string, er
 		}
 		configFile = filepath.Join(userConfig, "penta", "config.yaml")
 	}
-	data, err := os.ReadFile(configFile)
+	data, err := readBoundedFile(configFile, config.MaxConfigFileSize)
 	if os.IsNotExist(err) {
 		return filepath.Join(root, ".local", "share", "penta", "tools"), nil
 	}

@@ -160,6 +160,8 @@ npm --prefix internal/dashboard/web test
 ./scripts/build-linux.sh
 ```
 
+The Go wrapper stores module and build caches in the workspace. It uses `PENTA_GO_TMPDIR` when set, then `TMPDIR`, and otherwise `/tmp` for Go temporary files.
+
 Feedback, bug reports, and suggestions are welcome through [GitHub Issues](https://github.com/lifeqsoll/pentagra/issues).
 
 ## Responsible use
@@ -262,7 +264,7 @@ Replace placeholders only with targets and scope limits approved by the asset ow
 
 External executables are resolved through the Tool Manager. Missing or unverified binaries, launch errors, timeouts, non-zero exits, and parse failures are reported as explicit module outcomes; they do not silently become fabricated results. Scans do not install or update tools automatically.
 
-The database, reports, managed tools, Go caches, temporary files, and build outputs stay in the workspace by default. Sensitive values are redacted before persistence and export.
+The database, reports, managed tools, Go caches, and build outputs stay in the workspace by default. The development Go wrapper uses the configured system temporary directory for short-lived files. Sensitive values are redacted before persistence and export.
 
 ## Documentation
 
