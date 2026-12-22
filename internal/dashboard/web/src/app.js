@@ -1,14 +1,14 @@
 import Graph from "graphology";
 import Sigma from "sigma";
 import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatLimitations, formatModulePhaseOutcome, formatProcessOutcome, formatReportSchemaVersion, formatScopeSummary, formatToolVersions } from "./execution-details.mjs";
-import { filteredGraphNodePage, minimapPoints, resetGraphView } from "./graph-controls.mjs";
+import { filteredGraphNodePage, graphPresentation, graphStatusMessage, minimapPoints, resetGraphView, summarizeInfrastructure } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 import { createPanelRequests, createViewRequests } from "./view-requests.mjs";
 
 const $ = (selector) => document.querySelector(selector);
-const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], edgesByID: new Map(), selected: "", moving: "", graphNodePage: 0, saveTimer: 0, reports: [], reportListRequest: 0, reportPreviewRequest: 0, compareRequest: 0, activeView: "overview", viewRequests: createViewRequests(), panelRequests: createPanelRequests() };
+const state = { session: "", csrf: "", note: null, notes: [], noteSelection: 0, noteRevision: 0, noteDirty: false, noteSavePromise: null, graph: null, renderer: null, nodes: [], edges: [], edgesByID: new Map(), graphTruncated: false, selected: "", moving: "", graphNodePage: 0, saveTimer: 0, reports: [], reportListRequest: 0, reportPreviewRequest: 0, compareRequest: 0, activeView: "overview", viewRequests: createViewRequests(), panelRequests: createPanelRequests() };
 const palette = { domain: "#69d8c6", subdomain: "#69d8c6", ip: "#79a9ff", ip_address: "#79a9ff", host: "#71d8a5", server: "#71d8a5", service: "#eebd73", port: "#eebd73", finding: "#ff758b", evidence: "#b9a4ff", note: "#ef91c9", certificate: "#6bc7ed", container: "#8da3b3", default: "#99aabd" };
 
 function toast(message, isError = false) {
@@ -331,17 +331,33 @@ function createGraph(nodes, edges) {
 async function loadGraph(view = state.activeView) {
   const request = state.viewRequests.begin(view);
   const status = $("#graph-status");
-  status.hidden = false;
-  status.setAttribute("aria-busy", "true");
-  status.textContent = "Loading graph data…";
+  if (graphPresentation(view) === "summary") {
+    showInfrastructureStatus(graphStatusMessage(view, "loading"));
+  } else {
+    status.hidden = false;
+    status.setAttribute("aria-busy", "true");
+    status.textContent = graphStatusMessage(view, "loading");
+  }
   try {
     const query = new URLSearchParams(); query.set("limit", "50000");
     const data = await api(`/api/graph?${query.toString()}`, { signal: request.signal });
     if (!request.isCurrent()) return;
     state.nodes = Array.isArray(data?.nodes) ? data.nodes : []; state.edges = Array.isArray(data?.edges) ? data.edges : [];
+    state.graphTruncated = Boolean(data?.more);
     state.edgesByID = new Map(state.edges.map((edge) => [edge.id, edge]));
+    if (state.graphTruncated) toast("Graph display is capped at 50,000 nodes. Use filters to focus the view.");
+    const presentation = graphPresentation(state.activeView);
+    if (presentation === "summary") {
+      if (state.renderer) { state.renderer.kill(); state.renderer = null; }
+      state.graph = null;
+      renderInfrastructureSummary();
+      status.hidden = true;
+      status.removeAttribute("aria-busy");
+      status.textContent = "";
+      return;
+    }
+    if (presentation !== "interactive") return;
     $("#graph-empty").hidden = state.nodes.length !== 0;
-    if (data.more) toast("Graph display is capped at 50,000 nodes. Use filters to focus the view.");
     if (state.renderer) { state.renderer.kill(); state.renderer = null; }
     const built = createGraph(state.nodes, state.edges);
     state.graph = built.graph;
@@ -371,11 +387,22 @@ async function loadGraph(view = state.activeView) {
     status.textContent = "";
   } catch (error) {
     if (!request.isCurrent()) return;
-    status.hidden = false;
-    status.removeAttribute("aria-busy");
-    status.textContent = `Graph data could not be loaded: ${error.message}`;
+    if (graphPresentation(state.activeView) === "summary") {
+      showInfrastructureStatus(graphStatusMessage(state.activeView, "failed", error.message));
+    } else {
+      status.hidden = false;
+      status.removeAttribute("aria-busy");
+      status.textContent = graphStatusMessage(state.activeView, "failed", error.message);
+    }
     toast(error.message, true);
   }
+}
+
+function showInfrastructureStatus(message) {
+  const target = $("#infrastructure-content");
+  target.replaceChildren();
+  const status = addText(target, "p", message, "muted");
+  status.setAttribute("role", "status");
 }
 
 function drawMinimap(positions) {
@@ -388,12 +415,18 @@ function drawMinimap(positions) {
 
 function renderInfrastructureSummary() {
   const target = $("#infrastructure-content"); target.replaceChildren();
+  const summary = summarizeInfrastructure(state.nodes, state.edges, state.graphTruncated);
   const details = document.createElement("article"); details.className = "panel details";
-  addText(details, "h2", "Observed map"); addText(details, "p", `${state.nodes.length} entities and ${state.edges.length} evidence-backed relationships are shown in the graph view. Select any node to inspect its source, confidence, connected systems, and attached evidence.`);
+  addText(details, "h2", "Observed map");
+  let description = summary.entityCount === 0
+    ? "No infrastructure observations have been saved yet."
+    : `${summary.entityCount} entities and ${summary.relationshipCount} evidence-backed relationships are shown in the graph view. Select any node to inspect its source, confidence, connected systems, and attached evidence.`;
+  if (summary.truncated) description += " Counts may be incomplete because the graph response reached the 50,000-node display limit.";
+  addText(details, "p", description);
   const button = addText(details, "button", "Open interactive graph", "button primary"); button.type = "button"; button.addEventListener("click", () => setView("graph")); target.append(details);
   const list = document.createElement("article"); list.className = "panel"; addText(list, "h2", "Entity groups");
-  const counts = new Map(); for (const node of state.nodes) counts.set(node.type, (counts.get(node.type) || 0) + 1);
-  for (const [type, count] of [...counts].sort(([a], [b]) => a.localeCompare(b))) { const row = document.createElement("div"); row.className = "scan-row"; addText(row, "strong", type); addText(row, "span", number(count), "badge"); list.append(row); }
+  if (summary.groups.length === 0) addText(list, "p", "No entity groups are available yet.", "muted");
+  for (const { type, count } of summary.groups) { const row = document.createElement("div"); row.className = "scan-row"; addText(row, "strong", type); addText(row, "span", number(count), "badge"); list.append(row); }
   target.append(list);
 }
 
