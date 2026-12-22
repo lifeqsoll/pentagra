@@ -355,6 +355,40 @@ func TestProcessArgumentRedactionCoversAttachedMySQLAndRedisPasswords(t *testing
 	}
 }
 
+func TestProcessArgumentRedactionCoversAttachedShortPasswordAlias(t *testing.T) {
+	got := redactProcessArguments([]string{"service", "-wwrapped-secret"})
+	want := []string{"service", "-w[REDACTED]"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("redactProcessArguments() = %#v, want %#v", got, want)
+	}
+}
+
+func TestProcessArgumentRedactionKeepsBenignKeyboardOptionVisible(t *testing.T) {
+	got := redactProcessArguments([]string{"service", "--keyboard-layout", "us", "--encryption-key", "fixture-key-material"})
+	want := []string{"service", "--keyboard-layout", "us", "--encryption-key", "[REDACTED]"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("redactProcessArguments() = %#v, want %#v", got, want)
+	}
+}
+
+func TestLinuxCollectorRedactsKeyMaterialFromProcessArguments(t *testing.T) {
+	files := fstest.MapFS{
+		"proc/123/comm":    {Data: []byte("credential-worker\n")},
+		"proc/123/cmdline": {Data: []byte("/usr/bin/worker\x00--encryption-key\x00key-material-one\x00--key=key-material-two\x00-kkey-material-three\x00")},
+	}
+	snapshot := newLocalSnapshot()
+	if err := collectLocalProcesses(context.Background(), files, &snapshot); err != nil {
+		t.Fatalf("collectLocalProcesses(): %v", err)
+	}
+	if len(snapshot.Processes) != 1 {
+		t.Fatalf("process inventory = %#v, want one synthetic process", snapshot.Processes)
+	}
+	want := []string{"/usr/bin/worker", "--encryption-key", "[REDACTED]", "--key=[REDACTED]", "-k[REDACTED]"}
+	if !reflect.DeepEqual(snapshot.Processes[0].Arguments, want) {
+		t.Fatalf("process arguments = %#v, want %#v", snapshot.Processes[0].Arguments, want)
+	}
+}
+
 func TestLinuxCollectorMissingOptionalCommandsDegradePerSource(t *testing.T) {
 	collector := LinuxCollector{
 		FS: fstest.MapFS{"etc/os-release": {Data: []byte("NAME=Example\n")}}, GOOS: "linux",
