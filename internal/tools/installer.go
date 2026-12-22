@@ -76,6 +76,9 @@ func (manager *Manager) Install(ctx context.Context, id string) (InstallResult, 
 		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 			return result, fmt.Errorf("refusing to install over a non-regular managed path")
 		}
+		if info.Mode().Perm()&0o022 != 0 {
+			return result, fmt.Errorf("refusing to execute a managed binary writable by group or others")
+		}
 		runDir, versionEnv, cleanup, envErr := newVersionCheckWorkspace(root, tool)
 		if envErr != nil {
 			return result, fmt.Errorf("prepare isolated version-check environment: %w", envErr)
@@ -298,6 +301,9 @@ func (manager *Manager) workspacePaths() (string, string, error) {
 	if err != nil || filepath.Clean(resolvedRoot) != root {
 		return "", "", fmt.Errorf("workspace root must not resolve through a symlink")
 	}
+	if err := inspectWorkspaceAncestors(root); err != nil {
+		return "", "", fmt.Errorf("unsafe workspace parent: %w", err)
+	}
 	managedDir := manager.ManagedDir
 	if !filepath.IsAbs(managedDir) {
 		managedDir = filepath.Join(root, managedDir)
@@ -313,6 +319,25 @@ func (manager *Manager) workspacePaths() (string, string, error) {
 		return "", "", fmt.Errorf("unsafe managed directory: %w", err)
 	}
 	return root, managedDir, nil
+}
+
+func inspectWorkspaceAncestors(root string) error {
+	for current := filepath.Dir(root); ; current = filepath.Dir(current) {
+		info, err := os.Lstat(current)
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%s is not a real directory", current)
+		}
+		if info.Mode().Perm()&0o022 != 0 && info.Mode()&os.ModeSticky == 0 {
+			return fmt.Errorf("%s is writable by group or others", current)
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return nil
+		}
+	}
 }
 
 func ensureWorkspaceDirectory(root, target string) error {

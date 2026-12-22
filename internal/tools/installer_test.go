@@ -259,6 +259,38 @@ func TestInstallReportsAlreadyPresentPinnedBinary(t *testing.T) {
 	}
 }
 
+func TestInstallRejectsGroupWritableExistingManagedBinaryBeforeExecution(t *testing.T) {
+	runner := &installRunner{toolOutput: []byte("Sample Tool v1.2.3"), goVersion: "go version go1.27.1 linux/amd64"}
+	manager, _, managedDir := installerManager(t, runner)
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managedPath := filepath.Join(managedDir, "sample")
+	if err := os.WriteFile(managedPath, []byte("fixture binary"), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedPath, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(managedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	_, err = manager.Install(context.Background(), "sample-tool")
+	if len(runner.calls) != 0 {
+		t.Fatalf("installer executed an existing group-writable binary: %#v", runner.calls)
+	}
+	if err == nil {
+		t.Fatal("installer accepted an existing managed binary writable by another user")
+	}
+}
+
 func withinRoot(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
