@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -20,6 +21,12 @@ type statusResolverStub struct {
 	statuses  []tools.ToolStatus
 	err       error
 	requested []string
+}
+
+type immutableStatusResolver []tools.ToolStatus
+
+func (resolver immutableStatusResolver) StatusForIDs(context.Context, []string) ([]tools.ToolStatus, error) {
+	return []tools.ToolStatus(resolver), nil
 }
 
 func (stub *statusResolverStub) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
@@ -68,6 +75,32 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 			os.Exit(97)
 		}
 		fmt.Fprint(os.Stdout, workingDirectory)
+	case "workspace-wait":
+		identity := os.Getenv("PENTA_PROCESS_HELPER_ID")
+		readyFile := os.Getenv("PENTA_PROCESS_READY_FILE")
+		if identity == "" || readyFile == "" {
+			os.Exit(96)
+		}
+		workingDirectory, err := os.Getwd()
+		if err != nil {
+			os.Exit(97)
+		}
+		if err := os.WriteFile(filepath.Join(workingDirectory, "identity"), []byte(identity), 0o600); err != nil {
+			os.Exit(95)
+		}
+		if err := os.WriteFile(readyFile, []byte(workingDirectory), 0o600); err != nil {
+			os.Exit(94)
+		}
+		releaseFile := filepath.Join(workingDirectory, "release")
+		for {
+			if _, err := os.Stat(releaseFile); err == nil {
+				fmt.Fprint(os.Stdout, identity)
+				return
+			} else if !errors.Is(err, os.ErrNotExist) {
+				os.Exit(93)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 	case "cancel-active":
 		readyFile := os.Getenv("PENTA_PROCESS_READY_FILE")
 		if readyFile == "" || os.WriteFile(readyFile, []byte("ready"), 0o600) != nil {
@@ -286,6 +319,144 @@ func TestProcessRunnerCancellationStopsActiveProcess(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run() did not stop after cancelling an active helper process")
+	}
+}
+
+func TestProcessRunnerConcurrentRunsIsolateWorkspacesAndCancellation(t *testing.T) {
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace := t.TempDir()
+	controlDirectory := t.TempDir()
+	const toolID = "helper"
+	runner := ProcessRunner{
+		Tools: immutableStatusResolver{{
+			ToolID: toolID, Name: "test helper", Status: tools.StatusInstalled,
+			Version: "test-helper-1", Path: executable,
+		}},
+		Workspace: workspace,
+	}
+	ctxCancelled, cancelCancelled := context.WithCancel(context.Background())
+	ctxCompletes, cancelCompletes := context.WithCancel(context.Background())
+	defer cancelCancelled()
+	defer cancelCompletes()
+	resultCancelled := make(chan ProcessResult, 1)
+	resultCompletes := make(chan ProcessResult, 1)
+	var calls sync.WaitGroup
+	calls.Add(2)
+	go func() {
+		defer calls.Done()
+		resultCancelled <- runner.Run(ctxCancelled, toolID, helperArgs(), ProcessLimits{Timeout: 10 * time.Second, Environment: []string{
+			"PENTA_PROCESS_HELPER_MODE=workspace-wait",
+			"PENTA_PROCESS_HELPER_ID=cancelled-run",
+			"PENTA_PROCESS_READY_FILE=" + filepath.Join(controlDirectory, "cancelled.ready"),
+		}})
+	}()
+	go func() {
+		defer calls.Done()
+		resultCompletes <- runner.Run(ctxCompletes, toolID, helperArgs(), ProcessLimits{Timeout: 10 * time.Second, Environment: []string{
+			"PENTA_PROCESS_HELPER_MODE=workspace-wait",
+			"PENTA_PROCESS_HELPER_ID=completed-run",
+			"PENTA_PROCESS_READY_FILE=" + filepath.Join(controlDirectory, "completed.ready"),
+		}})
+	}()
+	t.Cleanup(func() {
+		cancelCancelled()
+		cancelCompletes()
+		done := make(chan struct{})
+		go func() {
+			calls.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Error("concurrent ProcessRunner calls did not stop during test cleanup")
+		}
+	})
+
+	cancelledWorkDir := waitForProcessWorkspace(t, filepath.Join(controlDirectory, "cancelled.ready"), resultCancelled)
+	completedWorkDir := waitForProcessWorkspace(t, filepath.Join(controlDirectory, "completed.ready"), resultCompletes)
+	base := filepath.Join(workspace, ".cache", "penta-process")
+	for label, workDir := range map[string]string{"cancelled": cancelledWorkDir, "completed": completedWorkDir} {
+		if !filepath.IsAbs(workDir) || !strings.HasPrefix(workDir, base+string(os.PathSeparator)) {
+			t.Fatalf("%s helper work directory %q is outside private workspace %q", label, workDir, base)
+		}
+	}
+	if cancelledWorkDir == completedWorkDir {
+		t.Fatalf("concurrent helpers shared work directory %q", cancelledWorkDir)
+	}
+	for workDir, wantIdentity := range map[string]string{
+		cancelledWorkDir: "cancelled-run",
+		completedWorkDir: "completed-run",
+	} {
+		identity, err := os.ReadFile(filepath.Join(workDir, "identity"))
+		if err != nil || string(identity) != wantIdentity {
+			t.Fatalf("helper identity in %q = %q, %v; want %q", workDir, identity, err, wantIdentity)
+		}
+	}
+
+	cancelCancelled()
+	var cancelled ProcessResult
+	select {
+	case cancelled = <-resultCancelled:
+		if cancelled.Status != report.ExecutionCancelled || !cancelled.Cancelled || cancelled.TimedOut {
+			t.Fatalf("cancelled concurrent process result = %#v", cancelled)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled concurrent ProcessRunner call did not return within one second")
+	}
+	if len(cancelled.Stdout) != 0 {
+		t.Fatalf("cancelled process captured another helper's output: %q", cancelled.Stdout)
+	}
+	if _, err := os.Stat(cancelledWorkDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("cancelled helper workspace remains or was replaced: stat error = %v", err)
+	}
+	if identity, err := os.ReadFile(filepath.Join(completedWorkDir, "identity")); err != nil || string(identity) != "completed-run" {
+		t.Fatalf("cancelling one run disturbed the other workspace: identity=%q err=%v", identity, err)
+	}
+	if err := os.WriteFile(filepath.Join(completedWorkDir, "release"), []byte("release"), 0o600); err != nil {
+		t.Fatalf("release completed helper: %v", err)
+	}
+	select {
+	case result := <-resultCompletes:
+		if result.Status != report.ExecutionCompleted || !strings.HasPrefix(string(result.Stdout), "completed-run") || result.Cancelled || result.TimedOut {
+			t.Fatalf("completed concurrent process result = %#v", result)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("unrelated concurrent helper did not complete after release")
+	}
+	if _, err := os.Stat(completedWorkDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completed helper workspace remains: stat error = %v", err)
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("shared process workspace entries after both calls = %v, err=%v; want empty", entries, err)
+	}
+}
+
+func waitForProcessWorkspace(t *testing.T, readyFile string, resultCh <-chan ProcessResult) string {
+	t.Helper()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		data, err := os.ReadFile(readyFile)
+		if err == nil {
+			return strings.TrimSpace(string(data))
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("read helper workspace readiness marker: %v", err)
+		}
+		select {
+		case result := <-resultCh:
+			t.Fatalf("helper exited before publishing its workspace: %#v", result)
+		case <-deadline.C:
+			t.Fatal("helper did not publish its workspace within two seconds")
+		case <-poll.C:
+		}
 	}
 }
 
