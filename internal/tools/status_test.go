@@ -146,6 +146,37 @@ func TestToolStatusFindsManagedBinary(t *testing.T) {
 	}
 }
 
+func TestToolStatusRejectsGroupWritableManagedDirectoryBeforeExecution(t *testing.T) {
+	root := t.TempDir()
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(managedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("fixture binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{output: []byte("Sample Tool v1.2.3\n")}
+	manager := statusManager(t, managedDir, runner, nil)
+	manager.Root = root
+	_, err = manager.Status(context.Background())
+	if len(runner.calls) != 0 {
+		t.Fatalf("status executed a binary from a group-writable directory: %#v", runner.calls)
+	}
+	if err == nil {
+		t.Fatal("status accepted a managed directory writable by another user")
+	}
+}
+
 func TestToolStatusFindsSystemBinary(t *testing.T) {
 	systemPath := filepath.Join(t.TempDir(), "sample")
 	if err := os.WriteFile(systemPath, []byte("system binary placeholder"), 0o700); err != nil {

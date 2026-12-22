@@ -291,6 +291,9 @@ func (manager *Manager) workspacePaths() (string, string, error) {
 	if rootInfo.Mode()&os.ModeSymlink != 0 || !rootInfo.IsDir() {
 		return "", "", fmt.Errorf("workspace root must be a real directory")
 	}
+	if rootInfo.Mode().Perm()&0o022 != 0 {
+		return "", "", fmt.Errorf("workspace root must not be writable by group or others")
+	}
 	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil || filepath.Clean(resolvedRoot) != root {
 		return "", "", fmt.Errorf("workspace root must not resolve through a symlink")
@@ -364,6 +367,9 @@ func inspectWorkspacePath(root, target string) error {
 			}
 			if !info.IsDir() {
 				return fmt.Errorf("%s is not a directory", current)
+			}
+			if info.Mode().Perm()&0o022 != 0 {
+				return fmt.Errorf("%s is writable by group or others", current)
 			}
 		}
 	}
