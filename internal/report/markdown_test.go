@@ -109,6 +109,14 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		CoverageLimitation(CoveragePartial),
 		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
 	}
+	input.Warnings = []string{
+		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.",
+		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.",
+		"web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies.",
+		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.",
+		"Web parameter validation is partial because the candidate limit was reached.",
+		"Web parameter validation was denied by the authorized scope.",
+	}
 	input.Evidence[0].SourceType = EvidenceSourceSelfReported
 	input.Evidence[0].Interpretation = "service claims missing header"
 	input.ModuleExecutions = []ModuleExecution{{
@@ -132,15 +140,27 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		englishCheckReason  = "execution prerequisite was unavailable"
 		russianCheckReason  = "Предварительное условие выполнения недоступно."
 		unknownTargetText   = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
+		englishAdaptiveGap  = "This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested."
+		russianAdaptiveGap  = "Профиль сейчас выполняет проверки DNS/TLS/HTTP в scope и адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA, POST и профильные проверки не-веб сервисов не включены и не тестировались."
+		englishNoHTTP       = "No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."
+		russianNoHTTP       = "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались."
+		englishSkipped      = "web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
+		russianSkipped      = "Веб-проверка параметров пропустила кандидатов: 3. Применены ограничения GET, безопасности путей, scope и лимита кандидатов."
+		englishNotScheduled = "Web parameter validation was not scheduled because no eligible safe GET parameters were found."
+		russianNotScheduled = "Проверка параметров не запускалась: безопасные параметры GET не обнаружены."
+		englishPartial      = "Web parameter validation is partial because the candidate limit was reached."
+		russianPartial      = "Проверка параметров выполнена частично: достигнут лимит кандидатов."
+		englishDenied       = "Web parameter validation was denied by the authorized scope."
+		russianDenied       = "Проверка параметров запрещена текущей областью разрешения."
 	)
 
 	for _, test := range []struct {
 		language ReportLanguage
 		want     []string
 	}{
-		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, unknownTargetText}},
-		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, unknownTargetText}},
-		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, unknownTargetText}},
+		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, englishAdaptiveGap, englishNoHTTP, englishSkipped, englishNotScheduled, englishPartial, englishDenied, unknownTargetText}},
+		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, russianAdaptiveGap, russianNoHTTP, russianSkipped, russianNotScheduled, russianPartial, russianDenied, unknownTargetText}},
+		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, englishAdaptiveGap, russianAdaptiveGap, englishNoHTTP, russianNoHTTP, englishSkipped, russianSkipped, englishNotScheduled, russianNotScheduled, englishPartial, russianPartial, englishDenied, russianDenied, unknownTargetText}},
 	} {
 		var output bytes.Buffer
 		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: test.language}); err != nil {

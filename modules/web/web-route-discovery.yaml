@@ -4,7 +4,7 @@ description: PENTAGRA built-in bounded same-origin GET route, form, and OpenAPI 
 status: implemented
 opt_in: true
 dependencies: []
-applicable_profiles: [web-application, rest-api]
+applicable_profiles: [web-application, rest-api, blackbox-full]
 required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low

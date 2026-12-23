@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,7 @@ import (
 	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	tlsadapter "penta/internal/scanner/adapters/tls"
 	webdiscoveryadapter "penta/internal/scanner/adapters/webdiscovery"
+	webvalidationadapter "penta/internal/scanner/adapters/webvalidation"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/storage"
@@ -184,6 +186,7 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
 	}
+	applyProfileCoverageNotes(&plan)
 	plan.EngagementName = security.Redact(currentScope.Engagement.Name)
 	if err := applyDNSOptions(&plan, dkimSelectors, axfrZone); err != nil {
 		return err
@@ -245,6 +248,9 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
 	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	plan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	checkpointPersistence += adaptivePersistence
+	persistErr = errors.Join(persistErr, adaptiveErr)
 	finalizationStarted := time.Now()
 	status := scanStatus(cmd.Context(), results)
 	finalReport := buildScanReport(scanID, profileID, plan, results, dependencies.AppVersion)
@@ -374,11 +380,16 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	basePlan.EngagementName = saved.EngagementName
 	basePlan.EngagementID = saved.EngagementID
 	basePlan.ScopeReference = scopeReference(currentScopeYAML)
+	basePlan.TaskTimeoutOverride = storedPlan.TaskTimeoutOverride
+	applyProfileCoverageNotes(&basePlan)
+	savedAuthorizationPlan := basePlan
+	savedAuthorizationPlan.Tasks = cloneTasks(basePlan.Tasks)
 	postConsent, _ := cmd.Flags().GetBool("allow-post")
 	currentPlan, err := scanner.BuildPlanWithPortsAndConsent(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, currentScope, registry, requestedPorts, postConsent)
 	if err != nil {
 		return fmt.Errorf("revalidate current authorization: %w", err)
 	}
+	applyProfileCoverageNotes(&currentPlan)
 	basePlan.MaxRate = minPositive(basePlan.MaxRate, currentPlan.MaxRate, storedPlan.MaxRate)
 	basePlan.MaxConcurrency = minPositive(basePlan.MaxConcurrency, currentPlan.MaxConcurrency, storedPlan.MaxConcurrency)
 	basePlan.PostConsentGranted = postConsent
@@ -386,6 +397,15 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	storedByKey := make(map[string]scanner.Task, len(storedPlan.Tasks))
 	for _, task := range storedPlan.Tasks {
 		storedByKey[taskKey(task)] = task
+	}
+	for index := range savedAuthorizationPlan.Tasks {
+		if previous, ok := storedByKey[taskKey(savedAuthorizationPlan.Tasks[index])]; ok {
+			savedAuthorizationPlan.Tasks[index].Rate = minPositive(savedAuthorizationPlan.Tasks[index].Rate, previous.Rate)
+			savedAuthorizationPlan.Tasks[index].Concurrency = minPositive(savedAuthorizationPlan.Tasks[index].Concurrency, previous.Concurrency)
+			if previous.Timeout > 0 && (savedAuthorizationPlan.Tasks[index].Timeout <= 0 || previous.Timeout < savedAuthorizationPlan.Tasks[index].Timeout) {
+				savedAuthorizationPlan.Tasks[index].Timeout = previous.Timeout
+			}
+		}
 	}
 	currentByKey := make(map[string]scanner.Task, len(currentPlan.Tasks))
 	for _, task := range currentPlan.Tasks {
@@ -444,6 +464,31 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	if err != nil {
 		return fmt.Errorf("reconcile saved scan task identifiers: %w", err)
 	}
+	applyRequestedTimeout(&savedAuthorizationPlan, timeout)
+	applyRequestedLimits(&savedAuthorizationPlan, threads, rate)
+	savedAuthorizationPlan = scopeTaskIDs(savedAuthorizationPlan, scanID)
+	savedAuthorizationPlan, err = preserveStoredTaskIDs(savedAuthorizationPlan, storedPlan)
+	if err != nil {
+		return fmt.Errorf("reconcile saved authorization task identifiers: %w", err)
+	}
+	storedTasks, err := store.GetScanTasks(cmd.Context(), scanID)
+	if err != nil {
+		return err
+	}
+	adaptiveTasks, adaptiveWarnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, storedTasks, currentScope)
+	if err != nil {
+		return fmt.Errorf("restore adaptive web work: %w", err)
+	}
+	basePlan.Tasks = append(basePlan.Tasks, adaptiveTasks...)
+	basePlan.Warnings = appendUniqueStrings(basePlan.Warnings, adaptiveWarnings...)
+	if len(adaptiveTasks) > 0 {
+		if basePlan.ModuleVersions == nil {
+			basePlan.ModuleVersions = make(map[string]string)
+		}
+		for _, task := range adaptiveTasks {
+			basePlan.ModuleVersions[task.ModuleID] = task.ModuleVersion
+		}
+	}
 	fullPlan := basePlan
 	fullPlan.Tasks = cloneTasks(basePlan.Tasks)
 	savedReport, savedReportErr := store.GetScanReport(cmd.Context(), scanID)
@@ -468,10 +513,6 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	expectedTaskIDs := make(map[string]scanner.Task, len(basePlan.Tasks))
 	for _, task := range basePlan.Tasks {
 		expectedTaskIDs[task.ID] = task
-	}
-	storedTasks, err := store.GetScanTasks(cmd.Context(), scanID)
-	if err != nil {
-		return err
 	}
 	results := make(map[string]scanner.TaskResult, len(storedTasks))
 	storedStatus := make(map[string]string, len(storedTasks))
@@ -554,13 +595,16 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
 	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	fullPlan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, fullPlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	checkpointPersistence += adaptivePersistence
+	persistErr = errors.Join(persistErr, adaptiveErr)
 	finalizationStarted := time.Now()
 	status := scanStatus(cmd.Context(), results)
 	if status == "completed" && len(basePlan.Tasks) == 0 {
 		status = "completed"
 	}
 	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
-	summary := scanSummary{Status: status, TaskCount: len(storedPlan.Tasks), ResultCount: len(results)}
+	summary := scanSummary{Status: status, TaskCount: len(fullPlan.Tasks), ResultCount: len(results)}
 	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, saved.EngagementID, status, summary, checkpointPersistence, finalizationStarted, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("resume %s: persist progress: %w", scanID, persistErr)
@@ -644,6 +688,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
 		"web-route-discovery":         webdiscoveryadapter.Adapter{},
+		"web-parameter-validation":    webvalidationadapter.Adapter{},
 		"panel-fingerprint":           proxyvpnadapter.PanelAdapter{},
 		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
 		"network-service-audit":       nmap.Adapter{Runner: runner},
@@ -660,6 +705,76 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"docker-api-audit":     serviceapiadapter.Adapter{},
 		"kubernetes-api-audit": serviceapiadapter.Adapter{},
 	}, nil
+}
+
+func buildAdaptiveWebRouteTasks(plan scanner.Plan, results map[string]scanner.TaskResult) []scanner.Task {
+	const routeDiscoveryTimeout = 5 * time.Minute
+	if plan.ProfileID != "blackbox-full" {
+		return nil
+	}
+	tasks := make([]scanner.Task, 0)
+	for _, source := range plan.Tasks {
+		if source.ModuleID != "http-analysis" || source.Action != scope.ActionActive || source.Category != "http" || source.Method != "HEAD" || !source.Target.Networkable() {
+			continue
+		}
+		result, ok := results[source.ID]
+		if !ok || result.TaskID != source.ID || result.ModuleID != source.ModuleID || (result.Status != report.ExecutionCompleted && result.Status != report.ExecutionPartial) {
+			continue
+		}
+		detected := false
+		for _, asset := range result.Assets {
+			if asset.Type != "web_service" {
+				continue
+			}
+			host, rawPort, err := net.SplitHostPort(strings.TrimSpace(asset.Address))
+			if err != nil || !strings.EqualFold(strings.Trim(host, "[]"), source.Target.Host) {
+				continue
+			}
+			port, err := strconv.Atoi(rawPort)
+			if err != nil || port != source.Port {
+				continue
+			}
+			status, ok := asset.Metadata["status_code"].(int)
+			if !ok {
+				if raw, rawOK := asset.Metadata["status_code"].(float64); rawOK {
+					status, ok = int(raw), true
+				}
+			}
+			if !ok || status < 100 || status > 599 {
+				continue
+			}
+			detected = true
+			break
+		}
+		if !detected {
+			continue
+		}
+
+		timeout := routeDiscoveryTimeout
+		if plan.TaskTimeoutOverride > 0 && plan.TaskTimeoutOverride < timeout {
+			timeout = plan.TaskTimeoutOverride
+		}
+		task := scanner.Task{
+			ID:       adaptiveTaskID("web-route-discovery", source.ID, source.Target.Host, strconv.Itoa(source.Port)),
+			ModuleID: "web-route-discovery", ModuleVersion: "0.1.0", ProfileID: plan.ProfileID,
+			Target: source.Target, Port: source.Port, Action: scope.ActionActive, Method: "GET", Category: "http",
+			Rate: source.Rate, Concurrency: source.Concurrency, HostsRequested: source.HostsRequested,
+			MaxDiscoveredHosts: source.MaxDiscoveredHosts, MaxResolvedAddresses: source.MaxResolvedAddresses,
+			Preset: source.Preset, Timeout: timeout, AuthorizedScope: source.AuthorizedScope,
+		}
+		if err := task.AuthorizedScope.Authorize(scope.Request{Host: task.Target.Host, Port: task.Port, Action: task.Action, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
+			task.InitialStatus = report.ExecutionDeniedScope
+			task.InitialReason = "discovered web origin is not authorized for GET route discovery"
+		}
+		tasks = append(tasks, task)
+	}
+	sort.Slice(tasks, func(i, j int) bool { return tasks[i].ID < tasks[j].ID })
+	return tasks
+}
+
+func adaptiveTaskID(parts ...string) string {
+	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
+	return parts[0] + "-" + hex.EncodeToString(digest[:12])
 }
 
 func applyDNSOptions(plan *scanner.Plan, selectors []string, rawAXFRZone string) error {
@@ -752,6 +867,7 @@ const localFinalizationTimeout = 10 * time.Second
 type scanPersistenceStore interface {
 	UpsertTaskForAttempt(context.Context, string, int, storage.TaskRecord, storage.TaskRecord) error
 	PersistScanReport(context.Context, string, string, report.Report) error
+	UpdateScanPlan(context.Context, string, []byte) error
 	UpdateScanStatus(context.Context, string, string, time.Time, []byte) error
 }
 
@@ -841,6 +957,10 @@ func shouldPersistProgressReport(completed, total int) bool {
 }
 
 func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) (time.Duration, error) {
+	return scheduleAndPersistStage(ctx, budget, store, scanID, engagementID, attemptNumber, plan, plan, adapters, limits, results, appVersion)
+}
+
+func scheduleAndPersistStage(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, executionPlan, reportPlan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) (time.Duration, error) {
 	var mu sync.Mutex
 	var firstErr error
 	var persistenceDuration time.Duration
@@ -875,15 +995,15 @@ func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, sto
 			err = store.UpsertTaskForAttempt(safeContext, scanID, attemptNumber, currentTask, attemptTask)
 			persistenceDuration += time.Since(persistenceStarted)
 		}
-		if err == nil && shouldPersistProgressReport(completed, len(plan.Tasks)) {
-			currentReport := buildScanReport(scanID, plan.ProfileID, plan, results, appVersion)
+		if err == nil && shouldPersistProgressReport(completed, len(executionPlan.Tasks)) {
+			currentReport := buildScanReport(scanID, reportPlan.ProfileID, reportPlan, results, appVersion)
 			persistenceStarted := time.Now()
 			err = store.PersistScanReport(safeContext, scanID, engagementID, currentReport)
 			persistenceDuration += time.Since(persistenceStarted)
 		}
 		if err == nil {
 			var summary []byte
-			summary, err = json.Marshal(scanSummary{Status: "running", TaskCount: len(plan.Tasks), ResultCount: len(results), PersistenceDurationNS: durationNanoseconds(persistenceDuration)})
+			summary, err = json.Marshal(scanSummary{Status: "running", TaskCount: len(reportPlan.Tasks), ResultCount: len(results), PersistenceDurationNS: durationNanoseconds(persistenceDuration)})
 			if err == nil {
 				persistenceStarted := time.Now()
 				err = store.UpdateScanStatus(safeContext, scanID, "running", time.Time{}, summary)
@@ -894,8 +1014,296 @@ func scheduleAndPersist(ctx context.Context, budget *scanFinalizationBudget, sto
 			firstErr = persistenceFailure("could not persist the scan checkpoint", err)
 		}
 	}
-	_ = (scanner.Scheduler{}).Run(ctx, plan, adapters, limits, progress)
+	_ = (scanner.Scheduler{}).Run(ctx, executionPlan, adapters, limits, progress)
 	return persistenceDuration, firstErr
+}
+
+func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) (scanner.Plan, time.Duration, error) {
+	if plan.ProfileID != "blackbox-full" {
+		return plan, 0, nil
+	}
+	var persistenceDuration time.Duration
+	for _, stage := range []struct {
+		name  string
+		build func(scanner.Plan, map[string]scanner.TaskResult) ([]scanner.Task, []string)
+	}{
+		{name: "web-route-discovery", build: func(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+			return buildAdaptiveWebRouteStage(plan, results)
+		}},
+		{name: "web-parameter-validation", build: buildAdaptiveWebValidationTasks},
+	} {
+		newTasks, warnings := stage.build(plan, results)
+		previousWarningCount := len(plan.Warnings)
+		plan.Warnings = appendUniqueStrings(plan.Warnings, warnings...)
+		newTasks = tasksNotInPlan(plan.Tasks, newTasks)
+		if len(newTasks) == 0 {
+			if len(plan.Warnings) != previousWarningCount {
+				encoded, err := json.Marshal(plan)
+				if err != nil {
+					return plan, persistenceDuration, fmt.Errorf("encode adaptive %s coverage notes: %w", stage.name, err)
+				}
+				if err := persistAdaptivePlan(budget, store, scanID, encoded); err != nil {
+					return plan, persistenceDuration, fmt.Errorf("persist adaptive %s coverage notes: %w", stage.name, err)
+				}
+			}
+			continue
+		}
+		plan.Tasks = append(plan.Tasks, newTasks...)
+		if plan.ModuleVersions == nil {
+			plan.ModuleVersions = make(map[string]string)
+		}
+		for _, task := range newTasks {
+			plan.ModuleVersions[task.ModuleID] = task.ModuleVersion
+		}
+		encoded, err := json.Marshal(plan)
+		if err != nil {
+			return plan, persistenceDuration, fmt.Errorf("encode adaptive %s plan: %w", stage.name, err)
+		}
+		if err := persistAdaptivePlan(budget, store, scanID, encoded); err != nil {
+			return plan, persistenceDuration, fmt.Errorf("persist adaptive %s plan: %w", stage.name, err)
+		}
+		stagePlan := plan
+		stagePlan.Tasks = append([]scanner.Task(nil), newTasks...)
+		stageDuration, stageErr := scheduleAndPersistStage(ctx, budget, store, scanID, engagementID, attemptNumber, stagePlan, plan, adapters, limits, results, appVersion)
+		persistenceDuration += stageDuration
+		if stageErr != nil {
+			return plan, persistenceDuration, stageErr
+		}
+	}
+	return plan, persistenceDuration, nil
+}
+
+func applyProfileCoverageNotes(plan *scanner.Plan) {
+	if plan == nil || plan.ProfileID != "blackbox-full" {
+		return
+	}
+	plan.Warnings = appendUniqueStrings(plan.Warnings,
+		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.")
+}
+
+func buildAdaptiveWebRouteStage(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+	tasks := buildAdaptiveWebRouteTasks(plan, results)
+	if plan.ProfileID == "blackbox-full" && len(tasks) == 0 {
+		return tasks, []string{"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."}
+	}
+	return tasks, nil
+}
+
+func persistAdaptivePlan(budget *scanFinalizationBudget, store scanPersistenceStore, scanID string, encoded []byte) error {
+	if budget == nil {
+		return store.UpdateScanPlan(context.Background(), scanID, encoded)
+	}
+	ctx, cancel := budget.Context()
+	defer cancel()
+	return store.UpdateScanPlan(ctx, scanID, encoded)
+}
+
+func buildAdaptiveWebValidationTasks(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+	tasks := make([]scanner.Task, 0)
+	warnings := make([]string, 0)
+	if plan.ProfileID != "blackbox-full" {
+		return tasks, warnings
+	}
+	for _, discovery := range plan.Tasks {
+		if discovery.ModuleID != "web-route-discovery" {
+			continue
+		}
+		result, ok := results[discovery.ID]
+		if !ok || result.TaskID != discovery.ID || result.ModuleID != discovery.ModuleID {
+			continue
+		}
+		if result.Status != report.ExecutionCompleted && result.Status != report.ExecutionPartial {
+			continue
+		}
+		validation := scanner.BuildWebParameterValidationPlan(discovery, []scanner.TaskResult{result})
+		if validation.SkippedCandidates > 0 {
+			warnings = append(warnings, fmt.Sprintf("web parameter validation skipped %d discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies.", validation.SkippedCandidates))
+		}
+		if validation.Status == report.ExecutionDeniedScope {
+			warnings = append(warnings, "Web parameter validation was denied by the authorized scope.")
+			continue
+		}
+		if validation.Status == report.ExecutionFailedStart {
+			warnings = append(warnings, "Web parameter validation could not be planned because discovery controls were invalid.")
+			continue
+		}
+		if len(validation.Tasks) == 0 {
+			if validation.Reason != "" {
+				warnings = append(warnings, "Web parameter validation was not scheduled because no eligible safe GET parameters were found.")
+			}
+			continue
+		}
+		for index := range validation.Tasks {
+			validation.Tasks[index].ModuleVersion = "0.1.0"
+		}
+		if validation.Truncated {
+			warnings = append(warnings, "Web parameter validation is partial because the candidate limit was reached.")
+		}
+		tasks = append(tasks, validation.Tasks...)
+	}
+	return tasks, warnings
+}
+
+func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []storage.StoredScanTask, currentScope scope.Scope) ([]scanner.Task, []string, error) {
+	records := make(map[string]storage.StoredScanTask, len(storedTasks))
+	for _, stored := range storedTasks {
+		if _, exists := records[stored.ID]; exists {
+			return nil, nil, fmt.Errorf("saved scan contains duplicate task record %q", stored.ID)
+		}
+		records[stored.ID] = stored
+	}
+	staticIDs := make(map[string]struct{}, len(savedPlan.Tasks))
+	for _, task := range savedPlan.Tasks {
+		staticIDs[task.ID] = struct{}{}
+	}
+	persistedAdaptiveIDs := make(map[string]struct{})
+	hasSavedAdaptiveWork := false
+	for _, task := range storedPlan.Tasks {
+		if _, isStatic := staticIDs[task.ID]; isStatic {
+			continue
+		}
+		if task.ModuleID == "web-route-discovery" || task.ModuleID == "web-parameter-validation" {
+			persistedAdaptiveIDs[task.ID] = struct{}{}
+			hasSavedAdaptiveWork = true
+		}
+	}
+	if savedPlan.ProfileID != "blackbox-full" && !hasSavedAdaptiveWork {
+		return nil, nil, nil
+	}
+	results := make(map[string]scanner.TaskResult)
+	for _, task := range savedPlan.Tasks {
+		if task.ModuleID != "http-analysis" {
+			continue
+		}
+		stored, exists := records[task.ID]
+		if !exists {
+			continue
+		}
+		result, available, err := decodeStoredTaskResult(stored, task)
+		if err != nil {
+			return nil, nil, fmt.Errorf("saved HTTP discovery task %q: %w", task.ID, err)
+		}
+		if available {
+			results[task.ID] = result
+		}
+	}
+
+	rebuildPlan := savedPlan
+	legacyAdaptiveWork := savedPlan.ProfileID != "blackbox-full"
+	if legacyAdaptiveWork {
+		// Earlier versions generated adaptive work for all profiles. Resume only
+		// tasks already recorded in that checkpoint, then reauthorize them below.
+		rebuildPlan.ProfileID = "blackbox-full"
+	}
+	generatedRouteTasks, routeWarnings := buildAdaptiveWebRouteStage(rebuildPlan, results)
+	if legacyAdaptiveWork {
+		for index := range generatedRouteTasks {
+			generatedRouteTasks[index].ProfileID = savedPlan.ProfileID
+		}
+	}
+	routeTasks := make([]scanner.Task, 0)
+	for _, task := range savedPlan.Tasks {
+		if task.ModuleID == "web-route-discovery" {
+			routeTasks = append(routeTasks, task)
+		}
+	}
+	generatedRouteTasks = tasksNotInPlan(routeTasks, generatedRouteTasks)
+	routeTasks = append(routeTasks, generatedRouteTasks...)
+	for _, task := range routeTasks {
+		stored, exists := records[task.ID]
+		if !exists {
+			continue
+		}
+		result, available, err := decodeStoredTaskResult(stored, task)
+		if err != nil {
+			return nil, nil, fmt.Errorf("saved route-discovery task %q: %w", task.ID, err)
+		}
+		if available {
+			results[task.ID] = result
+		}
+	}
+
+	validationTasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: rebuildPlan.ProfileID, Tasks: routeTasks}, results)
+	warnings = appendUniqueStrings(routeWarnings, warnings...)
+	derived := append([]scanner.Task(nil), generatedRouteTasks...)
+	derived = append(derived, validationTasks...)
+	if legacyAdaptiveWork {
+		// Do not introduce new adaptive work while resuming a legacy profile.
+		// Only tasks already present in that saved checkpoint may continue.
+		preserved := derived[:0]
+		for _, task := range derived {
+			if _, recorded := persistedAdaptiveIDs[task.ID]; recorded {
+				preserved = append(preserved, task)
+			}
+		}
+		derived = preserved
+	}
+	derivedByID := make(map[string]scanner.Task, len(derived))
+	for _, task := range derived {
+		derivedByID[task.ID] = task
+	}
+	for _, stored := range storedPlan.Tasks {
+		if _, isStatic := staticIDs[stored.ID]; isStatic {
+			continue
+		}
+		rebuilt, exists := derivedByID[stored.ID]
+		if !exists || stored.ModuleID != rebuilt.ModuleID {
+			return nil, nil, fmt.Errorf("saved adaptive task %q cannot be rebuilt from its recorded discovery evidence", stored.ID)
+		}
+		storedJSON, storedErr := json.Marshal(stored)
+		rebuiltJSON, rebuiltErr := json.Marshal(rebuilt)
+		if storedErr != nil || rebuiltErr != nil || string(storedJSON) != string(rebuiltJSON) {
+			return nil, nil, fmt.Errorf("saved adaptive task %q does not match its rebuilt safe request plan", stored.ID)
+		}
+	}
+	for index := range derived {
+		derived[index].Rate = minPositive(derived[index].Rate, currentScope.Policy.MaxRate)
+		derived[index].Concurrency = minPositive(derived[index].Concurrency, currentScope.Policy.MaxConcurrency)
+		derived[index].InitialStatus = ""
+		derived[index].InitialReason = ""
+		if err := currentScope.Authorize(scope.Request{Host: derived[index].Target.Host, Port: derived[index].Port, Action: derived[index].Action, Category: derived[index].Category, Method: derived[index].Method, Rate: derived[index].Rate, Concurrency: derived[index].Concurrency, HostsRequested: max(1, derived[index].HostsRequested), At: time.Now()}); err != nil {
+			derived[index].InitialStatus = report.ExecutionDeniedScope
+			derived[index].InitialReason = "adaptive task is no longer authorized by the current scope"
+			continue
+		}
+		derived[index].AuthorizedScope = currentScope
+	}
+	return derived, warnings, nil
+}
+
+func tasksNotInPlan(existing, candidates []scanner.Task) []scanner.Task {
+	byID := make(map[string]struct{}, len(existing))
+	for _, task := range existing {
+		byID[task.ID] = struct{}{}
+	}
+	result := make([]scanner.Task, 0, len(candidates))
+	for _, task := range candidates {
+		if _, exists := byID[task.ID]; exists {
+			continue
+		}
+		byID[task.ID] = struct{}{}
+		result = append(result, task)
+	}
+	return result
+}
+
+func appendUniqueStrings(current []string, values ...string) []string {
+	seen := make(map[string]struct{}, len(current)+len(values))
+	result := append([]string(nil), current...)
+	for _, value := range current {
+		seen[value] = struct{}{}
+	}
+	for _, value := range values {
+		if value == "" {
+			continue
+		}
+		if _, exists := seen[value]; exists {
+			continue
+		}
+		seen[value] = struct{}{}
+		result = append(result, value)
+	}
+	return result
 }
 
 func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[string]scanner.TaskResult, appVersions ...string) report.Report {
@@ -1433,6 +1841,9 @@ func parsePortSelection(values []string) ([]int, error) {
 func applyRequestedTimeout(plan *scanner.Plan, requested time.Duration) {
 	if requested <= 0 {
 		return
+	}
+	if plan.TaskTimeoutOverride <= 0 || requested < plan.TaskTimeoutOverride {
+		plan.TaskTimeoutOverride = requested
 	}
 	for i := range plan.Tasks {
 		if plan.Tasks[i].Timeout <= 0 || requested < plan.Tasks[i].Timeout {

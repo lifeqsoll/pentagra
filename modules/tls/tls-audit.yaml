@@ -3,7 +3,7 @@ version: 0.1.0
 description: Verify certificate metadata and run a bounded per-protocol TLS matrix plus selected TLS 1.2 cipher probes on authorized endpoints.
 status: implemented
 dependencies: []
-applicable_profiles: [https-landing, web-application, rest-api, proxy-vpn]
+applicable_profiles: [https-landing, web-application, rest-api, blackbox-full, proxy-vpn]
 required_tools: []
 permissions: [network:connect, scope:explicit]
 risk_level: low

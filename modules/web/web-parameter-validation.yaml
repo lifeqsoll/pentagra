@@ -1,0 +1,26 @@
+id: web-parameter-validation
+version: 0.1.0
+description: Bounded read-only SQL parameter differentials and inert HTML reflection checks on discovered routes. Plain POST markers require independent scope permission, route approval, and current-run confirmation.
+status: implemented
+opt_in: true
+dependencies: []
+applicable_profiles: [web-application, rest-api, blackbox-full]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 5m
+rate_limit: 4
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+    discovered_probe_targets: {type: array}
+output_schema:
+  type: object
+  properties:
+    checks: {type: array}
+    findings: {type: array}
+    evidence: {type: array}

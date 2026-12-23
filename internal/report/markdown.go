@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -851,7 +852,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 			"findings":    "Находки и рекомендации", "finding_id": "ID находки", "title": "Название", "severity": "Критичность",
 			"classification": "Классификация", "asset": "Затронутый ресурс", "evidence_ids": "ID свидетельств", "lifecycle": "Статус",
 			"description": "Описание", "impact": "Влияние", "remediation": "Исправление", "no_findings": "Находки не зарегистрированы.",
-			"recommendations": "Рекомендации", "limitations": "Ограничения", "conclusion": "Вывод", "absence_notice": "Отсутствие находок не доказывает безопасность проверенной среды.",
+			"recommendations": "Рекомендации", "limitations": "Ограничения", "warnings": "Предупреждения", "conclusion": "Вывод", "absence_notice": "Отсутствие находок не доказывает безопасность проверенной среды.",
 			"technical_details": "Технические детали", "modules": "Выполнение модулей", "module": "Модуль", "tool": "Инструмент",
 			"status": "Статус", "version": "Версия", "module_reason": "Причина", "check_outcomes": "Выполнение проверок",
 			"check_id": "ID проверки", "check": "Проверка", "evidence": "Свидетельства", "check_reason": "Причина ошибки / пропуска",
@@ -892,7 +893,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		"findings":       "Findings and Recommendations", "finding_id": "Finding ID", "title": "Title", "severity": "Severity",
 		"classification": "Classification", "asset": "Affected asset", "evidence_ids": "Evidence IDs", "lifecycle": "Status",
 		"description": "Description", "impact": "Impact", "remediation": "Remediation", "no_findings": "No findings recorded.",
-		"recommendations": "Recommendations", "limitations": "Limitations", "conclusion": "Conclusion", "absence_notice": "Absence of findings does not prove that the assessed environment is secure.",
+		"recommendations": "Recommendations", "limitations": "Limitations", "warnings": "Warnings", "conclusion": "Conclusion", "absence_notice": "Absence of findings does not prove that the assessed environment is secure.",
 		"technical_details": "Technical Evidence", "modules": "Module Executions", "module": "Module", "tool": "Tool",
 		"status": "Status", "version": "Version", "module_reason": "Reason", "check_outcomes": "Check Outcomes",
 		"check_id": "Check ID", "check": "Check", "evidence": "Evidence IDs", "check_reason": "Reason",
@@ -963,6 +964,10 @@ func writeClientReport(out *strings.Builder, report Report, text markdownDiction
 	writeListOrEmpty(out, report.Recommendations, text["not_recorded"])
 	localizedSection(out, text["limitations"])
 	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
+	if len(report.Warnings) > 0 {
+		localizedSection(out, text["warnings"])
+		writeLocalizedListOrEmpty(out, report.Warnings, text["not_recorded"], language)
+	}
 	localizedSection(out, text["conclusion"])
 	fmt.Fprintf(out, "%s: **%s**.\n\n%s\n\n", text["execution_status"], escapeMarkdown(localizedStatus(string(report.ExecutionStatus), text)), text["absence_notice"])
 }
@@ -987,6 +992,10 @@ func writeTechnicalReport(out *strings.Builder, report Report, text markdownDict
 	writeLocalizedTimeline(out, report, text, language)
 	localizedSection(out, text["limitations"])
 	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
+	if len(report.Warnings) > 0 {
+		localizedSection(out, text["warnings"])
+		writeLocalizedListOrEmpty(out, report.Warnings, text["not_recorded"], language)
+	}
 	localizedSection(out, text["reproducibility"])
 	writeLocalizedReproducibility(out, report, text, language)
 }
@@ -1422,6 +1431,18 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 	if language != ReportLanguageRussian {
 		return value
 	}
+	const (
+		webSkipPrefix = "web parameter validation skipped "
+		webSkipSuffix = " discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
+	)
+	if strings.HasPrefix(value, webSkipPrefix) {
+		countText, remainder, ok := strings.Cut(strings.TrimPrefix(value, webSkipPrefix), webSkipSuffix)
+		if ok && remainder == "" {
+			if count, err := strconv.Atoi(countText); err == nil && count > 0 {
+				return fmt.Sprintf("Веб-проверка параметров пропустила кандидатов: %d. Применены ограничения GET, безопасности путей, scope и лимита кандидатов.", count)
+			}
+		}
+	}
 	translations := map[string]string{
 		"Full coverage applies only to checks declared in this report and does not establish system-wide security.": "Полное покрытие относится только к проверкам, указанным в этом отчёте, и не доказывает безопасность всей системы.",
 		"Coverage is partial; absence of findings does not establish that no issues exist.":                         "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
@@ -1440,9 +1461,15 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 		"task is no longer included in the current authorization scope":                                             "Задача больше не входит в текущую область разрешения.",
 		"AXFR zone is outside the current authorization scope":                                                      "Зона AXFR находится за пределами текущей разрешённой области.",
 		"AXFR zone is outside the authorized scope":                                                                 "Зона AXFR находится за пределами разрешённой области.",
-		"execution prerequisite was unavailable":                                                                    "Предварительное условие выполнения недоступно.",
-		"required execution prerequisite was unavailable":                                                           "Обязательное предварительное условие выполнения недоступно.",
-		"outside authorized scope":                                                                                  "За пределами разрешённой области.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.": "Профиль сейчас выполняет проверки DNS/TLS/HTTP в scope и адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA, POST и профильные проверки не-веб сервисов не включены и не тестировались.",
+		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.":                                                                                                                                                "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались.",
+		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.":                                                                                                                                                             "Проверка параметров не запускалась: безопасные параметры GET не обнаружены.",
+		"Web parameter validation could not be planned because discovery controls were invalid.":                                                                                                                                                                     "Проверку параметров не удалось спланировать: параметры обнаружения некорректны.",
+		"Web parameter validation is partial because the candidate limit was reached.":                                                                                                                                                                               "Проверка параметров выполнена частично: достигнут лимит кандидатов.",
+		"Web parameter validation was denied by the authorized scope.":                                                                                                                                                                                               "Проверка параметров запрещена текущей областью разрешения.",
+		"execution prerequisite was unavailable":          "Предварительное условие выполнения недоступно.",
+		"required execution prerequisite was unavailable": "Обязательное предварительное условие выполнения недоступно.",
+		"outside authorized scope":                        "За пределами разрешённой области.",
 	}
 	if translated, ok := translations[value]; ok {
 		return translated

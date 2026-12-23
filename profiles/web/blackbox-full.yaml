@@ -1,0 +1,7 @@
+id: blackbox-full
+name: Black-box Full
+description: Adaptive external audit using explicit scope, web service evidence, bounded route discovery, and read-only SQL/XSS parameter checks. Unsupported or blocked categories remain visible as coverage gaps.
+category: web
+status: implemented
+modules: [dns-inventory, tls-audit, http-analysis, web-template-audit]
+tags: [web, api, external, adaptive]

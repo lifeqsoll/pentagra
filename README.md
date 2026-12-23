@@ -228,6 +228,8 @@ penta tools status
 penta doctor
 ```
 
+For an adaptive, evidence-gated web assessment, use the `blackbox-full` profile with an explicit authorization scope. It runs bounded GET route discovery and read-only SQLi/XSS parameter checks only after scoped HTTP service evidence is found. Active ZAP, authenticated BOLA/BFLA, POST, and non-web protocol-specific checks are not currently part of this profile; see [Current Execution Coverage](docs/CAPABILITIES.md) for its limits.
+
 Preview a scoped plan without running modules:
 
 ```sh

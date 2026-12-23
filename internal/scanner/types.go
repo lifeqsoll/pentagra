@@ -11,25 +11,26 @@ import (
 )
 
 type Plan struct {
-	ExecutionAttempt   int                       `json:"execution_attempt,omitempty"`
-	PostConsentGranted bool                      `json:"post_consent_granted,omitempty"`
-	Warnings           []string                  `json:"warnings,omitempty"`
-	ProfileID          string                    `json:"profile_id"`
-	EngagementName     string                    `json:"engagement_name,omitempty"`
-	EngagementID       string                    `json:"engagement_id,omitempty"`
-	ScopeReference     string                    `json:"scope_reference,omitempty"`
-	ModuleVersions     map[string]string         `json:"module_versions,omitempty"`
-	Preset             string                    `json:"preset"`
-	Targets            []target.Target           `json:"targets"`
-	Tasks              []Task                    `json:"tasks"`
-	TotalHosts         int                       `json:"total_hosts"`
-	MaxRate            int                       `json:"max_rate"`
-	MaxConcurrency     int                       `json:"max_concurrency"`
-	IncludeModules     []string                  `json:"include_modules,omitempty"`
-	ExcludeModules     []string                  `json:"exclude_modules,omitempty"`
-	Ports              []int                     `json:"ports,omitempty"`
-	ScopeExclusions    []string                  `json:"scope_exclusions,omitempty"`
-	ScopeRestrictions  *report.ScopeRestrictions `json:"scope_restrictions,omitempty"`
+	ExecutionAttempt    int                       `json:"execution_attempt,omitempty"`
+	PostConsentGranted  bool                      `json:"post_consent_granted,omitempty"`
+	Warnings            []string                  `json:"warnings,omitempty"`
+	ProfileID           string                    `json:"profile_id"`
+	EngagementName      string                    `json:"engagement_name,omitempty"`
+	EngagementID        string                    `json:"engagement_id,omitempty"`
+	ScopeReference      string                    `json:"scope_reference,omitempty"`
+	ModuleVersions      map[string]string         `json:"module_versions,omitempty"`
+	Preset              string                    `json:"preset"`
+	TaskTimeoutOverride time.Duration             `json:"task_timeout_override,omitempty"`
+	Targets             []target.Target           `json:"targets"`
+	Tasks               []Task                    `json:"tasks"`
+	TotalHosts          int                       `json:"total_hosts"`
+	MaxRate             int                       `json:"max_rate"`
+	MaxConcurrency      int                       `json:"max_concurrency"`
+	IncludeModules      []string                  `json:"include_modules,omitempty"`
+	ExcludeModules      []string                  `json:"exclude_modules,omitempty"`
+	Ports               []int                     `json:"ports,omitempty"`
+	ScopeExclusions     []string                  `json:"scope_exclusions,omitempty"`
+	ScopeRestrictions   *report.ScopeRestrictions `json:"scope_restrictions,omitempty"`
 }
 
 type Task struct {

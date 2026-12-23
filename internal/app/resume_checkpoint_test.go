@@ -1,12 +1,16 @@
 package app
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"penta/internal/report"
 	"penta/internal/scanner"
+	"penta/internal/scope"
 	"penta/internal/storage"
+	"penta/internal/target"
 )
 
 func TestDecodeStoredTaskResultRejectsCorruptCheckpointMetadata(t *testing.T) {
@@ -143,5 +147,114 @@ func TestBuildScanReportCarriesResumeWarnings(t *testing.T) {
 	result := buildScanReport("scan-warning", "dns-server", scanner.Plan{Warnings: []string{warning}}, nil)
 	if len(result.Warnings) != 1 || result.Warnings[0] != warning {
 		t.Fatalf("scan report warnings = %#v", result.Warnings)
+	}
+}
+
+func TestRestoreAdaptiveWebTasksRebuildsAndReauthorizesStoredRequests(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "saved fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "scan-http-resume", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsed[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: 10 * time.Second, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
+	savedAuthorizationPlan := scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{httpTask}}
+	routeTasks := buildAdaptiveWebRouteTasks(savedAuthorizationPlan, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(routeTasks) != 1 {
+		t.Fatalf("route tasks = %#v; want one", routeTasks)
+	}
+	routeResult := scanner.TaskResult{TaskID: routeTasks[0].ID, ModuleID: routeTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}}}}
+	validationTasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: savedAuthorizationPlan.ProfileID, Tasks: routeTasks}, map[string]scanner.TaskResult{routeTasks[0].ID: routeResult})
+	if len(validationTasks) != 1 || len(warnings) != 0 {
+		t.Fatalf("validation tasks=%#v warnings=%#v; want one safe task", validationTasks, warnings)
+	}
+	storedPlan := savedAuthorizationPlan
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, validationTasks...)
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "web-parameter-validation": "0.1.0"}
+	storedResult := func(result scanner.TaskResult) storage.StoredScanTask {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	storedTasks := []storage.StoredScanTask{storedResult(httpResult), storedResult(routeResult)}
+	currentScope := savedScope
+	currentScope.Policy.AllowedMethods = []string{"HEAD"}
+	restored, restoredWarnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, storedTasks, currentScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	if len(restored) != 2 || len(restoredWarnings) != 0 {
+		t.Fatalf("restored adaptive tasks=%#v warnings=%#v; want route and validation tasks", restored, restoredWarnings)
+	}
+	for _, task := range restored {
+		if task.InitialStatus != report.ExecutionDeniedScope || task.Method != "GET" {
+			t.Errorf("restored dynamic request was not denied by current scope: %#v", task)
+		}
+	}
+	tampered := storedPlan
+	tampered.Tasks = append([]scanner.Task(nil), storedPlan.Tasks...)
+	tampered.Tasks[len(tampered.Tasks)-1].WebProbeTargets[0].URL = "https://outside.example.test/search"
+	if _, _, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, tampered, storedTasks, savedScope); err == nil {
+		t.Fatal("resume accepted a stored adaptive request that differed from rebuilt route evidence")
+	}
+}
+
+func TestRestoreAdaptiveWebTasksRebuildsLegacyNonBlackboxWork(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "legacy saved fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "legacy-http-source", ModuleID: "http-analysis", ProfileID: "web-application", Target: parsed[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: 10 * time.Second, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+	savedAuthorizationPlan := scanner.Plan{ProfileID: "web-application", Tasks: []scanner.Task{httpTask}}
+	legacyRouteTasks := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: savedAuthorizationPlan.Tasks}, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(legacyRouteTasks) != 1 {
+		t.Fatalf("fixture route tasks = %#v; want one pre-gate route task", legacyRouteTasks)
+	}
+	legacyRouteTasks[0].ProfileID = savedAuthorizationPlan.ProfileID
+	routeResult := scanner.TaskResult{TaskID: legacyRouteTasks[0].ID, ModuleID: legacyRouteTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}}}}
+	validationPlan := scanner.BuildWebParameterValidationPlan(legacyRouteTasks[0], []scanner.TaskResult{routeResult})
+	if len(validationPlan.Tasks) != 1 {
+		t.Fatalf("fixture validation tasks = %#v; want one", validationPlan.Tasks)
+	}
+	validationPlan.Tasks[0].ModuleVersion = "0.1.0"
+	storedPlan := savedAuthorizationPlan
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), legacyRouteTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, validationPlan.Tasks...)
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "web-parameter-validation": "0.1.0"}
+	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
+		t.Helper()
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	storedTasks := []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}
+	currentScope := savedScope
+	currentScope.Policy.AllowedMethods = []string{"HEAD"}
+	restored, warnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, storedTasks, currentScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	if len(restored) != 2 || len(warnings) != 0 {
+		t.Fatalf("legacy restored tasks=%#v warnings=%#v; want route and validation tasks", restored, warnings)
+	}
+	for _, task := range restored {
+		if task.InitialStatus != report.ExecutionDeniedScope || task.Method != "GET" {
+			t.Errorf("legacy resumed request was not reauthorized against current scope: %#v", task)
+		}
 	}
 }

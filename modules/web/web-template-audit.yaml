@@ -3,7 +3,7 @@ version: 0.1.0
 description: Run the workspace-pinned PENTA read-only HTTP HEAD template set without updates or external callbacks.
 status: implemented
 dependencies: []
-applicable_profiles: [https-landing, web-application, rest-api]
+applicable_profiles: [https-landing, web-application, rest-api, blackbox-full]
 required_tools: [nuclei]
 permissions: [network:connect, scope:explicit]
 risk_level: low

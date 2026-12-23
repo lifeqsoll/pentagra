@@ -27,6 +27,7 @@ import (
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	webdiscoveryadapter "penta/internal/scanner/adapters/webdiscovery"
+	webvalidationadapter "penta/internal/scanner/adapters/webvalidation"
 	"penta/internal/scope"
 	"penta/internal/storage"
 	"penta/internal/target"
@@ -171,6 +172,8 @@ type scanPersistenceProbe struct {
 	statusCalls   int
 	writeContext  bool
 	statusSummary []byte
+	planUpdates   int
+	lastPlanJSON  []byte
 }
 
 func (probe *scanPersistenceProbe) UpsertTask(context.Context, string, storage.TaskRecord) error {
@@ -186,6 +189,12 @@ func (probe *scanPersistenceProbe) PersistScanReport(ctx context.Context, _, _ s
 	_, hasDeadline := ctx.Deadline()
 	probe.writeContext = probe.writeContext || hasDeadline && ctx.Err() == nil
 	return probe.reportErr
+}
+
+func (probe *scanPersistenceProbe) UpdateScanPlan(_ context.Context, _ string, plan []byte) error {
+	probe.planUpdates++
+	probe.lastPlanJSON = append([]byte(nil), plan...)
+	return nil
 }
 
 func (probe *scanPersistenceProbe) UpdateScanStatus(ctx context.Context, _, _ string, _ time.Time, summary []byte) error {
@@ -418,6 +427,404 @@ func TestWebRouteDiscoveryIsRegisteredAndSelectableWithScopedGET(t *testing.T) {
 	}
 	if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "web-route-discovery" || plan.Tasks[0].Method != "GET" || plan.Tasks[0].Category != "http" || plan.Tasks[0].MaxResolvedAddresses < 1 {
 		t.Fatalf("route-discovery plan = %#v; want one authorized HTTP GET task", plan.Tasks)
+	}
+}
+
+func TestWebParameterValidationIsRegisteredAndSelectableWithScopedGET(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("load module registry: %v", err)
+	}
+	module, ok := registry.Get("web-parameter-validation")
+	if !ok || module.Status != modules.StatusImplemented || !module.OptIn || len(module.RequiredTools) != 0 {
+		t.Fatalf("web-parameter-validation metadata = %#v, found=%t; want implemented, opt-in, in-process module", module, ok)
+	}
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	if _, ok := adapters["web-parameter-validation"].(webvalidationadapter.Adapter); !ok {
+		t.Fatalf("web-parameter-validation adapter = %T", adapters["web-parameter-validation"])
+	}
+	parsedTargets, err := target.Parse("http://127.0.0.1:8081")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local integration fixture", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{8081}, AllowedMethods: []string{"GET"}, AllowedCategories: []string{"http"},
+		},
+	}
+	plan, err := scanner.BuildPlanWithPorts("web-application", []string{"web-parameter-validation"}, nil, "standard", parsedTargets, currentScope, registry, []int{8081})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "web-parameter-validation" || plan.Tasks[0].Method != "GET" || plan.Tasks[0].Category != "http" {
+		t.Fatalf("web-parameter-validation plan = %#v; want one scoped GET task", plan.Tasks)
+	}
+}
+
+func TestAdaptiveWebRouteTasksRequireMatchingHTTPServiceEvidence(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local adaptive fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 3, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	seed := scanner.Task{ID: "scan-http-task", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: 10 * time.Second, AuthorizedScope: currentScope}
+	result := scanner.TaskResult{TaskID: seed.ID, ModuleID: seed.ModuleID, Target: seed.Target.Host, Port: seed.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
+
+	first := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: result})
+	second := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: result})
+	if len(first) != 1 || first[0].ModuleID != "web-route-discovery" || first[0].Method != "GET" || first[0].Action != scope.ActionActive {
+		t.Fatalf("adaptive route tasks = %#v; want one scoped GET discovery task", first)
+	}
+	if first[0].Rate != seed.Rate || first[0].Concurrency != seed.Concurrency || first[0].Target != seed.Target || first[0].Port != seed.Port || first[0].Timeout != 5*time.Minute || first[0].AuthorizedScope.Policy.AllowedMethods[0] != "HEAD" {
+		t.Fatalf("adaptive route task did not inherit the source controls and scope: %#v", first[0])
+	}
+	if first[0].ID != second[0].ID {
+		t.Fatalf("adaptive route task ID is not stable: %q != %q", first[0].ID, second[0].ID)
+	}
+	capped := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", TaskTimeoutOverride: 2 * time.Second, Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: result})
+	if len(capped) != 1 || capped[0].Timeout != 2*time.Second {
+		t.Fatalf("adaptive route task ignored the explicit task timeout cap: %#v", capped)
+	}
+	wrongTarget := result
+	wrongTarget.Assets = []report.Asset{{ID: "web-service-other", Type: "web_service", Address: "other.example.test:443", Metadata: map[string]any{"status_code": 200}}}
+	if got := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: wrongTarget}); len(got) != 0 {
+		t.Fatalf("mismatched HTTP service evidence produced route tasks: %#v", got)
+	}
+	failed := result
+	failed.Status = report.ExecutionFailedStart
+	if got := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: failed}); len(got) != 0 {
+		t.Fatalf("failed HTTP discovery produced route tasks: %#v", got)
+	}
+	if got := buildAdaptiveWebRouteTasks(scanner.Plan{ProfileID: "web-application", Tasks: []scanner.Task{seed}}, map[string]scanner.TaskResult{seed.ID: result}); len(got) != 0 {
+		t.Fatalf("non-blackbox profile produced adaptive route tasks: %#v", got)
+	}
+}
+
+func TestAdaptiveWebStagesDoNotRunForOtherProfiles(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	source := scanner.Task{ID: "scan-http-non-full-profile", ModuleID: "http-analysis", ProfileID: "web-application", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: time.Second}
+	results := map[string]scanner.TaskResult{source.ID: {
+		TaskID: source.ID, ModuleID: source.ModuleID, Target: source.Target.Host, Port: source.Port,
+		Status: report.ExecutionCompleted,
+		Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}},
+	}}
+	adapterCalls := 0
+	adapters := map[string]scanner.Adapter{
+		"web-route-discovery": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			adapterCalls++
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		}),
+		"web-parameter-validation": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+			adapterCalls++
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		}),
+	}
+	store := &scanPersistenceProbe{}
+	budget := newScanFinalizationBudget(context.Background())
+	defer budget.Close()
+	plan, _, err := runAdaptiveWebStages(context.Background(), budget, store, "scan-non-full", "eng-local", 1,
+		scanner.Plan{ProfileID: "web-application", Tasks: []scanner.Task{source}}, adapters, scanner.SchedulerLimits{Rate: 1, Concurrency: 1}, results, "test")
+	if err != nil {
+		t.Fatalf("runAdaptiveWebStages(): %v", err)
+	}
+	if adapterCalls != 0 || store.planUpdates != 0 || len(plan.Tasks) != 1 {
+		t.Fatalf("non-blackbox profile ran adaptive work: calls=%d plan updates=%d tasks=%#v", adapterCalls, store.planUpdates, plan.Tasks)
+	}
+	route := source
+	route.ID = "route-discovery-non-full-profile"
+	route.ModuleID = "web-route-discovery"
+	route.Method = "GET"
+	routeResult := scanner.TaskResult{TaskID: route.ID, ModuleID: route.ModuleID, Target: route.Target.Host, Port: route.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{
+		ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}},
+	}}}
+	if tasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "web-application", Tasks: []scanner.Task{route}}, map[string]scanner.TaskResult{route.ID: routeResult}); len(tasks) != 0 || len(warnings) != 0 {
+		t.Fatalf("non-blackbox profile built adaptive validation work: tasks=%#v warnings=%#v", tasks, warnings)
+	}
+}
+
+func TestBuildAdaptiveWebValidationTasksReportsSkippedCandidateCount(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := scanner.Task{ID: "route-discovery-skipped", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: scope.Scope{
+		Engagement: scope.Engagement{Name: "local fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"GET"}, AllowedCategories: []string{"http"}},
+	}}
+	result := scanner.TaskResult{TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{
+		ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q", "token"}},
+	}}}
+	tasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{discovery}}, map[string]scanner.TaskResult{discovery.ID: result})
+	if len(tasks) != 1 || len(warnings) != 1 || !strings.Contains(warnings[0], "skipped 1 discovered candidate") {
+		t.Fatalf("validation result tasks=%#v warnings=%#v; want safe task plus an aggregate skip count", tasks, warnings)
+	}
+	if strings.Contains(warnings[0], "token") || strings.Contains(warnings[0], "q") {
+		t.Fatalf("skip warning exposed parameter names: %#v", warnings)
+	}
+}
+
+func TestBuildAdaptiveWebValidationTasksReportsScopeDenialReason(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := scanner.Task{ID: "route-discovery-denied", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: scope.Scope{
+		Engagement: scope.Engagement{Name: "local fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD"}, AllowedCategories: []string{"http"}},
+	}}
+	result := scanner.TaskResult{TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{
+		ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}},
+	}}}
+	tasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{discovery}}, map[string]scanner.TaskResult{discovery.ID: result})
+	if len(tasks) != 0 || len(warnings) != 1 || !strings.Contains(warnings[0], "denied by the authorized scope") {
+		t.Fatalf("scope-denied validation tasks=%#v warnings=%#v; want an explicit scope denial", tasks, warnings)
+	}
+}
+
+func TestAdaptiveWebStagesPersistBeforeRunningAndPassRouteParameters(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local adaptive fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 3, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	seed := scanner.Task{ID: "scan-http-stage", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: 10 * time.Second, AuthorizedScope: currentScope}
+	results := map[string]scanner.TaskResult{seed.ID: {TaskID: seed.ID, ModuleID: seed.ModuleID, Target: seed.Target.Host, Port: seed.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}}
+	var validationTargets []scanner.WebProbeTarget
+	adapters := map[string]scanner.Adapter{
+		"web-route-discovery": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+			if task.Method != "GET" || task.Target.Host != seed.Target.Host {
+				t.Errorf("route-discovery task escaped the scoped GET origin: %#v", task)
+			}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q", "token"}}}}}
+		}),
+		"web-parameter-validation": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+			validationTargets = append([]scanner.WebProbeTarget(nil), task.WebProbeTargets...)
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		}),
+	}
+	store := &scanPersistenceProbe{}
+	budget := newScanFinalizationBudget(context.Background())
+	defer budget.Close()
+	plan, _, err := runAdaptiveWebStages(context.Background(), budget, store, "scan-adaptive-fixture", "eng-adaptive-fixture", 1, scanner.Plan{ProfileID: "blackbox-full", Targets: parsedTargets, MaxRate: 2, MaxConcurrency: 1, Tasks: []scanner.Task{seed}}, adapters, scanner.SchedulerLimits{Rate: 2, Concurrency: 1}, results, "test")
+	if err != nil {
+		t.Fatalf("runAdaptiveWebStages(): %v", err)
+	}
+	if store.planUpdates != 2 || !json.Valid(store.lastPlanJSON) {
+		t.Fatalf("dynamic stages were not persisted before execution: updates=%d last=%s", store.planUpdates, store.lastPlanJSON)
+	}
+	if len(plan.Tasks) != 3 || len(validationTargets) != 1 || validationTargets[0].Method != "GET" || validationTargets[0].Parameter != "q" || validationTargets[0].MarkerAllowed {
+		t.Fatalf("adaptive handoff did not execute a bounded GET validation: tasks=%#v targets=%#v", plan.Tasks, validationTargets)
+	}
+	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "skipped 1 discovered candidate") || strings.Contains(plan.Warnings[0], "token") {
+		t.Fatalf("adaptive coverage warning did not report only a safe aggregate count: %#v", plan.Warnings)
+	}
+	if strings.Contains(string(store.lastPlanJSON), "token") || !strings.Contains(string(store.lastPlanJSON), "skipped 1 discovered candidate") {
+		t.Fatalf("persisted adaptive plan lost or exposed candidate coverage: %s", store.lastPlanJSON)
+	}
+	if _, ok := results[plan.Tasks[1].ID]; !ok {
+		t.Fatalf("route discovery result was not retained: results=%#v", results)
+	}
+	if _, ok := results[plan.Tasks[2].ID]; !ok {
+		t.Fatalf("parameter validation result was not retained: results=%#v", results)
+	}
+}
+
+func TestScanCommandRunsAdaptiveWebStagesAndPersistsExpandedPlan(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+	if err := os.WriteFile(scopePath, []byte("engagement:\n  name: local adaptive pipeline fixture\n  authorized: true\ntargets:\n  domains: [app.example.test]\npolicy:\n  active_scanning: true\n  max_rate: 2\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [443]\n  allowed_methods: [HEAD, GET]\n  allowed_categories: [http]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var executed []string
+	var validationTargets []scanner.WebProbeTarget
+	adapter := func(moduleID string, run func(scanner.Task) scanner.ModuleResult) scanner.Adapter {
+		return scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+			executed = append(executed, moduleID)
+			return run(task)
+		})
+	}
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"http-analysis": adapter("http-analysis", func(task scanner.Task) scanner.ModuleResult {
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
+				}),
+				"web-route-discovery": adapter("web-route-discovery", func(task scanner.Task) scanner.ModuleResult {
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}}}}
+				}),
+				"web-parameter-validation": adapter("web-parameter-validation", func(task scanner.Task) scanner.ModuleResult {
+					validationTargets = append([]scanner.WebProbeTarget(nil), task.WebProbeTargets...)
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				}),
+			}, nil
+		},
+		OpenStore:  storage.Open,
+		NewScanID:  func() (string, error) { return "scan-20261223-0123456789abcdef01234567", nil },
+		AppVersion: "adaptive-test",
+	}
+	command := newScanCommandWithDependencies(dependencies)
+	var output strings.Builder
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("adaptive scan: %v; output=%s", err, output.String())
+	}
+	var finalReport report.Report
+	if err := json.Unmarshal([]byte(output.String()), &finalReport); err != nil {
+		t.Fatalf("decode adaptive report: %v", err)
+	}
+	if err := finalReport.Validate(); err != nil {
+		t.Fatalf("adaptive report validation: %v", err)
+	}
+	if strings.Join(executed, ",") != "http-analysis,web-route-discovery,web-parameter-validation" {
+		t.Fatalf("adaptive module order = %v", executed)
+	}
+	if len(validationTargets) != 1 || validationTargets[0].Method != "GET" || validationTargets[0].Parameter != "q" || validationTargets[0].URL != "https://app.example.test/search" {
+		t.Fatalf("adaptive validation targets = %#v", validationTargets)
+	}
+	store, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	saved, err := store.GetScan(context.Background(), finalReport.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal(saved.PlanJSON, &plan); err != nil {
+		t.Fatal(err)
+	}
+	if len(plan.Tasks) != 3 {
+		t.Fatalf("saved adaptive plan tasks=%#v; want all three stages", plan.Tasks)
+	}
+	for _, result := range finalReport.ModuleExecutions {
+		if result.Status != report.ExecutionCompleted {
+			t.Errorf("adaptive execution %s status=%s reason=%s", result.ModuleID, result.Status, result.Reason)
+		}
+	}
+}
+
+func TestResumeScanContinuesAdaptiveWebStageWithoutRepeatingCompletedWork(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+	if err := os.WriteFile(scopePath, []byte("engagement:\n  name: local adaptive resume fixture\n  authorized: true\ntargets:\n  domains: [app.example.test]\npolicy:\n  active_scanning: true\n  max_rate: 2\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [443]\n  allowed_methods: [HEAD, GET]\n  allowed_categories: [http]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var httpCalls, routeCalls, validationCalls int
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"http-analysis": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+					httpCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
+				}),
+				"web-route-discovery": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+					routeCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}}}}
+				}),
+				"web-parameter-validation": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+					validationCalls++
+					if len(task.WebProbeTargets) != 1 || task.WebProbeTargets[0].Parameter != "q" || task.WebProbeTargets[0].Method != "GET" {
+						t.Errorf("resumed webvalidation task = %#v", task.WebProbeTargets)
+					}
+					if validationCalls == 1 {
+						return scanner.ModuleResult{Status: report.ExecutionFailedTimeout, Reason: "synthetic local fixture timeout"}
+					}
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				}),
+			}, nil
+		},
+		OpenStore:  storage.Open,
+		NewScanID:  func() (string, error) { return "scan-20261223-1123456789abcdef01234567", nil },
+		AppVersion: "adaptive-resume-test",
+	}
+	scanCommand := newScanCommandWithDependencies(dependencies)
+	var scanOutput strings.Builder
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial interrupted adaptive scan: %v; output=%s", err, scanOutput.String())
+	}
+	if httpCalls != 1 || routeCalls != 1 || validationCalls != 1 {
+		t.Fatalf("unexpected initial calls: http=%d route=%d validation=%d", httpCalls, routeCalls, validationCalls)
+	}
+	resumeCommand := newResumeCommandWithDependencies(dependencies)
+	var resumeOutput strings.Builder
+	resumeCommand.SetOut(&resumeOutput)
+	resumeCommand.SetErr(&resumeOutput)
+	resumeCommand.SetArgs([]string{"scan-20261223-1123456789abcdef01234567", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resumeCommand.Execute(); err != nil {
+		t.Fatalf("resume interrupted adaptive scan: %v; output=%s", err, resumeOutput.String())
+	}
+	var resumed report.Report
+	if err := json.Unmarshal([]byte(resumeOutput.String()), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v", err)
+	}
+	if err := resumed.Validate(); err != nil {
+		t.Fatalf("resumed report validation: %v", err)
+	}
+	if httpCalls != 1 || routeCalls != 1 || validationCalls != 2 {
+		t.Fatalf("resume repeated completed stages or failed to continue: http=%d route=%d validation=%d", httpCalls, routeCalls, validationCalls)
+	}
+	if resumed.ExecutionStatus != report.ExecutionCompleted {
+		t.Fatalf("resumed status = %s, want completed", resumed.ExecutionStatus)
+	}
+}
+
+func TestBlackboxFullProfileSelectsOnlyItsStaticDiscoveryBase(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local profile fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET", "OPTIONS"}, AllowedCategories: []string{"dns", "http", "tls", "vulnerability"}},
+	}
+	plan, err := scanner.BuildPlanWithPorts("blackbox-full", nil, nil, "standard", parsedTargets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	modulesSeen := make(map[string]bool)
+	for _, task := range plan.Tasks {
+		modulesSeen[task.ModuleID] = true
+		if task.ModuleID == "web-route-discovery" || task.ModuleID == "web-parameter-validation" {
+			t.Fatalf("adaptive task %q was scheduled before its evidence stage", task.ModuleID)
+		}
+	}
+	for _, moduleID := range []string{"dns-inventory", "tls-audit", "http-analysis", "web-template-audit"} {
+		if !modulesSeen[moduleID] {
+			t.Errorf("blackbox-full omitted baseline module %q", moduleID)
+		}
 	}
 }
 
