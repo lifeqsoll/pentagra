@@ -50,6 +50,7 @@ type Task struct {
 	MaxDiscoveredHosts   int                    `json:"max_discovered_hosts,omitempty"`
 	MaxResolvedAddresses int                    `json:"max_resolved_addresses,omitempty"`
 	DKIMSelectors        []string               `json:"dkim_selectors,omitempty"`
+	WebProbeTargets      []WebProbeTarget       `json:"web_probe_targets,omitempty"`
 	AXFRZone             string                 `json:"axfr_zone,omitempty"`
 	Preset               string                 `json:"preset"`
 	Timeout              time.Duration          `json:"timeout"`
@@ -57,6 +58,19 @@ type Task struct {
 	InitialStatus        report.ExecutionStatus `json:"initial_status,omitempty"`
 	InitialReason        string                 `json:"initial_reason,omitempty"`
 	AuthorizedScope      scope.Scope            `json:"-"`
+}
+
+// WebProbeTarget describes a route/parameter discovered in an authorized web
+// surface. It deliberately carries no observed query or form values. POST
+// markers require both MarkerAllowed and the task's fresh PostConsent gate.
+type WebProbeTarget struct {
+	URL           string `json:"url"`
+	Method        string `json:"method"`
+	Parameter     string `json:"parameter"`
+	ValueType     string `json:"value_type,omitempty"`
+	CheckSQLi     bool   `json:"check_sqli,omitempty"`
+	CheckXSS      bool   `json:"check_xss,omitempty"`
+	MarkerAllowed bool   `json:"marker_allowed,omitempty"`
 }
 
 type SchedulerLimits struct {

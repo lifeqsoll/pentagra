@@ -37,13 +37,15 @@ const EvidenceSourceSelfReported = "self_reported"
 // PENTAGRA. Adapter-provided class/status labels alone never establish
 // verification; the provenance must identify one of these concrete methods.
 const (
-	EvidenceCollectorFTPProbe   = "penta-ftp-probe"
-	EvidenceCollectorRedisProbe = "penta-redis-probe"
+	EvidenceCollectorFTPProbe        = "penta-ftp-probe"
+	EvidenceCollectorRedisProbe      = "penta-redis-probe"
+	EvidenceCollectorSQLDifferential = "penta-web-sql-differential"
 )
 
 var trustedVerificationCollectors = map[string]struct{}{
-	EvidenceCollectorFTPProbe:   {},
-	EvidenceCollectorRedisProbe: {},
+	EvidenceCollectorFTPProbe:        {},
+	EvidenceCollectorRedisProbe:      {},
+	EvidenceCollectorSQLDifferential: {},
 }
 
 type ConfidenceAssessment struct {

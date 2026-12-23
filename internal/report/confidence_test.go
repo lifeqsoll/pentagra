@@ -80,6 +80,19 @@ func TestClassifyConfidenceRequiresIndependentEvidence(t *testing.T) {
 	}
 }
 
+func TestClassifyConfidenceTrustsPENTAGRAReadOnlySQLDifferential(t *testing.T) {
+	claim := "Boolean SQL parameter probe produced a repeatable read-only true/false response differential."
+	evidence := []Evidence{{
+		ID: "sqli-differential-evidence", SubjectID: "route-fixture", CollectorID: EvidenceCollectorSQLDifferential,
+		SourceType: "verification", ObservationType: "sql_boolean_differential", ObservedValue: "true_false_response_differential",
+		Interpretation: claim, VerificationStatus: VerificationVerified,
+	}}
+	assessment := AssessConfidence(evidence, "route-fixture", "sql_boolean_differential", claim)
+	if assessment.Class != ConfidenceVerified || assessment.VerificationStatus != VerificationVerified {
+		t.Fatalf("SQL differential assessment = %#v, want verified confidence and status", assessment)
+	}
+}
+
 func TestAssessConfidencePreservesConflicts(t *testing.T) {
 	evidence := []Evidence{
 		{SubjectID: "service-1", CollectorID: "nmap", SourceType: EvidenceSourceSelfReported, ObservationType: "service_banner", ObservedValue: "PHP 7.4.33", Interpretation: "service claims PHP 7.4.33"},
