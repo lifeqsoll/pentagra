@@ -11,29 +11,30 @@ import (
 )
 
 type Report struct {
-	SchemaVersion      string            `json:"schema_version"`
-	ID                 string            `json:"id,omitempty"`
-	Title              string            `json:"title,omitempty"`
-	Summary            string            `json:"summary,omitempty"`
-	GeneratedAt        time.Time         `json:"generated_at"`
-	Scope              AuditScope        `json:"scope"`
-	Methodology        []string          `json:"methodology,omitempty"`
-	Assets             []Asset           `json:"assets,omitempty"`
-	Findings           []Finding         `json:"findings,omitempty"`
-	Evidence           []Evidence        `json:"evidence,omitempty"`
-	Relations          []Relation        `json:"relations,omitempty"`
-	ModuleExecutions   []ModuleExecution `json:"module_executions,omitempty"`
-	ExecutionStatus    ExecutionStatus   `json:"execution_status,omitempty"`
-	Coverage           *CoverageSummary  `json:"coverage,omitempty"`
-	Limitations        []string          `json:"limitations,omitempty"`
-	Warnings           []string          `json:"warnings,omitempty"`
-	Recommendations    []string          `json:"recommendations,omitempty"`
-	RemediationRoadmap []RoadmapItem     `json:"remediation_roadmap,omitempty"`
-	RetestResults      []RetestResult    `json:"retest_results,omitempty"`
-	ToolVersions       map[string]string `json:"tool_versions,omitempty"`
-	Tools              []ToolSnapshot    `json:"tools,omitempty"`
-	Reproducibility    Reproducibility   `json:"reproducibility,omitempty"`
-	Appendix           []string          `json:"appendix,omitempty"`
+	SchemaVersion      string                     `json:"schema_version"`
+	ID                 string                     `json:"id,omitempty"`
+	Title              string                     `json:"title,omitempty"`
+	Summary            string                     `json:"summary,omitempty"`
+	GeneratedAt        time.Time                  `json:"generated_at"`
+	Scope              AuditScope                 `json:"scope"`
+	Methodology        []string                   `json:"methodology,omitempty"`
+	Assets             []Asset                    `json:"assets,omitempty"`
+	Findings           []Finding                  `json:"findings,omitempty"`
+	Evidence           []Evidence                 `json:"evidence,omitempty"`
+	SensitiveEvidence  []SensitiveEvidenceSummary `json:"sensitive_evidence,omitempty"`
+	Relations          []Relation                 `json:"relations,omitempty"`
+	ModuleExecutions   []ModuleExecution          `json:"module_executions,omitempty"`
+	ExecutionStatus    ExecutionStatus            `json:"execution_status,omitempty"`
+	Coverage           *CoverageSummary           `json:"coverage,omitempty"`
+	Limitations        []string                   `json:"limitations,omitempty"`
+	Warnings           []string                   `json:"warnings,omitempty"`
+	Recommendations    []string                   `json:"recommendations,omitempty"`
+	RemediationRoadmap []RoadmapItem              `json:"remediation_roadmap,omitempty"`
+	RetestResults      []RetestResult             `json:"retest_results,omitempty"`
+	ToolVersions       map[string]string          `json:"tool_versions,omitempty"`
+	Tools              []ToolSnapshot             `json:"tools,omitempty"`
+	Reproducibility    Reproducibility            `json:"reproducibility,omitempty"`
+	Appendix           []string                   `json:"appendix,omitempty"`
 }
 
 const ReportSchemaVersion = "3"
@@ -84,6 +85,9 @@ type ScopeRestrictions struct {
 	Passive            bool              `json:"passive"`
 	ActiveScanning     bool              `json:"active_scanning"`
 	AuthenticatedAudit bool              `json:"authenticated_audit"`
+	SubdomainDiscovery bool              `json:"subdomain_discovery"`
+	AllowPost          bool              `json:"allow_post"`
+	PostConsent        bool              `json:"post_consent"`
 	Exploitation       bool              `json:"exploitation"`
 	DoS                bool              `json:"dos"`
 	CredentialAttacks  bool              `json:"credential_attacks"`
@@ -106,6 +110,7 @@ type ScopeTimeWindow struct {
 func ScopeRestrictionsFromPolicy(policy scope.Policy) *ScopeRestrictions {
 	restrictions := &ScopeRestrictions{
 		Passive: policy.Passive, ActiveScanning: policy.ActiveScanning, AuthenticatedAudit: policy.AuthenticatedAudit,
+		SubdomainDiscovery: policy.SubdomainDiscovery, AllowPost: policy.AllowPost,
 		Exploitation: policy.Exploitation, DoS: policy.DoS, CredentialAttacks: policy.CredentialAttacks,
 		MaxRate: policy.MaxRate, MaxConcurrency: policy.MaxConcurrency, MaxHosts: policy.MaxHosts,
 		AllowedPorts: append([]int(nil), policy.AllowedPorts...), AllowedMethods: append([]string(nil), policy.AllowedMethods...),
@@ -212,6 +217,21 @@ type Evidence struct {
 	Metadata            map[string]any     `json:"metadata,omitempty"`
 	Redaction           EvidenceRedaction  `json:"redaction"`
 	Imported            bool               `json:"imported,omitempty"`
+}
+
+// SensitiveEvidenceSummary contains only safe metadata about a detected
+// secret. It intentionally has no raw-value or sample field; callers may add a
+// one-way SHA-256 fingerprint when correlation is needed.
+type SensitiveEvidenceSummary struct {
+	EvidenceID        string `json:"evidence_id"`
+	ModuleID          string `json:"module_id"`
+	Experiment        string `json:"experiment"`
+	URL               string `json:"url,omitempty"`
+	Field             string `json:"field"`
+	Category          string `json:"category"`
+	Severity          string `json:"severity"`
+	FingerprintSHA256 string `json:"fingerprint_sha256"`
+	Recommendation    string `json:"recommendation"`
 }
 
 func (evidence Evidence) MarshalJSON() ([]byte, error) {
@@ -446,6 +466,21 @@ func (r Report) validate() error {
 			return fmt.Errorf("evidence[%d].id is duplicated", i)
 		}
 		evidenceIDs[evidence.ID] = struct{}{}
+	}
+	for index, summary := range r.SensitiveEvidence {
+		path := fmt.Sprintf("sensitive_evidence[%d]", index)
+		if strings.TrimSpace(summary.EvidenceID) == "" || strings.TrimSpace(summary.Experiment) == "" ||
+			!toolIDPattern.MatchString(summary.ModuleID) || strings.TrimSpace(summary.Field) == "" ||
+			strings.TrimSpace(summary.Category) == "" || strings.TrimSpace(summary.Severity) == "" ||
+			strings.TrimSpace(summary.Recommendation) == "" {
+			return fmt.Errorf("%s requires an evidence ID, module, experiment, field, category, severity, and recommendation", path)
+		}
+		if _, exists := evidenceIDs[summary.EvidenceID]; !exists {
+			return fmt.Errorf("%s references unknown evidence %q", path, summary.EvidenceID)
+		}
+		if !sha256DigestPattern.MatchString(summary.FingerprintSHA256) {
+			return fmt.Errorf("%s.fingerprint_sha256 must be a lowercase SHA-256 digest", path)
+		}
 	}
 	entityIDs := make(map[string]struct{}, len(r.Assets)+len(r.Findings))
 	for i, asset := range r.Assets {

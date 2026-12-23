@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"penta/internal/scope"
 )
 
 func TestJSONRoundTripsStructuredReport(t *testing.T) {
@@ -37,6 +39,35 @@ func TestJSONRoundTripsStructuredReport(t *testing.T) {
 	}
 	if input.Evidence[0].Content != "password: hunter2" {
 		t.Fatal("WriteJSON() mutated its input report")
+	}
+}
+
+func TestJSONPreservesSensitiveEvidenceFingerprintWithoutRawSecrets(t *testing.T) {
+	input := Report{
+		GeneratedAt: testTime(),
+		Evidence:    []Evidence{{ID: "evidence-secret-1", Kind: "secret_observation", SourceTool: "fixture-http"}},
+		SensitiveEvidence: []SensitiveEvidenceSummary{{
+			EvidenceID: "evidence-secret-1", ModuleID: "http-analysis", Experiment: "http-form-check",
+			URL: "https://app.example.test/login?token=private-json-token", Field: "password", Category: "credential exposure", Severity: "high",
+			FingerprintSHA256: strings.Repeat("b", 64), Recommendation: "Rotate the exposed credential.",
+		}},
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	if strings.Contains(output.String(), "private-json-token") || !strings.Contains(output.String(), strings.Repeat("b", 64)) {
+		t.Fatalf("JSON report leaked a URL token or omitted its safe fingerprint: %s", output.String())
+	}
+	var decoded Report
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	if len(decoded.SensitiveEvidence) != 1 || decoded.SensitiveEvidence[0].EvidenceID != "evidence-secret-1" || decoded.SensitiveEvidence[0].FingerprintSHA256 != strings.Repeat("b", 64) {
+		t.Fatalf("sensitive evidence summary was not preserved: %#v", decoded.SensitiveEvidence)
+	}
+	if !strings.Contains(decoded.SensitiveEvidence[0].URL, "[REDACTED]") {
+		t.Fatalf("sensitive evidence URL was not sanitized: %#v", decoded.SensitiveEvidence[0])
 	}
 }
 
@@ -190,6 +221,42 @@ func TestJSONCanonicalizesScopeRestrictionsWithoutMutatingInput(t *testing.T) {
 	}
 	if input.Scope.Restrictions.AllowedPorts[0] != 443 || input.Scope.Restrictions.AllowedMethods[0] != "HEAD" || input.Scope.Restrictions.TimeWindows[0].Start != "17:00" {
 		t.Fatal("WriteJSON() mutated its input scope policy")
+	}
+}
+
+func TestScopeRestrictionsSnapshotPOSTAndSubdomainPermissions(t *testing.T) {
+	restrictions := ScopeRestrictionsFromPolicy(scope.Policy{SubdomainDiscovery: true, AllowPost: true})
+	if restrictions == nil || !restrictions.SubdomainDiscovery || !restrictions.AllowPost || restrictions.PostConsent {
+		t.Fatalf("scope report restrictions = %#v; POST consent must remain a separate per-run value", restrictions)
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, Report{GeneratedAt: testTime(), Scope: AuditScope{Restrictions: restrictions}}); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	var decoded map[string]json.RawMessage
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode canonical report: %v", err)
+	}
+	var scopeData map[string]json.RawMessage
+	if err := json.Unmarshal(decoded["scope"], &scopeData); err != nil {
+		t.Fatalf("decode report scope: %v", err)
+	}
+	var policy map[string]json.RawMessage
+	if err := json.Unmarshal(scopeData["restrictions"], &policy); err != nil {
+		t.Fatalf("decode scope restrictions: %v", err)
+	}
+	for key, want := range map[string]bool{"subdomain_discovery": true, "allow_post": true, "post_consent": false} {
+		var got bool
+		value, exists := policy[key]
+		if exists {
+			err := json.Unmarshal(value, &got)
+			if err != nil {
+				t.Fatalf("decode scope.%s: %v", key, err)
+			}
+		}
+		if !exists || got != want {
+			t.Errorf("scope.%s = %t (present=%t), want %t", key, got, exists, want)
+		}
 	}
 }
 

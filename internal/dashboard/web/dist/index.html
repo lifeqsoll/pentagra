@@ -46,6 +46,10 @@
           <article class="panel">
             <div class="panel-heading"><div><p class="eyebrow">SAVED RESULTS</p><h2>Reports</h2></div></div>
             <p>Saved reports include their observed coverage, tool versions, and limitations. Previews are shown as plain text.</p>
+            <div class="report-compare-controls report-export-controls">
+              <label for="report-variant">Markdown report<select id="report-variant"><option value="both">Client and technical</option><option value="client">Client</option><option value="technical">Technical</option></select></label>
+              <label for="report-language">Report language<select id="report-language"><option value="en">English</option><option value="ru">Russian</option><option value="all">Russian and English</option></select></label>
+            </div>
             <div id="reports-list" class="report-list" aria-live="polite"></div>
           </article>
           <div class="report-side">

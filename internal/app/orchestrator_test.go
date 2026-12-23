@@ -81,6 +81,17 @@ func TestBuildScanReportIncludesAuthorizedScopeRestrictions(t *testing.T) {
 	}
 }
 
+func TestBuildScanReportRecordsCurrentPOSTConsent(t *testing.T) {
+	restrictions := &report.ScopeRestrictions{AllowPost: true}
+	result := buildScanReport("scan-post-consent", "web-application", scanner.Plan{
+		PostConsentGranted: true,
+		ScopeRestrictions:  restrictions,
+	}, map[string]scanner.TaskResult{})
+	if result.Scope.Restrictions == nil || !result.Scope.Restrictions.AllowPost || !result.Scope.Restrictions.PostConsent {
+		t.Fatalf("report did not distinguish scope POST grant from current-run consent: %#v", result.Scope.Restrictions)
+	}
+}
+
 func TestBuildScanReportMergesSemanticDuplicateFindingsAndRelations(t *testing.T) {
 	plan := scanner.Plan{Tasks: []scanner.Task{
 		{ID: "task-a", ModuleID: "http-analysis"},

@@ -112,6 +112,37 @@ func TestBuildPlanPreservesCanonicalEngagementName(t *testing.T) {
 	}
 }
 
+func TestTaskCarriesCurrentPostConsentWithoutSerializingIt(t *testing.T) {
+	authorized := plannerScope()
+	authorized.Policy.AllowPost = true
+	authorized.Policy.AllowedMethods = append(authorized.Policy.AllowedMethods, "POST")
+	task := Task{
+		Target: target.Target{Kind: target.KindDomain, Host: "example.org"}, Port: 443,
+		Action: scope.ActionActive, Category: "http", Method: "POST", Rate: 1, Concurrency: 1,
+		HostsRequested: 1, AuthorizedScope: authorized,
+	}
+	if err := authorizeTask(authorized, task); err == nil || !strings.Contains(err.Error(), "confirmation") {
+		t.Fatalf("POST task without current consent was authorized: %v", err)
+	}
+
+	postConsent := reflect.ValueOf(&task).Elem().FieldByName("PostConsent")
+	if !postConsent.IsValid() || postConsent.Kind() != reflect.Bool || !postConsent.CanSet() {
+		t.Fatal("Task must carry a transient PostConsent bool for the current run")
+	}
+	postConsent.SetBool(true)
+	if err := authorizeTask(authorized, task); err != nil {
+		t.Fatalf("confirmed scoped POST task was denied: %v", err)
+	}
+
+	encoded, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(encoded), "post_consent") || strings.Contains(string(encoded), "PostConsent") {
+		t.Fatalf("per-run POST consent leaked into persisted task data: %s", encoded)
+	}
+}
+
 func TestBuildPlanRejectsTaskExpansionBeyondBound(t *testing.T) {
 	authorized := plannerScope()
 	authorized.Policy.AllowedPorts = []int{1}

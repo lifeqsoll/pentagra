@@ -674,7 +674,9 @@ async function viewReport(item) {
   preview.textContent = "Loading report preview…";
   $("#report-preview-title").textContent = item.title || `Report ${item.scan.id}`;
   try {
-    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?format=markdown`, { credentials: "omit", cache: "no-store" });
+    const options = reportMarkdownOptions();
+    const query = new URLSearchParams({ format: "markdown", variant: options.variant, language: options.language });
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?${query}`, { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report request failed (${response.status})`); }
     const markdown = await response.text();
     if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
@@ -686,11 +688,26 @@ async function viewReport(item) {
   }
 }
 
+function reportMarkdownOptions() {
+  return {
+    variant: $("#report-variant")?.value || "both",
+    language: $("#report-language")?.value || "en",
+  };
+}
+
 async function downloadReport(id, format) {
   try {
-    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`, { credentials: "omit", cache: "no-store" });
+    const query = new URLSearchParams({ format });
+    let fileName = `pentagra-report.${format === "markdown" ? "md" : "json"}`;
+    if (format === "markdown") {
+      const options = reportMarkdownOptions();
+      query.set("variant", options.variant);
+      query.set("language", options.language);
+      fileName = `pentagra-report-${options.variant}-${options.language}.md`;
+    }
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?${query}`, { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report export failed (${response.status})`); }
-    downloadBlob(await response.blob(), `pentagra-report.${format === "markdown" ? "md" : "json"}`);
+    downloadBlob(await response.blob(), fileName);
     toast(`${format === "markdown" ? "Markdown" : "JSON"} report downloaded.`);
   } catch (error) { toast(error.message, true); }
 }

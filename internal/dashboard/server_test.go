@@ -178,6 +178,18 @@ func TestDashboardReportsViewListsViewsExportsAndComparesSavedReports(t *testing
 	if markdown.Code != http.StatusOK || !strings.Contains(markdown.Body.String(), "Current report") || !strings.Contains(markdown.Header().Get("Content-Type"), "text/markdown") || strings.Contains(markdown.Body.String(), "synthetic-report-secret") {
 		t.Fatalf("Markdown report export failed or was unsafe: status=%d type=%q body=%s", markdown.Code, markdown.Header().Get("Content-Type"), markdown.Body.String())
 	}
+	localizedReport := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=markdown&variant=technical&language=ru", dashboardTestHost, origin, nil, cookie, "")
+	if localizedReport.Code != http.StatusOK || !strings.Contains(localizedReport.Body.String(), "# Технический отчёт") || !strings.Contains(localizedReport.Body.String(), "## Выполнение проверок") || !strings.Contains(localizedReport.Body.String(), "неизвестно") {
+		t.Fatalf("localized technical report export failed: status=%d body=%s", localizedReport.Code, localizedReport.Body.String())
+	}
+	invalidReportVariant := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=markdown&variant=internal", dashboardTestHost, origin, nil, cookie, "")
+	if invalidReportVariant.Code != http.StatusBadRequest {
+		t.Fatalf("unsupported report variant returned %d, want 400", invalidReportVariant.Code)
+	}
+	jsonWithVariant := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=json&variant=client", dashboardTestHost, origin, nil, cookie, "")
+	if jsonWithVariant.Code != http.StatusBadRequest {
+		t.Fatalf("JSON report variant returned %d, want 400", jsonWithVariant.Code)
+	}
 	jsonExport := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=json", dashboardTestHost, origin, nil, cookie, "")
 	var exported report.Report
 	if jsonExport.Code != http.StatusOK || json.Unmarshal(jsonExport.Body.Bytes(), &exported) != nil || exported.Title != "Current report" || !strings.Contains(jsonExport.Body.String(), `"title": "Current report"`) || strings.Contains(jsonExport.Body.String(), "synthetic-report-secret") {

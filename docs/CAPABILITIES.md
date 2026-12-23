@@ -2,6 +2,8 @@
 
 Every `penta scan` profile uses the planner and orchestrator, including single-target and local scans. The unified path handles module selection, presets, scheduling, SQLite checkpoints, and resume. Completed task rows and progress summaries are checkpointed as tasks finish. Full graph/report snapshots are coalesced to at most 32 progress checkpoints per run and written again at finalization, keeping large plans from rewriting the whole report after every task. Plans are capped at 25,000 tasks; reduce targets, ports, or modules if a plan exceeds this limit. Scan-wide and per-module rate limits apply to adapter follow-up requests as well as task starts, including separate Nmap address-family runs. Domain-resolution budgets are assigned across the plan and enforced across HTTP methods and redirect hops as well as Nmap address-family runs. All built-in modules marked `implemented` have a planner adapter.
 
+Scope has separate `subdomain_discovery` and `allow_post` permissions, both off when omitted. A wildcard target remains explicit and does not include its apex. POST also needs a fresh `--allow-post` flag per scan/resume invocation; this consent is recorded in the run report and is not carried forward by a saved task. Existing built-in modules do not yet submit POST. `penta auth-profile validate` validates a private actor profile and the presence of its referenced environment variables; it does not log in to a target.
+
 ## Orchestrator adapters
 
 These modules currently have adapters registered in the planner/orchestrator:
@@ -13,7 +15,7 @@ These modules currently have adapters registered in the planner/orchestrator:
 | `dns-zone-transfer` | Opt-in only. Sends one TCP AXFR request per explicitly selected nameserver task after separately authorizing the nameserver, zone, and resolved IP. Stops at 512 records or 1 MiB and retains aggregate counts, not zone contents. |
 | `email-dns-audit` | Built-in MX, SPF, and DMARC metadata checks; optionally queries only DKIM selectors supplied with `--dkim-selector`. Selector guessing is not performed, and DKIM `p=` key material is omitted. |
 | `mail-starttls-audit` | SMTP checks follow MX records (or implicit-MX fallback when no MX exists); IMAP/POP3 use the explicitly supplied host. Each MX name and resolved address is scope-checked before a paced, unauthenticated metadata probe. |
-| `passive-subdomain-discovery` | Passive subdomain collection through `subfinder`. |
+| `passive-subdomain-discovery` | Passive subdomain collection through `subfinder`, only when scope explicitly enables `policy.subdomain_discovery`; discovered names remain subject to exact/wildcard target scope, exclusions, and `max_hosts` before any active follow-up. |
 | `tls-audit` | A verified TLS baseline, per-version TLS 1.0–1.3 probes, and five selected TLS 1.2 cipher probes. Each connection is reauthorized and paced. Evidence includes peer certificate count, verified chain count, validity dates, SANs, and validation-error category. |
 | `http-analysis` | Scoped HTTP metadata through `httpx`, including fixed-path HEAD checks, an OPTIONS CORS preflight when permitted, and scope-authorized diagnostic GET metadata. Only HTTP redirect status codes are followed, manually, for at most five hops; every host and resolved address is reauthorized and counted against the task's assigned resolved-host budget, loop destinations are not repeated, response bodies are omitted, and GET reads are capped at 4 KiB. |
 | `web-template-audit` | Workspace-pinned Nuclei templates using the configured read-only request set. |

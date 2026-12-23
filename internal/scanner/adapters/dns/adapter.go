@@ -267,6 +267,9 @@ func NormalizeSubdomains(task scanner.Task, records []Subdomain) scanner.ModuleR
 			omittedByHostLimit++
 			continue
 		}
+		// The root discovery task was authorized before Subfinder ran. A result
+		// is checked as an in-scope passive observation, so a wildcard target
+		// grant can admit the child without letting it start another discovery.
 		if err := task.AuthorizedScope.Authorize(scope.Request{Host: host, Action: scope.ActionPassive, Category: task.Category, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: requested, At: time.Now()}); err != nil {
 			continue
 		}
@@ -301,7 +304,7 @@ func mergeProcessOutcome(result scanner.ModuleResult, status report.ExecutionSta
 }
 
 func authorizePassiveDNS(task scanner.Task, host string) error {
-	return task.AuthorizedScope.Authorize(scope.Request{Host: host, Action: scope.ActionPassive, Category: task.Category, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()})
+	return task.AuthorizedScope.Authorize(scope.Request{Host: host, Action: scope.ActionPassive, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()})
 }
 
 func jsonValues(raw json.RawMessage) []string {
