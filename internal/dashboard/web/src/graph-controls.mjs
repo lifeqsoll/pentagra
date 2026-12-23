@@ -4,6 +4,42 @@ export function resetGraphView(renderer) {
   return true;
 }
 
+export function graphPresentation(view) {
+  if (view === "graph") return "interactive";
+  if (view === "infrastructure") return "summary";
+  return "none";
+}
+
+export function graphStatusMessage(view, phase, reason = "") {
+  if (view === "infrastructure") {
+    if (phase === "loading") return "Loading infrastructure map…";
+    if (phase === "failed") return `Infrastructure data could not be loaded: ${reason}`;
+  }
+  if (view === "graph") {
+    if (phase === "loading") return "Loading graph data…";
+    if (phase === "failed") return `Graph data could not be loaded: ${reason}`;
+  }
+  return "";
+}
+
+export function summarizeInfrastructure(nodes, edges, truncated = false) {
+  const groupCounts = new Map();
+  const entities = Array.isArray(nodes) ? nodes : [];
+  const relationships = Array.isArray(edges) ? edges : [];
+  for (const node of entities) {
+    const type = String(node?.type || "unknown");
+    groupCounts.set(type, (groupCounts.get(type) || 0) + 1);
+  }
+  return {
+    entityCount: entities.length,
+    relationshipCount: relationships.length,
+    truncated: Boolean(truncated),
+    groups: [...groupCounts]
+      .map(([type, count]) => ({ type, count }))
+      .sort((left, right) => left.type.localeCompare(right.type)),
+  };
+}
+
 export function minimapPoints(nodes, positions) {
   const typeByID = new Map(nodes.map((node) => [node.id, node.type]));
   const points = [];

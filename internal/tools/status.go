@@ -238,6 +238,9 @@ func (manager *Manager) findExecutable(tool Tool, platform Platform, lookup func
 			if !info.Mode().IsRegular() {
 				return "", true, "managed binary path is not a regular file"
 			}
+			if info.Mode().Perm()&0o022 != 0 {
+				return "", true, "managed binary is writable by group or others"
+			}
 			return candidate, true, ""
 		}
 		if !errors.Is(err, os.ErrNotExist) {

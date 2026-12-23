@@ -11,11 +11,10 @@ import (
 )
 
 var requiredSections = []string{
-	"Executive Summary", "Audit Scope", "Methodology", "Infrastructure Overview", "Asset Inventory",
-	"Network Findings", "Web Findings", "API Findings", "Proxy / VPN Findings", "Database Findings",
-	"PostgreSQL Findings", "Identity Findings", "Configuration Findings", "Vulnerability Assessment",
-	"Risk Classification", "Evidence", "Recommendations", "Remediation Roadmap", "Retest Results",
-	"Tool Versions", "Module Execution", "Relationships", "Appendix",
+	"Executive Summary", "Engagement Information", "Scope and Restrictions", "Methodology",
+	"Execution Overview", "Coverage and Limitations", "Asset Inventory", "Findings Summary",
+	"Detailed Findings", "Evidence References", "Remediation Recommendations", "Tool Versions",
+	"Execution Errors", "Conclusion",
 }
 
 func WriteMarkdown(w io.Writer, report Report) error {
@@ -42,61 +41,38 @@ func WriteMarkdown(w io.Writer, report Report) error {
 		switch section {
 		case "Executive Summary":
 			writeTextOrEmpty(&out, safe.Summary, "No executive summary supplied.")
-		case "Audit Scope":
+		case "Engagement Information":
+			writeEngagementInformation(&out, safe)
+		case "Scope and Restrictions":
 			writeScope(&out, safe.Scope)
 		case "Methodology":
 			writeListOrEmpty(&out, safe.Methodology, "No methodology recorded.")
-		case "Infrastructure Overview":
-			fmt.Fprintf(&out, "Assets recorded: %d\n\n", len(safe.Assets))
+		case "Execution Overview":
+			writeExecutionOverview(&out, safe)
+		case "Coverage and Limitations":
+			writeCoverageAndLimitations(&out, safe)
 		case "Asset Inventory":
+			fmt.Fprintf(&out, "Assets recorded: %d\n\n", len(safe.Assets))
 			writeAssets(&out, safe.Assets)
-		case "Network Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "network", "dns"))
-		case "Web Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "web", "http", "tls"))
-		case "API Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "api"))
-		case "Proxy / VPN Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "proxy", "vpn", "proxy-vpn"))
-		case "Database Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "database", "databases", "postgresql"))
-		case "PostgreSQL Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "postgresql"))
-		case "Identity Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "identity"))
-		case "Configuration Findings":
-			writeFindings(&out, findingsFor(safe.Findings, "configuration", "config"))
-		case "Vulnerability Assessment":
-			writeFindings(&out, safe.Findings)
-		case "Risk Classification":
+		case "Findings Summary":
 			writeRiskCounts(&out, safe.Findings)
-		case "Evidence":
+		case "Detailed Findings":
+			writeFindings(&out, safe.Findings, len(safe.Limitations) > 0)
+		case "Evidence References":
 			writeEvidence(&out, safe.Evidence)
-		case "Recommendations":
+			writeRelations(&out, safe.Relations)
+		case "Remediation Recommendations":
 			writeListOrEmpty(&out, safe.Recommendations, "No recommendations recorded.")
-		case "Remediation Roadmap":
+			out.WriteString("Remediation Roadmap:\n")
 			writeRoadmap(&out, safe.RemediationRoadmap)
-		case "Retest Results":
+			out.WriteString("Retest Results:\n")
 			writeRetest(&out, safe.RetestResults)
 		case "Tool Versions":
-			writeToolVersions(&out, safe.ToolVersions, safe.Tools, safe.Reproducibility)
-		case "Module Execution":
-			if safe.ExecutionStatus != "" {
-				fmt.Fprintf(&out, "Execution outcome: **%s**\n\n", escapeMarkdown(string(safe.ExecutionStatus)))
-			}
-			writeModuleExecutions(&out, safe.ModuleExecutions)
-			out.WriteString("Limitations:\n")
-			writeList(&out, safe.Limitations)
-			out.WriteString("\n")
-		case "Relationships":
-			writeRelations(&out, safe.Relations)
-		case "Appendix":
-			writeListOrEmpty(&out, safe.Appendix, "No appendix items recorded.")
-			if len(safe.Warnings) > 0 {
-				out.WriteString("\nWarnings:\n")
-				writeList(&out, safe.Warnings)
-				out.WriteString("\n")
-			}
+			writeToolVersions(&out, safe.ToolVersions, safe.Tools)
+		case "Execution Errors":
+			writeExecutionErrors(&out, safe)
+		case "Conclusion":
+			writeConclusion(&out, safe)
 		}
 	}
 	if _, err := io.WriteString(w, out.String()); err != nil {
@@ -105,10 +81,159 @@ func WriteMarkdown(w io.Writer, report Report) error {
 	return nil
 }
 
-func writeScope(out *strings.Builder, scope AuditScope) {
-	if scope.Engagement != "" {
-		fmt.Fprintf(out, "Engagement: %s\n\n", escapeMarkdown(scope.Engagement))
+func writeEngagementInformation(out *strings.Builder, report Report) {
+	writeMetadataValue(out, "Engagement", report.Scope.Engagement)
+	writeMetadataValue(out, "Report ID", report.ID)
+	writeMetadataValue(out, "Engagement ID", report.Reproducibility.EngagementID)
+	if report.Reproducibility.AttemptNumber > 0 {
+		writeMetadataValue(out, "Execution attempt", fmt.Sprint(report.Reproducibility.AttemptNumber))
 	}
+	writeMetadataValue(out, "Scope reference", report.Reproducibility.ScopeReference)
+	writeMetadataValue(out, "Profile reference", report.Reproducibility.ProfileReference)
+	writeMetadataValue(out, "Configuration digest", report.Reproducibility.ConfigurationDigest)
+	moduleIDs := make([]string, 0, len(report.Reproducibility.ModuleVersions))
+	for id := range report.Reproducibility.ModuleVersions {
+		moduleIDs = append(moduleIDs, id)
+	}
+	sort.Strings(moduleIDs)
+	for _, id := range moduleIDs {
+		fmt.Fprintf(out, "- Module %s version: %s\n", escapeMarkdown(id), escapeMarkdown(report.Reproducibility.ModuleVersions[id]))
+	}
+	out.WriteString("\n")
+}
+
+func writeExecutionOverview(out *strings.Builder, report Report) {
+	status := string(report.ExecutionStatus)
+	if status == "" {
+		status = "unknown"
+	}
+	fmt.Fprintf(out, "Execution outcome: **%s**\n\n", escapeMarkdown(status))
+	if report.Reproducibility.ExecutionStartedAt != nil {
+		fmt.Fprintf(out, "Started: %s\n\n", escapeMarkdown(formatOptionalTime(report.Reproducibility.ExecutionStartedAt)))
+	}
+	if report.Reproducibility.ExecutionCompletedAt != nil {
+		fmt.Fprintf(out, "Finished: %s\n\n", escapeMarkdown(formatOptionalTime(report.Reproducibility.ExecutionCompletedAt)))
+	}
+	if start, finish := report.Reproducibility.ExecutionStartedAt, report.Reproducibility.ExecutionCompletedAt; start != nil && finish != nil {
+		fmt.Fprintf(out, "Elapsed: %s\n\n", escapeMarkdown(finish.Sub(*start).String()))
+	}
+	writeModuleExecutions(out, report.ModuleExecutions)
+}
+
+func writeCoverageAndLimitations(out *strings.Builder, report Report) {
+	summary := report.Coverage
+	if summary == nil {
+		summary = AggregateCoverage(report.ModuleExecutions)
+	}
+	if summary == nil {
+		out.WriteString("Overall check coverage: unknown.\n\n")
+	} else {
+		fmt.Fprintf(out, "Overall check coverage: **%s** — %d/%d required checks completed; %d failed, %d timed out, %d cancelled, %d skipped, %d not supported, %d pending; %d evidence records referenced.\n\n",
+			escapeMarkdown(string(summary.State)), summary.CompletedRequiredChecks, summary.RequiredChecks,
+			summary.FailedChecks, summary.TimedOutChecks, summary.CancelledChecks, summary.SkippedChecks,
+			summary.NotSupportedChecks, summary.PendingChecks, summary.EvidenceCount)
+	}
+	writeCheckCoverage(out, report.ModuleExecutions)
+	out.WriteString("Limitations:\n")
+	writeListOrEmpty(out, report.Limitations, "No additional limitations recorded.")
+}
+
+func writeExecutionErrors(out *strings.Builder, report Report) {
+	found := false
+	if len(report.Warnings) > 0 {
+		out.WriteString("Warnings:\n")
+		writeList(out, report.Warnings)
+		out.WriteString("\n")
+		found = true
+	}
+	for _, execution := range report.ModuleExecutions {
+		if execution.Status != ExecutionCompleted || execution.Failure != nil || strings.TrimSpace(execution.Reason) != "" {
+			message := strings.TrimSpace(execution.Reason)
+			if execution.Failure != nil {
+				failure := fmt.Sprintf("%s (%s): %s; retryable=%t", execution.Failure.Code, execution.Failure.Component, execution.Failure.Message, execution.Failure.Retryable)
+				if message != "" {
+					message += " [" + failure + "]"
+				} else {
+					message = failure
+				}
+			}
+			if message == "" {
+				message = "No error detail recorded."
+			}
+			fmt.Fprintf(out, "- Module %s — %s: %s\n", escapeMarkdown(execution.ModuleID), escapeMarkdown(string(execution.Status)), escapeMarkdown(message))
+			found = true
+		}
+		for _, process := range execution.Processes {
+			if process.Status == ExecutionCompleted && !process.TimedOut && !process.Cancelled && !process.OutputTruncated && process.ParsingStatus != "failed" {
+				continue
+			}
+			message := process.TerminationReason
+			if process.TimedOut {
+				message = appendStatusDetail(message, "timeout")
+			}
+			if process.Cancelled {
+				message = appendStatusDetail(message, "cancelled")
+			}
+			if process.OutputTruncated {
+				message = appendStatusDetail(message, "output truncated")
+			}
+			if process.ParsingStatus != "" && process.ParsingStatus != "complete" {
+				message = appendStatusDetail(message, "parse "+process.ParsingStatus)
+			}
+			if message == "" {
+				message = "No process error detail recorded."
+			}
+			fmt.Fprintf(out, "- Process %s — %s: %s\n", escapeMarkdown(process.ToolID), escapeMarkdown(string(process.Status)), escapeMarkdown(message))
+			found = true
+		}
+		for _, check := range execution.Checks {
+			if check.Status == CheckCompleted {
+				continue
+			}
+			message := strings.TrimSpace(check.ErrorMessage)
+			if message == "" {
+				message = strings.TrimSpace(check.SkipReason)
+			}
+			if check.ErrorCode != "" {
+				message = appendStatusDetail(message, string(check.ErrorCode))
+			}
+			if message == "" {
+				message = "No check error or skip detail recorded."
+			}
+			fmt.Fprintf(out, "- Check %s (%s) — %s: %s\n", escapeMarkdown(check.Name), escapeMarkdown(check.ID), escapeMarkdown(string(check.Status)), escapeMarkdown(message))
+			found = true
+		}
+	}
+	if !found {
+		out.WriteString("No execution errors recorded.\n\n")
+		return
+	}
+	out.WriteString("\n")
+}
+
+func writeConclusion(out *strings.Builder, report Report) {
+	status := string(report.ExecutionStatus)
+	if status == "" {
+		status = "unknown"
+	}
+	coverage := CoverageUnknown
+	if report.Coverage != nil {
+		coverage = report.Coverage.State
+	}
+	fmt.Fprintf(out, "Execution outcome: **%s**; coverage: **%s**.\n\n", escapeMarkdown(status), escapeMarkdown(string(coverage)))
+	fmt.Fprintf(out, "Recorded counts — assets: %d; findings: %d; evidence records: %d.\n\n", len(report.Assets), len(report.Findings), len(report.Evidence))
+	out.WriteString("Absence of findings does not prove that the assessed environment is secure.\n\n")
+	writeListOrEmpty(out, report.Appendix, "No additional report notes.")
+}
+
+func appendStatusDetail(message, detail string) string {
+	if strings.TrimSpace(message) == "" {
+		return detail
+	}
+	return message + "; " + detail
+}
+
+func writeScope(out *strings.Builder, scope AuditScope) {
 	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil {
 		out.WriteString("No scope details recorded.\n\n")
 		return
@@ -183,23 +308,55 @@ func writeAssets(out *strings.Builder, assets []Asset) {
 	out.WriteString("\n")
 }
 
-func writeFindings(out *strings.Builder, findings []Finding) {
+func writeFindings(out *strings.Builder, findings []Finding, hasAssessmentLimitations bool) {
 	if len(findings) == 0 {
 		out.WriteString("No findings recorded.\n\n")
 		return
 	}
-	out.WriteString("| ID | Title | Severity | Classification | Affected asset | Lifecycle |\n|---|---|---|---|---|---|\n")
+	out.WriteString("| ID | Title | Category | Severity | Classification | Affected asset | Lifecycle |\n|---|---|---|---|---|---|---|\n")
 	for _, finding := range findings {
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(finding.Severity), escapeMarkdown(string(finding.Classification)), escapeMarkdown(finding.Asset), escapeMarkdown(finding.Status))
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(finding.Category), escapeMarkdown(finding.Severity), escapeMarkdown(string(finding.Classification)), escapeMarkdown(finding.Asset), escapeMarkdown(finding.Status))
 	}
 	out.WriteString("\n")
 	for _, finding := range findings {
 		fmt.Fprintf(out, "### %s\n\n", escapeMarkdown(finding.Title))
+		category := finding.Category
+		if category == "" {
+			category = "unknown"
+		}
+		fmt.Fprintf(out, "Category: %s\n\n", escapeMarkdown(category))
 		if finding.Description != "" {
 			fmt.Fprintf(out, "%s\n\n", escapeMarkdown(finding.Description))
 		}
 		if finding.Rationale != "" {
-			fmt.Fprintf(out, "Why it matters: %s\n\n", escapeMarkdown(finding.Rationale))
+			fmt.Fprintf(out, "Severity rationale: %s\n\n", escapeMarkdown(finding.Rationale))
+		} else {
+			out.WriteString("Severity rationale: not recorded.\n\n")
+		}
+		location := make([]string, 0, 2)
+		if finding.Asset != "" {
+			location = append(location, "asset="+finding.Asset)
+		}
+		if finding.Service != "" {
+			location = append(location, "service="+finding.Service)
+		}
+		if len(location) == 0 {
+			out.WriteString("Affected location: unknown\n\n")
+		} else {
+			fmt.Fprintf(out, "Affected location: %s\n\n", escapeMarkdown(strings.Join(location, ", ")))
+		}
+		if finding.CVE != "" || finding.CWE != "" || finding.CVSS != nil {
+			parts := make([]string, 0, 3)
+			if finding.CVE != "" {
+				parts = append(parts, "CVE="+finding.CVE)
+			}
+			if finding.CWE != "" {
+				parts = append(parts, "CWE="+finding.CWE)
+			}
+			if finding.CVSS != nil {
+				parts = append(parts, fmt.Sprintf("CVSS=%.1f", *finding.CVSS))
+			}
+			fmt.Fprintf(out, "Validated identifiers and score: %s\n\n", escapeMarkdown(strings.Join(parts, ", ")))
 		}
 		if finding.SourceTool != "" {
 			fmt.Fprintf(out, "Source: %s\n\n", escapeMarkdown(finding.SourceTool))
@@ -231,6 +388,11 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 		}
 		if finding.Remediation != "" {
 			fmt.Fprintf(out, "Remediation: %s\n\n", escapeMarkdown(finding.Remediation))
+		} else {
+			out.WriteString("Remediation: not recorded.\n\n")
+		}
+		if hasAssessmentLimitations {
+			out.WriteString("Assessment limitations: see Coverage and Limitations.\n\n")
 		}
 	}
 }
@@ -238,14 +400,6 @@ func writeFindings(out *strings.Builder, findings []Finding) {
 func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 	if len(executions) == 0 {
 		out.WriteString("No module execution statuses recorded.\n\n")
-	}
-	if summary := AggregateCoverage(executions); summary != nil {
-		fmt.Fprintf(out, "Overall check coverage: **%s** — %d/%d required checks completed; %d failed, %d timed out, %d cancelled, %d skipped, %d not supported, %d pending; %d evidence records referenced.\n\n",
-			escapeMarkdown(string(summary.State)), summary.CompletedRequiredChecks, summary.RequiredChecks,
-			summary.FailedChecks, summary.TimedOutChecks, summary.CancelledChecks, summary.SkippedChecks,
-			summary.NotSupportedChecks, summary.PendingChecks, summary.EvidenceCount)
-	}
-	if len(executions) == 0 {
 		return
 	}
 	out.WriteString("| Module | Tool | Status | Exit | Duration | Processing phases | External processes | Reason |\n|---|---|---|---:|---:|---|---|---|\n")
@@ -268,14 +422,16 @@ func writeModuleExecutions(out *strings.Builder, executions []ModuleExecution) {
 			escapeMarkdown(exitCode), execution.DurationMS, escapeMarkdown(modulePhaseDurationsText(execution)), escapeMarkdown(processExecutionsText(execution.Processes)), escapeMarkdown(reason))
 	}
 	out.WriteString("\n")
+}
+
+func writeCheckCoverage(out *strings.Builder, executions []ModuleExecution) {
 	for _, execution := range executions {
 		if len(execution.Checks) == 0 {
 			continue
 		}
-		if execution.Coverage != nil {
-			fmt.Fprintf(out, "### %s checks — %s, %d/%d required completed\n\n",
-				escapeMarkdown(execution.ModuleID), escapeMarkdown(string(execution.Coverage.State)), execution.Coverage.CompletedRequiredChecks, execution.Coverage.RequiredChecks)
-		}
+		summary := SummarizeCoverage(execution.Checks)
+		fmt.Fprintf(out, "### %s checks — %s, %d/%d required completed\n\n",
+			escapeMarkdown(execution.ModuleID), escapeMarkdown(string(summary.State)), summary.CompletedRequiredChecks, summary.RequiredChecks)
 		out.WriteString("| Check | Status | Required | Evidence | Error / skip reason |\n|---|---|---:|---|---|\n")
 		for _, check := range execution.Checks {
 			reason := strings.TrimSpace(check.ErrorMessage)
@@ -406,20 +562,6 @@ func uniqueStrings(values []string) []string {
 	return result
 }
 
-func findingsFor(findings []Finding, categories ...string) []Finding {
-	wanted := make(map[string]struct{}, len(categories))
-	for _, category := range categories {
-		wanted[strings.ToLower(category)] = struct{}{}
-	}
-	var selected []Finding
-	for _, finding := range findings {
-		if _, ok := wanted[strings.ToLower(finding.Category)]; ok {
-			selected = append(selected, finding)
-		}
-	}
-	return selected
-}
-
 func writeRiskCounts(out *strings.Builder, findings []Finding) {
 	if len(findings) == 0 {
 		out.WriteString("No findings to classify.\n\n")
@@ -530,7 +672,7 @@ func writeRetest(out *strings.Builder, results []RetestResult) {
 	out.WriteString("\n")
 }
 
-func writeToolVersions(out *strings.Builder, versions map[string]string, tools []ToolSnapshot, reproducibility Reproducibility) {
+func writeToolVersions(out *strings.Builder, versions map[string]string, tools []ToolSnapshot) {
 	if len(versions) == 0 {
 		out.WriteString("No tool versions recorded.\n\n")
 	} else {
@@ -552,27 +694,6 @@ func writeToolVersions(out *strings.Builder, versions map[string]string, tools [
 				fmt.Fprintf(out, "; detection issue: %s", escapeMarkdown(tool.DetectionError))
 			}
 			out.WriteString("\n")
-		}
-		out.WriteString("\n")
-	}
-	if reproducibility.EngagementID != "" || reproducibility.AttemptNumber > 0 || reproducibility.ScopeReference != "" || reproducibility.ProfileReference != "" || reproducibility.ConfigurationDigest != "" || len(reproducibility.ModuleVersions) > 0 || reproducibility.ExecutionStartedAt != nil || reproducibility.ExecutionCompletedAt != nil {
-		out.WriteString("Reproducibility metadata:\n")
-		writeMetadataValue(out, "Engagement ID", reproducibility.EngagementID)
-		if reproducibility.AttemptNumber > 0 {
-			writeMetadataValue(out, "Execution attempt", fmt.Sprint(reproducibility.AttemptNumber))
-		}
-		writeMetadataValue(out, "Scope reference", reproducibility.ScopeReference)
-		writeMetadataValue(out, "Profile reference", reproducibility.ProfileReference)
-		writeMetadataValue(out, "Configuration digest", reproducibility.ConfigurationDigest)
-		writeMetadataValue(out, "Execution started", formatOptionalTime(reproducibility.ExecutionStartedAt))
-		writeMetadataValue(out, "Execution completed", formatOptionalTime(reproducibility.ExecutionCompletedAt))
-		moduleIDs := make([]string, 0, len(reproducibility.ModuleVersions))
-		for id := range reproducibility.ModuleVersions {
-			moduleIDs = append(moduleIDs, id)
-		}
-		sort.Strings(moduleIDs)
-		for _, id := range moduleIDs {
-			fmt.Fprintf(out, "- Module %s: %s\n", escapeMarkdown(id), escapeMarkdown(reproducibility.ModuleVersions[id]))
 		}
 		out.WriteString("\n")
 	}

@@ -178,6 +178,7 @@ func TestModulesListSeparatesCatalogAdapterAndToolReadiness(t *testing.T) {
 }
 
 func TestDoctorReportsCoreStatus(t *testing.T) {
+	t.Setenv("PENTA_ROOT", t.TempDir())
 	output, err := runCommand(t, "doctor")
 	if err != nil {
 		t.Fatalf("doctor: %v", err)
@@ -367,6 +368,22 @@ func TestConfigCommandShowsDefaults(t *testing.T) {
 	}
 	if !strings.Contains(output, "language: ru") || !strings.Contains(output, "bind: 127.0.0.1") || !strings.Contains(output, "timeout: 10s") {
 		t.Fatalf("config output does not show safe defaults: %q", output)
+	}
+}
+
+func TestConfigShowRedactsCredentialShapedManagedDirectory(t *testing.T) {
+	const secret = "fixture-config-path-secret"
+	configPath := filepath.Join(t.TempDir(), "config.yaml")
+	contents := "tools:\n  managed_directory: /tmp/token=" + secret + "\n"
+	if err := os.WriteFile(configPath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "config", "show", "--file", configPath)
+	if err != nil {
+		t.Fatalf("config show: %v; output=%s", err, output)
+	}
+	if strings.Contains(output, secret) || !strings.Contains(output, "[REDACTED]") {
+		t.Fatalf("config show did not redact credential-shaped configured path: %s", output)
 	}
 }
 

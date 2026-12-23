@@ -1,6 +1,55 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { filteredGraphNodePage, minimapPoints, resetGraphView } from "../src/graph-controls.mjs";
+import { filteredGraphNodePage, graphPresentation, graphStatusMessage, minimapPoints, resetGraphView, summarizeInfrastructure } from "../src/graph-controls.mjs";
+
+test("infrastructure map uses a summary instead of rendering Sigma in a hidden graph canvas", () => {
+  assert.equal(graphPresentation("infrastructure"), "summary");
+  assert.equal(graphPresentation("graph"), "interactive");
+  assert.equal(graphPresentation("overview"), "none");
+});
+
+test("infrastructure summary groups saved entities and keeps relationship counts", () => {
+  assert.deepEqual(summarizeInfrastructure(
+    [
+      { id: "host-1", type: "host" },
+      { id: "service-1", type: "service" },
+      { id: "host-2", type: "host" },
+    ],
+    [{ id: "edge-1" }, { id: "edge-2" }],
+  ), {
+    entityCount: 3,
+    relationshipCount: 2,
+    truncated: false,
+    groups: [{ type: "host", count: 2 }, { type: "service", count: 1 }],
+  });
+});
+
+test("empty infrastructure summary reports no synthetic entities or relationships", () => {
+  assert.deepEqual(summarizeInfrastructure([], []), {
+    entityCount: 0,
+    relationshipCount: 0,
+    truncated: false,
+    groups: [],
+  });
+});
+
+test("infrastructure summary identifies a capped graph response as incomplete", () => {
+  assert.deepEqual(summarizeInfrastructure(
+    [{ id: "host-1", type: "host" }],
+    [],
+    true,
+  ), {
+    entityCount: 1,
+    relationshipCount: 0,
+    groups: [{ type: "host", count: 1 }],
+    truncated: true,
+  });
+});
+
+test("infrastructure map exposes loading and failure text in its visible panel", () => {
+  assert.equal(graphStatusMessage("infrastructure", "loading"), "Loading infrastructure map…");
+  assert.equal(graphStatusMessage("infrastructure", "failed", "local fixture unavailable"), "Infrastructure data could not be loaded: local fixture unavailable");
+});
 
 test("fit graph resets the Sigma camera smoothly", () => {
   let options;

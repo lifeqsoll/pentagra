@@ -146,6 +146,108 @@ func TestToolStatusFindsManagedBinary(t *testing.T) {
 	}
 }
 
+func TestToolStatusRejectsGroupWritableManagedDirectoryBeforeExecution(t *testing.T) {
+	root := t.TempDir()
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedDir, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(managedDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("fixture binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{output: []byte("Sample Tool v1.2.3\n")}
+	manager := statusManager(t, managedDir, runner, nil)
+	manager.Root = root
+	_, err = manager.Status(context.Background())
+	if len(runner.calls) != 0 {
+		t.Fatalf("status executed a binary from a group-writable directory: %#v", runner.calls)
+	}
+	if err == nil {
+		t.Fatal("status accepted a managed directory writable by another user")
+	}
+}
+
+func TestToolStatusRejectsWritableWorkspaceParentBeforeExecution(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "shared")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if parentInfo.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	root := filepath.Join(parent, "workspace")
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(managedDir, "sample"), []byte("fixture binary"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{output: []byte("Sample Tool v1.2.3\n")}
+	manager := statusManager(t, managedDir, runner, nil)
+	manager.Root = root
+	_, err = manager.Status(context.Background())
+	if len(runner.calls) != 0 {
+		t.Fatalf("status executed a binary under a workspace with a group-writable parent: %#v", runner.calls)
+	}
+	if err == nil {
+		t.Fatal("status accepted a workspace whose parent can replace its root directory")
+	}
+}
+
+func TestToolStatusRejectsGroupWritableManagedBinaryBeforeExecution(t *testing.T) {
+	root := t.TempDir()
+	managedDir := filepath.Join(root, ".local", "tools")
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managedPath := filepath.Join(managedDir, "sample")
+	if err := os.WriteFile(managedPath, []byte("fixture binary"), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedPath, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(managedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	runner := &fakeRunner{output: []byte("Sample Tool v1.2.3\n")}
+	manager := statusManager(t, managedDir, runner, nil)
+	manager.Root = root
+	statuses, err := manager.Status(context.Background())
+	if err != nil {
+		t.Fatalf("Status(): %v", err)
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("status executed a group-writable managed binary: %#v", runner.calls)
+	}
+	if len(statuses) != 1 || statuses[0].Status != StatusIncompatible {
+		t.Fatalf("status = %#v, want an incompatible status for the unsafe managed binary", statuses)
+	}
+}
+
 func TestToolStatusFindsSystemBinary(t *testing.T) {
 	systemPath := filepath.Join(t.TempDir(), "sample")
 	if err := os.WriteFile(systemPath, []byte("system binary placeholder"), 0o700); err != nil {

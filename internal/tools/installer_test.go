@@ -259,6 +259,64 @@ func TestInstallReportsAlreadyPresentPinnedBinary(t *testing.T) {
 	}
 }
 
+func TestInstallRejectsGroupWritableExistingManagedBinaryBeforeExecution(t *testing.T) {
+	runner := &installRunner{toolOutput: []byte("Sample Tool v1.2.3"), goVersion: "go version go1.27.1 linux/amd64"}
+	manager, _, managedDir := installerManager(t, runner)
+	if err := os.MkdirAll(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	managedPath := filepath.Join(managedDir, "sample")
+	if err := os.WriteFile(managedPath, []byte("fixture binary"), 0o770); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(managedPath, 0o770); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(managedPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm()&0o020 == 0 {
+		t.Skip("filesystem does not preserve group-write mode")
+	}
+	_, err = manager.Install(context.Background(), "sample-tool")
+	if len(runner.calls) != 0 {
+		t.Fatalf("installer executed an existing group-writable binary: %#v", runner.calls)
+	}
+	if err == nil {
+		t.Fatal("installer accepted an existing managed binary writable by another user")
+	}
+}
+
+func TestWorkspacePathsAllowStickyWritableParent(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "sticky")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o1777); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSticky == 0 {
+		t.Skip("filesystem does not preserve the sticky bit")
+	}
+	root := filepath.Join(parent, "workspace")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{Root: root, ManagedDir: filepath.Join(root, ".local", "tools")}
+	if _, _, err := manager.workspacePaths(); err != nil {
+		t.Fatalf("workspacePaths() rejected a root beneath a sticky parent: %v", err)
+	}
+}
+
 func withinRoot(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))

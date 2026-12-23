@@ -235,14 +235,19 @@ func TestCompareReportsComparesToolAndModuleVersionSnapshots(t *testing.T) {
 func TestScanComparisonJSONGolden(t *testing.T) {
 	comparison := ScanComparison{
 		SchemaVersion: 2, BaseScanID: "base", CurrentScanID: "current",
-		Added: []ComparisonChange{}, Removed: []ComparisonChange{}, Changed: []ComparisonChange{},
-		Unchanged: []ComparisonChange{}, NotObserved: []ComparisonChange{}, Indeterminate: []ComparisonChange{},
+		Added:         []ComparisonChange{{EntityType: "asset", ID: "asset-added", Name: "new host", EvidenceAdded: []string{"ev-new"}}},
+		Removed:       []ComparisonChange{{EntityType: "asset", ID: "asset-removed", Name: "old host", EvidenceRemoved: []string{"ev-old"}}},
+		Changed:       []ComparisonChange{{EntityType: "finding", ID: "finding-changed", Name: "TLS policy", EvidenceAdded: []string{"ev-current"}, EvidenceRemoved: []string{"ev-base"}, Before: json.RawMessage(`{"severity":"low"}`), After: json.RawMessage(`{"severity":"high"}`)}},
+		Unchanged:     []ComparisonChange{{EntityType: "relation", ID: "relation-1", Name: "host runs service"}},
+		NotObserved:   []ComparisonChange{{EntityType: "finding", ID: "finding-not-observed", Name: "partial result"}},
+		Indeterminate: []ComparisonChange{{EntityType: "service", ID: "service-1", Name: "scope changed"}},
+		Warnings:      []string{"Scope differs; current coverage is partial"},
 	}
 	encoded, err := json.Marshal(comparison)
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"schema_version":2,"base_scan_id":"base","current_scan_id":"current","added":[],"removed":[],"changed":[],"unchanged":[],"not_observed":[],"indeterminate":[]}`
+	want := `{"schema_version":2,"base_scan_id":"base","current_scan_id":"current","added":[{"entity_type":"asset","id":"asset-added","name":"new host","evidence_added":["ev-new"]}],"removed":[{"entity_type":"asset","id":"asset-removed","name":"old host","evidence_removed":["ev-old"]}],"changed":[{"entity_type":"finding","id":"finding-changed","name":"TLS policy","evidence_added":["ev-current"],"evidence_removed":["ev-base"],"before":{"severity":"low"},"after":{"severity":"high"}}],"unchanged":[{"entity_type":"relation","id":"relation-1","name":"host runs service"}],"not_observed":[{"entity_type":"finding","id":"finding-not-observed","name":"partial result"}],"indeterminate":[{"entity_type":"service","id":"service-1","name":"scope changed"}],"warnings":["Scope differs; current coverage is partial"]}`
 	if string(encoded) != want {
 		t.Fatalf("comparison JSON changed:\n got %s\nwant %s", encoded, want)
 	}
@@ -251,9 +256,13 @@ func TestScanComparisonJSONGolden(t *testing.T) {
 func TestComparisonMarkdownGolden(t *testing.T) {
 	comparison := ScanComparison{
 		SchemaVersion: 2, BaseScanID: "base", CurrentScanID: "current",
-		Added: []ComparisonChange{}, Removed: []ComparisonChange{}, Changed: []ComparisonChange{}, Unchanged: []ComparisonChange{},
-		NotObserved:   []ComparisonChange{{EntityType: "finding", ID: "finding-1", Name: "Observed condition", EvidenceRemoved: []string{"ev-1"}}},
-		Indeterminate: []ComparisonChange{}, Warnings: []string{"Coverage is partial"},
+		Added:         []ComparisonChange{{EntityType: "asset", ID: "asset-added", Name: "new host", EvidenceAdded: []string{"ev-new"}}},
+		Removed:       []ComparisonChange{{EntityType: "asset", ID: "asset-removed", Name: "old host", EvidenceRemoved: []string{"ev-old"}}},
+		Changed:       []ComparisonChange{{EntityType: "finding", ID: "finding-changed", Name: "TLS policy", EvidenceAdded: []string{"ev-current"}, EvidenceRemoved: []string{"ev-base"}}},
+		Unchanged:     []ComparisonChange{{EntityType: "relation", ID: "relation-1", Name: "host runs service"}},
+		NotObserved:   []ComparisonChange{{EntityType: "finding", ID: "finding-not-observed", Name: "partial result"}},
+		Indeterminate: []ComparisonChange{{EntityType: "service", ID: "service-1", Name: "scope changed"}},
+		Warnings:      []string{"Scope differs; current coverage is partial"},
 	}
 	var output bytes.Buffer
 	if err := WriteComparisonMarkdown(&output, comparison); err != nil {
@@ -261,14 +270,14 @@ func TestComparisonMarkdownGolden(t *testing.T) {
 	}
 	want := "# Scan comparison\n\n" +
 		"Base scan: `base`\n\nCurrent scan: `current`\n\nSchema version: 2\n\n" +
-		"## Summary\n\n- Added: 0\n- Removed: 0\n- Changed: 0\n- Unchanged: 0\n- Not observed: 1\n- Indeterminate: 0\n\n" +
-		"## Comparability warnings\n\n- Coverage is partial\n\n" +
-		"## Added\n\nNo entities in this state.\n\n" +
-		"## Removed\n\nNo entities in this state.\n\n" +
-		"## Changed\n\nNo entities in this state.\n\n" +
-		"## Unchanged\n\nNo entities in this state.\n\n" +
-		"## Not observed\n\n- **finding** `finding\\-1`: Observed condition\n  - Evidence removed: ev\\-1\n\n" +
-		"## Indeterminate\n\nNo entities in this state.\n\n"
+		"## Summary\n\n- Added: 1\n- Removed: 1\n- Changed: 1\n- Unchanged: 1\n- Not observed: 1\n- Indeterminate: 1\n\n" +
+		"## Comparability warnings\n\n- Scope differs; current coverage is partial\n\n" +
+		"## Added\n\n- **asset** `asset\\-added`: new host\n  - Evidence added: ev\\-new\n\n" +
+		"## Removed\n\n- **asset** `asset\\-removed`: old host\n  - Evidence removed: ev\\-old\n\n" +
+		"## Changed\n\n- **finding** `finding\\-changed`: TLS policy\n  - Evidence added: ev\\-current\n  - Evidence removed: ev\\-base\n\n" +
+		"## Unchanged\n\n- **relation** `relation\\-1`: host runs service\n\n" +
+		"## Not observed\n\n- **finding** `finding\\-not\\-observed`: partial result\n\n" +
+		"## Indeterminate\n\n- **service** `service\\-1`: scope changed\n\n"
 	if output.String() != want {
 		t.Fatalf("comparison Markdown changed:\n got %q\nwant %q", output.String(), want)
 	}
@@ -373,6 +382,37 @@ func TestCompareReportsDerivesStableLegacyIDsAndIgnoresOrderOnlyChanges(t *testi
 	}
 	if len(comparison.Added)+len(comparison.Removed)+len(comparison.Changed) != 0 {
 		t.Fatalf("timestamps or order-only changes produced a diff: %#v", comparison)
+	}
+}
+
+func TestCompareReportsKeepsLegacyFindingsWithDifferentCVEsDistinct(t *testing.T) {
+	makeReport := func(id, evidenceSuffix string) Report {
+		return Report{
+			ID: id, GeneratedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Findings: []Finding{
+				{Title: "Outdated component", Category: "web", Severity: "low", Description: "First fixture finding.", CVE: "CVE-2024-1111", SourceTool: "fixture-tool", EvidenceID: "evidence-1-" + evidenceSuffix},
+				{Title: "Outdated component", Category: "web", Severity: "low", Description: "Second fixture finding.", CVE: "CVE-2024-2222", SourceTool: "fixture-tool", EvidenceID: "evidence-2-" + evidenceSuffix},
+			},
+			Evidence: []Evidence{
+				{ID: "evidence-1-" + evidenceSuffix, Kind: "fixture", SourceTool: "fixture-tool", Summary: "CVE-2024-1111 observed"},
+				{ID: "evidence-2-" + evidenceSuffix, Kind: "fixture", SourceTool: "fixture-tool", Summary: "CVE-2024-2222 observed"},
+			},
+		}
+	}
+	base := makeReport("legacy-cve-base", "base")
+	current := makeReport("legacy-cve-current", "current")
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatalf("CompareReports(): %v", err)
+	}
+	var unchangedFindings int
+	for _, change := range comparison.Unchanged {
+		if change.EntityType == "finding" {
+			unchangedFindings++
+		}
+	}
+	if unchangedFindings != 2 {
+		t.Fatalf("comparison retained %d unchanged findings, want 2: %#v", unchangedFindings, comparison)
 	}
 }
 
