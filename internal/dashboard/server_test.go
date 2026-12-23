@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -688,6 +689,65 @@ func TestDashboardAttachmentAPIUploadsRedactedTextAndDeletesWithConfirmation(t *
 	deleted := apiRequest(server, http.MethodDelete, "/api/notes/"+note.ID+"/attachments/"+attachment.ID, dashboardTestHost, origin, deleteBody, cookie, session.CSRF)
 	if deleted.Code != http.StatusNoContent {
 		t.Fatalf("attachment delete status = %d: %s", deleted.Code, deleted.Body.String())
+	}
+}
+
+func TestDashboardAttachmentAPIRejectsLegacyContentTypeHeaderControls(t *testing.T) {
+	databasePath := filepath.Join(t.TempDir(), "penta.db")
+	store, err := storage.Open(databasePath)
+	if err != nil {
+		t.Fatalf("storage.Open(): %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	server, err := NewServer(store, dashboardTestHost)
+	if err != nil {
+		t.Fatalf("NewServer(): %v", err)
+	}
+	origin := "http://" + dashboardTestHost
+	bootstrapBody, _ := json.Marshal(map[string]string{"token": server.BootstrapToken()})
+	bootstrap := apiRequest(server, http.MethodPost, "/api/session", dashboardTestHost, origin, bootstrapBody, nil, "")
+	if bootstrap.Code != http.StatusOK {
+		t.Fatalf("session bootstrap status = %d: %s", bootstrap.Code, bootstrap.Body.String())
+	}
+	var session struct {
+		Session string `json:"session"`
+		CSRF    string `json:"csrf"`
+	}
+	if err := json.Unmarshal(bootstrap.Body.Bytes(), &session); err != nil || session.Session == "" {
+		t.Fatalf("bootstrap returned no session: %s (%v)", bootstrap.Body.String(), err)
+	}
+	note, err := store.SaveDashboardNote(context.Background(), storage.DashboardNote{Title: "Malformed MIME fixture"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	content := []byte("legacy text")
+	db, err := sql.Open("sqlite", databasePath)
+	if err != nil {
+		t.Fatalf("open fixture SQLite database: %v", err)
+	}
+	defer db.Close()
+	fixtures := []struct {
+		id          string
+		contentType string
+		secret      string
+	}{
+		{id: "attachment-header-controls", contentType: "text/plain\r\nX-Injected: yes"},
+		{id: "attachment-mime-credential", contentType: "text/plain; charset=utf-8; token=fixture-mime-credential-secret", secret: "fixture-mime-credential-secret"},
+	}
+	for _, fixture := range fixtures {
+		if _, err := db.ExecContext(context.Background(), `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, fixture.id, note.ID, "legacy-"+fixture.id+".txt", fixture.contentType, len(content), strings.Repeat("a", 64), content, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			t.Fatalf("insert synthetic legacy attachment %s: %v", fixture.id, err)
+		}
+		download := apiRequest(server, http.MethodGet, "/api/notes/"+note.ID+"/attachments/"+fixture.id, dashboardTestHost, origin, nil, &http.Cookie{Value: session.Session}, "")
+		if download.Code == http.StatusOK && strings.ContainsAny(download.Header().Get("Content-Type"), "\r\n") {
+			t.Fatalf("download %s returned control characters in Content-Type: %q", fixture.id, download.Header().Get("Content-Type"))
+		}
+		if download.Header().Get("X-Injected") != "" {
+			t.Fatalf("download %s accepted an injected response header: %q", fixture.id, download.Header().Get("X-Injected"))
+		}
+		if fixture.secret != "" && (strings.Contains(download.Header().Get("Content-Type"), fixture.secret) || strings.Contains(download.Body.String(), fixture.secret)) {
+			t.Fatalf("download %s exposed sensitive legacy MIME parameter: %q", fixture.id, download.Header().Get("Content-Type"))
+		}
 	}
 }
 

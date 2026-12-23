@@ -557,3 +557,697 @@ func TestDashboardNoteAttachmentsAreBoundedRedactedAndStoredInDatabase(t *testin
 		t.Fatalf("DeleteDashboardAttachment(): %v", err)
 	}
 }
+
+func TestStoredLegacyTextAttachmentsAreRedactedOnReadAndExport(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy attachment"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secret = "fixture-legacy-attachment-secret"
+	content := []byte("token=" + secret)
+	const attachmentID = "attachment-legacy-text"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attachmentID, note.ID, "legacy.txt", "text/plain; charset=utf-8", len(content), strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic legacy attachment: %v", err)
+	}
+	stored, err := store.GetDashboardAttachment(ctx, note.ID, attachmentID)
+	if err != nil {
+		t.Fatalf("GetDashboardAttachment(): %v", err)
+	}
+	if strings.Contains(string(stored.Content), secret) || !strings.Contains(string(stored.Content), "[REDACTED]") {
+		t.Errorf("legacy text attachment was not redacted on read: %s", stored.Content)
+	}
+	exported, err := store.ListDashboardNotesForExport(ctx)
+	if err != nil || len(exported) != 1 || len(exported[0].Attachments) != 1 {
+		t.Fatalf("ListDashboardNotesForExport() = %#v, %v", exported, err)
+	}
+	if strings.Contains(string(exported[0].Attachments[0].Content), secret) || !strings.Contains(string(exported[0].Attachments[0].Content), "[REDACTED]") {
+		t.Fatalf("legacy text attachment was not redacted for export: %s", exported[0].Attachments[0].Content)
+	}
+}
+
+func TestLegacyTextAttachmentRedactsWithMismatchedContentType(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Mismatched attachment metadata"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secret = "fixture-mismatched-attachment-secret"
+	content := []byte("token=" + secret)
+	const attachmentID = "attachment-mismatched-mime"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attachmentID, note.ID, "legacy.txt", "application/octet-stream", len(content), strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic legacy attachment: %v", err)
+	}
+	stored, err := store.GetDashboardAttachment(ctx, note.ID, attachmentID)
+	if err != nil {
+		t.Fatalf("GetDashboardAttachment(): %v", err)
+	}
+	if strings.Contains(string(stored.Content), secret) {
+		t.Errorf("GetDashboardAttachment() leaked credential from text filename with mismatched content type: %s", stored.Content)
+	}
+	exported, err := store.ListDashboardNotesForExport(ctx)
+	if err != nil || len(exported) != 1 || len(exported[0].Attachments) != 1 {
+		t.Fatalf("ListDashboardNotesForExport() = %#v, %v", exported, err)
+	}
+	if strings.Contains(string(exported[0].Attachments[0].Content), secret) {
+		t.Errorf("ListDashboardNotesForExport() leaked credential from text filename with mismatched content type: %s", exported[0].Attachments[0].Content)
+	}
+}
+
+func TestLegacyInvalidUTF8TextAttachmentStillRedactsCredentials(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Invalid UTF-8 attachment"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secret = "fixture-invalid-utf8-attachment-secret"
+	content := append([]byte("token="+secret), 0xff)
+	const attachmentID = "attachment-invalid-utf8-text"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attachmentID, note.ID, "legacy.txt", "application/octet-stream", len(content), strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic invalid UTF-8 text attachment: %v", err)
+	}
+	stored, err := store.GetDashboardAttachment(ctx, note.ID, attachmentID)
+	if err != nil {
+		t.Fatalf("GetDashboardAttachment(): %v", err)
+	}
+	if strings.Contains(string(stored.Content), secret) || !strings.Contains(string(stored.Content), "[REDACTED]") {
+		t.Errorf("GetDashboardAttachment() leaked credential from invalid UTF-8 text: %q", stored.Content)
+	}
+	exported, err := store.ListDashboardNotesForExport(ctx)
+	if err != nil || len(exported) != 1 || len(exported[0].Attachments) != 1 {
+		t.Fatalf("ListDashboardNotesForExport() = %#v, %v", exported, err)
+	}
+	if strings.Contains(string(exported[0].Attachments[0].Content), secret) || !strings.Contains(string(exported[0].Attachments[0].Content), "[REDACTED]") {
+		t.Errorf("ListDashboardNotesForExport() leaked credential from invalid UTF-8 text: %q", exported[0].Attachments[0].Content)
+	}
+}
+
+func TestTextAttachmentRedactionCannotExceedAttachmentLimit(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Near-limit attachment"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secretChunk = "token=a,"
+	content := []byte(strings.Repeat(secretChunk, MaxDashboardAttachmentBytes/len(secretChunk)))
+	if len(content) != MaxDashboardAttachmentBytes {
+		t.Fatalf("synthetic attachment size = %d, want %d", len(content), MaxDashboardAttachmentBytes)
+	}
+	const attachmentID = "attachment-near-limit"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, attachmentID, note.ID, "large.txt", "text/plain; charset=utf-8", len(content), strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic near-limit attachment: %v", err)
+	}
+	if attachment, err := store.GetDashboardAttachment(ctx, note.ID, attachmentID); err == nil {
+		t.Errorf("GetDashboardAttachment() returned redacted content of %d bytes; want fail-closed at %d", len(attachment.Content), MaxDashboardAttachmentBytes)
+	}
+	if notes, err := store.ListDashboardNotesForExport(ctx); err == nil {
+		t.Fatalf("ListDashboardNotesForExport() returned redacted attachment of %d bytes; want fail-closed at %d", len(notes[0].Attachments[0].Content), MaxDashboardAttachmentBytes)
+	}
+}
+
+func TestDashboardAttachmentExportRejectsOversizedLegacyBlob(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Oversized legacy attachment"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	content := make([]byte, MaxDashboardAttachmentBytes+1)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "attachment-oversized", note.ID, "large.pdf", "application/pdf", MaxDashboardAttachmentBytes, strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic oversized legacy attachment: %v", err)
+	}
+	if _, err := store.GetDashboardAttachment(ctx, note.ID, "attachment-oversized"); err == nil {
+		t.Fatal("GetDashboardAttachment() accepted an oversized legacy BLOB")
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); err == nil {
+		t.Fatal("ListDashboardNotesForExport() accepted an oversized legacy BLOB")
+	}
+}
+
+func TestStoredAttachmentReadsRejectSensitiveLegacyMIMEParameters(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Sensitive MIME parameter"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secret = "fixture-sensitive-mime-secret"
+	content := []byte("legacy text")
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "attachment-sensitive-mime", note.ID, "legacy.txt", "text/plain; charset=utf-8; token="+secret, len(content), strings.Repeat("a", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic sensitive MIME metadata: %v", err)
+	}
+	if attachment, err := store.GetDashboardAttachment(ctx, note.ID, "attachment-sensitive-mime"); err == nil {
+		t.Errorf("GetDashboardAttachment() accepted sensitive MIME parameter %q", attachment.ContentType)
+	}
+	if attachments, err := store.ListDashboardAttachments(ctx, note.ID); err == nil {
+		t.Errorf("ListDashboardAttachments() returned sensitive MIME parameter: %#v", attachments)
+	}
+	if notes, err := store.ListDashboardNotesForExport(ctx); err == nil {
+		t.Errorf("ListDashboardNotesForExport() returned sensitive MIME parameter: %#v", notes[0].Attachments)
+	}
+}
+
+func TestStoredAttachmentReadsRejectInvalidLegacySHA256(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Invalid SHA fixture"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	content := []byte("legacy binary")
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "attachment-invalid-sha", note.ID, "legacy.txt", "text/plain; charset=utf-8", len(content), strings.Repeat("z", 64), content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic invalid SHA-256 metadata: %v", err)
+	}
+	if _, err := store.GetDashboardAttachment(ctx, note.ID, "attachment-invalid-sha"); err == nil {
+		t.Error("GetDashboardAttachment() accepted non-hex SHA-256 metadata")
+	}
+	if _, err := store.ListDashboardAttachments(ctx, note.ID); err == nil {
+		t.Error("ListDashboardAttachments() accepted non-hex SHA-256 metadata")
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); err == nil {
+		t.Error("ListDashboardNotesForExport() accepted non-hex SHA-256 metadata")
+	}
+}
+
+func TestStoredAttachmentListDoesNotExposeCredentialShapedLegacySHA256(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Credential-shaped hash fixture"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const credential = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	content := []byte("ordinary attachment body")
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, "attachment-credential-hash", note.ID, "legacy.txt", "text/plain; charset=utf-8", len(content), credential, content, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic credential-shaped SHA-256 metadata: %v", err)
+	}
+	listed, err := store.ListDashboardAttachments(ctx, note.ID)
+	if err != nil {
+		t.Fatalf("ListDashboardAttachments(): %v", err)
+	}
+	if len(listed) != 1 || listed[0].SHA256 != "" {
+		t.Fatalf("ListDashboardAttachments() exposed unverified digest %q; want empty digest", listed[0].SHA256)
+	}
+	read, err := store.GetDashboardAttachment(ctx, note.ID, "attachment-credential-hash")
+	if err != nil {
+		t.Fatalf("GetDashboardAttachment(): %v", err)
+	}
+	exported, err := store.ListDashboardNotesForExport(ctx)
+	if err != nil {
+		t.Fatalf("ListDashboardNotesForExport(): %v", err)
+	}
+	if len(exported) != 1 || len(exported[0].Attachments) != 1 {
+		t.Fatalf("export returned unexpected attachments: %#v", exported)
+	}
+	for sink, digest := range map[string]string{"read": read.SHA256, "export": exported[0].Attachments[0].SHA256} {
+		if digest == credential || len(digest) != 64 {
+			t.Errorf("%s exposed stored digest %q instead of a recomputed SHA-256", sink, digest)
+		}
+	}
+}
+
+func TestDashboardAttachmentListsRejectExcessiveLegacyRowsBeforeReturning(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Attachment list cap"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const attachmentCount = maxNoteExportFiles + 1
+	for index := 0; index < attachmentCount; index++ {
+		id := fmt.Sprintf("attachment-cap-%04d", index)
+		filename := fmt.Sprintf("file-%04d.txt", index)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, 1, ?, X'78', ?)`, id, note.ID, filename, "text/plain; charset=utf-8", strings.Repeat("a", 64), formatTime(time.Now().UTC())); err != nil {
+			t.Fatalf("insert synthetic attachment %d: %v", index, err)
+		}
+	}
+	if attachments, err := store.ListDashboardAttachments(ctx, note.ID); err == nil {
+		t.Fatalf("ListDashboardAttachments() returned %d rows; want controlled limit error", len(attachments))
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); !errors.Is(err, ErrDashboardNoteExportLimit) {
+		t.Fatalf("ListDashboardNotesForExport() error = %v, want ErrDashboardNoteExportLimit", err)
+	}
+}
+
+func TestDashboardNoteExportRejectsRawAttachmentBytesAboveArchiveLimit(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Raw attachment archive cap"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const attachmentCount = 7
+	for index := 0; index < attachmentCount; index++ {
+		id := fmt.Sprintf("attachment-bytes-%04d", index)
+		filename := fmt.Sprintf("file-%04d.pdf", index)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO note_attachments(id, note_id, filename, content_type, size, sha256, content, created_at) VALUES (?, ?, ?, ?, ?, ?, zeroblob(?), ?)`, id, note.ID, filename, "application/pdf", MaxDashboardAttachmentBytes, strings.Repeat("a", 64), MaxDashboardAttachmentBytes, formatTime(time.Now().UTC())); err != nil {
+			t.Fatalf("insert synthetic attachment %d: %v", index, err)
+		}
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); !errors.Is(err, ErrDashboardNoteExportLimit) {
+		t.Fatalf("ListDashboardNotesForExport() error = %v, want ErrDashboardNoteExportLimit", err)
+	}
+}
+
+func TestDashboardNoteExportRejectsExcessiveLegacyTagsBeforeReturning(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy export tag cap"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	for index := 0; index < 33; index++ {
+		tag := fmt.Sprintf("legacy-tag-%02d", index)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO note_tags(id, note_id, tag) VALUES (?, ?, ?)`, fmt.Sprintf("legacy-export-tag-%02d", index), note.ID, tag); err != nil {
+			t.Fatalf("insert synthetic legacy tag %d: %v", index, err)
+		}
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); !errors.Is(err, ErrDashboardNoteExportLimit) {
+		t.Fatalf("ListDashboardNotesForExport() error = %v, want ErrDashboardNoteExportLimit", err)
+	}
+}
+
+func TestSaveDashboardNoteRejectsOversizedRedactedContent(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	content := strings.Repeat("token=a,", maxNoteContentBytes/len("token=a,"))
+	if len(content) != maxNoteContentBytes {
+		t.Fatalf("synthetic note size = %d, want %d", len(content), maxNoteContentBytes)
+	}
+	if note, err := store.SaveDashboardNote(context.Background(), DashboardNote{Title: "Near-limit redacted note", Content: content}); err == nil {
+		t.Fatalf("SaveDashboardNote() stored %d bytes after redaction; want fail-closed at %d", len(note.Content), maxNoteContentBytes)
+	}
+}
+
+func TestDashboardNoteReadsRejectOversizedLegacyContent(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	content := strings.Repeat("x", maxNoteContentBytes+1)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO notes(id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, "note-oversized-legacy", "Oversized legacy note", content, formatTime(time.Now().UTC()), formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic oversized legacy note: %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, "note-oversized-legacy"); err == nil {
+		t.Error("GetDashboardNote() accepted oversized legacy content")
+	}
+	if _, err := store.ListDashboardNotes(ctx, "", 1); err == nil {
+		t.Error("ListDashboardNotes() accepted oversized legacy content")
+	}
+	if _, err := store.ListDashboardNotes(ctx, "Oversized", 1); err == nil {
+		t.Error("ListDashboardNotes() silently omitted oversized matching legacy content")
+	}
+}
+
+func TestDashboardNoteHistoryRejectsOversizedLegacyContent(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "History fixture"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	content := strings.Repeat("x", maxNoteContentBytes+1)
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_versions(note_id, revision, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, note.ID, 99, "Oversized history", content, "[]", formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic oversized note history: %v", err)
+	}
+	if history, err := store.GetDashboardNoteHistory(ctx, note.ID); err == nil {
+		t.Fatalf("GetDashboardNoteHistory() returned %d rows with oversized content", len(history))
+	}
+}
+
+func TestSaveDashboardNoteRejectsOversizedLegacyPreviousVersionFields(t *testing.T) {
+	fixtures := []struct {
+		name    string
+		title   string
+		content string
+		tags    string
+	}{
+		{name: "title", title: strings.Repeat("t", maxNoteTitleBytes+1), content: "body", tags: "[]"},
+		{name: "content", title: "title", content: strings.Repeat("c", maxNoteContentBytes+1), tags: "[]"},
+		{name: "tags_json", title: "title", content: "body", tags: `[` + strings.Repeat(" ", (16<<10)+1) + `]`},
+	}
+	for _, fixture := range fixtures {
+		t.Run(fixture.name, func(t *testing.T) {
+			store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+			if err != nil {
+				t.Fatalf("Open(): %v", err)
+			}
+			defer store.Close()
+			ctx := context.Background()
+			note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Version guard", Content: "before"})
+			if err != nil {
+				t.Fatalf("SaveDashboardNote(create): %v", err)
+			}
+			if _, err := store.db.ExecContext(ctx, `INSERT INTO note_versions(note_id, revision, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, note.ID, 99, fixture.title, fixture.content, fixture.tags, formatTime(time.Now().UTC())); err != nil {
+				t.Fatalf("insert synthetic oversized history version: %v", err)
+			}
+			if _, err := store.SaveDashboardNote(ctx, DashboardNote{ID: note.ID, Title: "Version guard", Content: "after"}); err == nil {
+				t.Fatal("SaveDashboardNote() accepted oversized fields from the latest legacy version")
+			}
+			var storedContent string
+			if err := store.db.QueryRowContext(ctx, `SELECT content FROM notes WHERE id=?`, note.ID).Scan(&storedContent); err != nil {
+				t.Fatalf("read note after rejected update: %v", err)
+			}
+			if storedContent != "before" {
+				t.Fatalf("rejected update changed stored note content to %q", storedContent)
+			}
+		})
+	}
+}
+
+func TestDashboardNoteHistoryRedactsLegacyTags(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy history tags"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	const secret = "fixture-legacy-history-tag-secret"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_versions(note_id, revision, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, note.ID, 99, "History fixture", "body", `["token=`+secret+`"]`, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic legacy history tag: %v", err)
+	}
+	history, err := store.GetDashboardNoteHistory(ctx, note.ID)
+	if err != nil || len(history) < 1 {
+		t.Fatalf("GetDashboardNoteHistory() = %#v, %v", history, err)
+	}
+	for _, version := range history {
+		if strings.Contains(strings.Join(version.Tags, ","), secret) {
+			t.Fatalf("GetDashboardNoteHistory() leaked credential-shaped legacy tag: %#v", version.Tags)
+		}
+	}
+}
+
+func TestDashboardNoteHistoryCountsRedactedTextTowardAggregateLimit(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Expanded history"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	content := strings.Repeat("token=a,", (100<<10)/len("token=a,"))
+	if len(content) != 100<<10 {
+		t.Fatalf("synthetic note size = %d, want %d", len(content), 100<<10)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	for revision := 2; revision < 162; revision++ {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO note_versions(note_id, revision, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, note.ID, revision, "Expanded history", content, "[]", formatTime(time.Now().UTC())); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic note history revision %d: %v", revision, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if history, err := store.GetDashboardNoteHistory(ctx, note.ID); !errors.Is(err, ErrDashboardNoteExportLimit) {
+		t.Fatalf("GetDashboardNoteHistory() returned %d rows, %v; want aggregate limit after redaction", len(history), err)
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsOversizedLegacyTagSet(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy tag count"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	for i := 0; i < 33; i++ {
+		id := fmt.Sprintf("legacy-tag-%02d", i)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO note_tags(id, note_id, tag) VALUES (?, ?, ?)`, id, note.ID, id); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic tag %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, note.ID); err == nil {
+		t.Fatal("GetDashboardNote() accepted more than 32 legacy tags")
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsOversizedLegacyTagValue(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy tag value"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_tags(id, note_id, tag) VALUES (?, ?, ?)`, "legacy-tag-long", note.ID, strings.Repeat("x", 65)); err != nil {
+		t.Fatalf("insert synthetic oversized tag: %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, note.ID); err == nil {
+		t.Fatal("GetDashboardNote() accepted an oversized legacy tag")
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsOversizedLegacyLinkValue(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy link value"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_links(id, note_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`, "legacy-link-long", note.ID, "reference", strings.Repeat("x", maxNoteTitleBytes+1), formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic oversized link: %v", err)
+	}
+	if got, err := store.GetDashboardNote(ctx, note.ID); err == nil {
+		t.Fatalf("GetDashboardNote() accepted an oversized legacy link: %#v", got.Links)
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsExcessiveLegacyLinkCount(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	note, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Legacy link count"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	for i := 0; i < 1025; i++ {
+		id := fmt.Sprintf("legacy-link-%04d", i)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO note_links(id, note_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`, id, note.ID, "reference", fmt.Sprintf("ref-%04d", i), formatTime(time.Now().UTC())); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic link %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if got, err := store.GetDashboardNote(ctx, note.ID); err == nil {
+		t.Fatalf("GetDashboardNote() accepted more than 1024 legacy links: %d", len(got.Links))
+	}
+}
+
+func TestSaveDashboardNoteRejectsExcessiveLinkCountBeforePersistence(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	var content strings.Builder
+	for i := 0; i < 1025; i++ {
+		fmt.Fprintf(&content, "[[target-%04d]]\n", i)
+	}
+	if _, err := store.SaveDashboardNote(context.Background(), DashboardNote{Title: "Too many links", Content: content.String()}); err == nil {
+		t.Fatal("SaveDashboardNote() accepted more than 1024 wiki links")
+	}
+	var count int
+	if err := store.db.QueryRowContext(context.Background(), `SELECT COUNT(*) FROM notes`).Scan(&count); err != nil {
+		t.Fatalf("count persisted notes: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("SaveDashboardNote() returned an error after persisting %d notes", count)
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsOversizedLegacyBacklinkValue(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	target, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Backlink target"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	sourceID := "note-oversized-source"
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO notes(id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, sourceID, strings.Repeat("x", maxNoteTitleBytes+1), "", formatTime(time.Now().UTC()), formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic source note: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, `INSERT INTO note_links(id, note_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`, "legacy-backlink-long", sourceID, "reference", target.Title, formatTime(time.Now().UTC())); err != nil {
+		t.Fatalf("insert synthetic backlink: %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, target.ID); err == nil {
+		t.Fatal("GetDashboardNote() accepted an oversized legacy backlink title")
+	}
+}
+
+func TestDashboardNoteEnrichmentRejectsExcessiveLegacyBacklinkCount(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	target, err := store.SaveDashboardNote(ctx, DashboardNote{Title: "Backlink count target"})
+	if err != nil {
+		t.Fatalf("SaveDashboardNote(): %v", err)
+	}
+	tx, err := store.db.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatalf("BeginTx(): %v", err)
+	}
+	for i := 0; i < 1025; i++ {
+		noteID := fmt.Sprintf("source-%04d", i)
+		linkID := fmt.Sprintf("legacy-backlink-%04d", i)
+		if _, err := tx.ExecContext(ctx, `INSERT INTO notes(id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, noteID, fmt.Sprintf("Source %04d", i), "", formatTime(time.Now().UTC()), formatTime(time.Now().UTC())); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic source note %d: %v", i, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO note_links(id, note_id, target_type, target_id, created_at) VALUES (?, ?, ?, ?, ?)`, linkID, noteID, "reference", target.Title, formatTime(time.Now().UTC())); err != nil {
+			tx.Rollback()
+			t.Fatalf("insert synthetic backlink %d: %v", i, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("Commit(): %v", err)
+	}
+	if _, err := store.GetDashboardNote(ctx, target.ID); err == nil {
+		t.Fatal("GetDashboardNote() accepted more than 1024 legacy backlinks")
+	}
+}
+
+func TestDashboardNoteExportCountsRedactedTextTowardArchiveLimit(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	const noteCount = 256
+	content := strings.Repeat("token=a,", (64<<10)/len("token=a,"))
+	if len(content) != 64<<10 {
+		t.Fatalf("synthetic note size = %d, want %d", len(content), 64<<10)
+	}
+	for i := 0; i < noteCount; i++ {
+		id := fmt.Sprintf("note-export-%03d", i)
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO notes(id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, id, "Export fixture", content, formatTime(time.Now().UTC()), formatTime(time.Now().UTC())); err != nil {
+			t.Fatalf("insert synthetic note %d: %v", i, err)
+		}
+	}
+	if notes, err := store.ListDashboardNotesForExport(ctx); !errors.Is(err, ErrDashboardNoteExportLimit) {
+		t.Fatalf("ListDashboardNotesForExport() returned %d notes, %v; want ErrDashboardNoteExportLimit after redaction", len(notes), err)
+	}
+}
+
+func TestDashboardNoteExportRejectsRawNoteBytesAboveArchiveLimit(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatalf("Open(): %v", err)
+	}
+	defer store.Close()
+	ctx := context.Background()
+	content := strings.Repeat("x", maxNoteContentBytes)
+	for index := 0; index < 129; index++ {
+		id := fmt.Sprintf("raw-note-%04d", index)
+		timestamp := formatTime(time.Now().UTC())
+		if _, err := store.db.ExecContext(ctx, `INSERT INTO notes(id, title, content, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`, id, "Raw aggregate note", content, timestamp, timestamp); err != nil {
+			t.Fatalf("insert synthetic raw note %d: %v", index, err)
+		}
+	}
+	if _, err := store.ListDashboardNotesForExport(ctx); !errors.Is(err, ErrDashboardNoteExportLimit) || !strings.Contains(err.Error(), "raw note bytes") {
+		t.Fatalf("ListDashboardNotesForExport() error = %v, want raw note byte preflight limit", err)
+	}
+}

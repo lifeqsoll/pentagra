@@ -4,6 +4,7 @@ import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, format
 import { filteredGraphNodePage, graphPresentation, graphStatusMessage, minimapPoints, resetGraphView, summarizeInfrastructure } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
+import { attachmentDigestLabel } from "./attachment-label.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 import { createPanelRequests, createViewRequests } from "./view-requests.mjs";
 
@@ -881,7 +882,7 @@ function renderAttachments(note) {
   if (!items.length) { addText(target, "p", "No attachments.", "muted"); return; }
   for (const attachment of items) {
     const row = document.createElement("div"); row.className = "attachment-row";
-    const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachment.sha256.slice(0, 16)}`); row.append(detail);
+    const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachmentDigestLabel(attachment.sha256)}`); row.append(detail);
     const actions = document.createElement("div"); actions.className = "attachment-actions";
     const download = addText(actions, "button", "Download", "button quiet"); download.type = "button"; download.addEventListener("click", async () => {
       try { const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { credentials: "omit", cache: "no-store" }); if (!response.ok) throw new Error(`Download failed (${response.status})`); downloadBlob(await response.blob(), attachment.filename); } catch (error) { toast(error.message, true); }
