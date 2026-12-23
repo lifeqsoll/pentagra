@@ -962,7 +962,7 @@ func writeClientReport(out *strings.Builder, report Report, text markdownDiction
 	localizedSection(out, text["recommendations"])
 	writeListOrEmpty(out, report.Recommendations, text["not_recorded"])
 	localizedSection(out, text["limitations"])
-	writeListOrEmpty(out, report.Limitations, text["not_recorded"])
+	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
 	localizedSection(out, text["conclusion"])
 	fmt.Fprintf(out, "%s: **%s**.\n\n%s\n\n", text["execution_status"], escapeMarkdown(localizedStatus(string(report.ExecutionStatus), text)), text["absence_notice"])
 }
@@ -986,7 +986,7 @@ func writeTechnicalReport(out *strings.Builder, report Report, text markdownDict
 	localizedSection(out, text["timeline"])
 	writeLocalizedTimeline(out, report, text, language)
 	localizedSection(out, text["limitations"])
-	writeListOrEmpty(out, report.Limitations, text["not_recorded"])
+	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
 	localizedSection(out, text["reproducibility"])
 	writeLocalizedReproducibility(out, report, text, language)
 }
@@ -1074,7 +1074,7 @@ func writeLocalizedModules(out *strings.Builder, report Report, text markdownDic
 		if version == "" {
 			version = text["unknown"]
 		}
-		reason := execution.Reason
+		reason := localizedGeneratedText(execution.Reason, language)
 		if execution.Failure != nil {
 			failure := string(execution.Failure.Code) + ": " + execution.Failure.Message
 			if reason == "" {
@@ -1129,9 +1129,9 @@ func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecut
 		text["check_id"], text["check"], text["module"], text["status"], text["required"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
 	for _, execution := range executions {
 		for _, check := range execution.Checks {
-			reason := strings.TrimSpace(check.ErrorMessage)
+			reason := localizedGeneratedText(strings.TrimSpace(check.ErrorMessage), language)
 			if reason == "" {
-				reason = check.SkipReason
+				reason = localizedGeneratedText(check.SkipReason, language)
 			}
 			if check.ErrorCode != "" {
 				reason = appendStatusDetail(reason, check.ErrorCode)
@@ -1182,7 +1182,7 @@ func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markd
 			if finding.ConfidenceClass != "" || finding.ConfidenceRationale != "" {
 				fmt.Fprintf(out, "**%s:** %s", text["confidence"], escapeMarkdown(localizedStatus(confidenceDisplay(finding.ConfidenceClass), text)))
 				if finding.ConfidenceRationale != "" {
-					fmt.Fprintf(out, " — %s", escapeMarkdown(finding.ConfidenceRationale))
+					fmt.Fprintf(out, " — %s", escapeMarkdown(localizedGeneratedText(finding.ConfidenceRationale, language)))
 				}
 				out.WriteString("\n\n")
 			}
@@ -1413,6 +1413,52 @@ func localizedValue(value string, language ReportLanguage) string {
 		return translated
 	}
 	return value
+}
+
+// localizedGeneratedText translates only known, exact PENTAGRA-generated
+// phrases. Unknown and composite report text is returned unchanged because it
+// may contain user or target supplied wording that has no safe translation.
+func localizedGeneratedText(value string, language ReportLanguage) string {
+	if language != ReportLanguageRussian {
+		return value
+	}
+	translations := map[string]string{
+		"Full coverage applies only to checks declared in this report and does not establish system-wide security.": "Полное покрытие относится только к проверкам, указанным в этом отчёте, и не доказывает безопасность всей системы.",
+		"Coverage is partial; absence of findings does not establish that no issues exist.":                         "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
+		"No required checks completed; absence of findings does not establish that no issues exist.":                "Обязательные проверки не завершены; отсутствие находок не доказывает отсутствие проблем.",
+		"Per-check coverage is unknown; absence of findings does not establish that no issues exist.":               "Покрытие отдельных проверок неизвестно; отсутствие находок не доказывает отсутствие проблем.",
+		"The claim is based on a statement made by the observed service and may be spoofed.":                        "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано.",
+		"The claim is inferred from one indirect evidence source.":                                                  "Утверждение выведено из одного косвенного источника свидетельств.",
+		"The claim is supported by multiple independent evidence sources.":                                          "Утверждение подтверждено несколькими независимыми источниками свидетельств.",
+		"The claim was confirmed by an explicit verification method.":                                               "Утверждение подтверждено явным методом проверки.",
+		"There is not enough evidence to assign a confidence classification.":                                       "Недостаточно свидетельств для определения уровня уверенности.",
+		"module was explicitly excluded":                                                                            "Модуль явно исключён.",
+		"active dependency is omitted by the passive preset":                                                        "Активная зависимость пропущена в пассивном профиле.",
+		"scope max_hosts leaves no budget for discovered subdomains":                                                "Ограничение scope max_hosts не оставляет бюджета для обнаруженных поддоменов.",
+		"email DNS policy checks require a domain target":                                                           "Проверки DNS-политики электронной почты требуют доменную цель.",
+		"service API checks require one explicitly selected domain or IP address":                                   "Проверки API сервисов требуют одну явно выбранную цель: домен или IP-адрес.",
+		"task is no longer included in the current authorization scope":                                             "Задача больше не входит в текущую область разрешения.",
+		"AXFR zone is outside the current authorization scope":                                                      "Зона AXFR находится за пределами текущей разрешённой области.",
+		"AXFR zone is outside the authorized scope":                                                                 "Зона AXFR находится за пределами разрешённой области.",
+		"execution prerequisite was unavailable":                                                                    "Предварительное условие выполнения недоступно.",
+		"required execution prerequisite was unavailable":                                                           "Обязательное предварительное условие выполнения недоступно.",
+		"outside authorized scope":                                                                                  "За пределами разрешённой области.",
+	}
+	if translated, ok := translations[value]; ok {
+		return translated
+	}
+	return value
+}
+
+func writeLocalizedListOrEmpty(out *strings.Builder, values []string, empty string, language ReportLanguage) {
+	if len(values) == 0 {
+		fmt.Fprintf(out, "%s\n\n", empty)
+		return
+	}
+	for _, value := range values {
+		fmt.Fprintf(out, "- %s\n", escapeMarkdown(localizedGeneratedText(value, language)))
+	}
+	out.WriteString("\n")
 }
 
 func formatEvidenceTime(value time.Time) string {

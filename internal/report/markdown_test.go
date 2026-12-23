@@ -99,6 +99,61 @@ func TestMarkdownReportVariantsAndLanguages(t *testing.T) {
 	}
 }
 
+func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t *testing.T) {
+	input := sampleReport()
+	input.Coverage = &CoverageSummary{
+		State: CoveragePartial, TotalChecks: 2, RequiredChecks: 2, CompletedChecks: 1,
+		CompletedRequiredChecks: 1, SkippedChecks: 1,
+	}
+	input.Limitations = []string{
+		CoverageLimitation(CoveragePartial),
+		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
+	}
+	input.Evidence[0].SourceType = EvidenceSourceSelfReported
+	input.Evidence[0].Interpretation = "service claims missing header"
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-fixture", ModuleID: "fixture-module", ToolID: "fixture-tool", Status: ExecutionSkippedConfiguration,
+		Reason: "module was explicitly excluded",
+		Checks: []CheckResult{{
+			ID: "check-prereq", Name: "fixture prerequisite", ModuleID: "fixture-module", Required: true,
+			Status: CheckSkipped, SkipReason: "execution prerequisite was unavailable",
+		}, {
+			ID: "check-complete", Name: "fixture completed check", ModuleID: "fixture-module", Required: true, Status: CheckCompleted,
+		}},
+	}}
+
+	const (
+		englishCoverage     = "Coverage is partial; absence of findings does not establish that no issues exist."
+		russianCoverage     = "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем."
+		englishConfidence   = "The claim is based on a statement made by the observed service and may be spoofed."
+		russianConfidence   = "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано."
+		englishModuleReason = "module was explicitly excluded"
+		russianModuleReason = "Модуль явно исключён."
+		englishCheckReason  = "execution prerequisite was unavailable"
+		russianCheckReason  = "Предварительное условие выполнения недоступно."
+		unknownTargetText   = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
+	)
+
+	for _, test := range []struct {
+		language ReportLanguage
+		want     []string
+	}{
+		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, unknownTargetText}},
+		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, unknownTargetText}},
+		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, unknownTargetText}},
+	} {
+		var output bytes.Buffer
+		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: test.language}); err != nil {
+			t.Fatalf("WriteMarkdownWithOptions(language=%s): %v", test.language, err)
+		}
+		for _, expected := range test.want {
+			if !markdownReportContains(output.String(), expected) {
+				t.Errorf("language %s omitted %q: %s", test.language, expected, output.String())
+			}
+		}
+	}
+}
+
 func markdownReportContains(markdown, value string) bool {
 	if strings.HasPrefix(value, "# ") || strings.HasPrefix(value, "## ") || strings.HasPrefix(value, "|") {
 		return strings.Contains(markdown, value)
