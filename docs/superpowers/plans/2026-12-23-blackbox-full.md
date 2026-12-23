@@ -65,6 +65,19 @@ The product must not imply that automation proves the target is secure. Every ch
 10. Offer client, technical, or both report variants in the selected language and open the report preview in the existing Dashboard.
 11. A saved-audits view lists independent scan IDs. Resume continues pending tasks in one existing plan. Continue with additional checks creates a linked pass under the same engagement while preserving prior scan history.
 
+### TUI interaction details (operator decisions captured)
+
+- The TUI owns the complete flow; CLI flags remain available for automation and must enforce the same policy. Do not require an operator to hand-author route/object checks as the normal path.
+- The first wizard page creates a new audit or opens **Saved audits**. Saved audits are separate records with independent scan IDs, so an unfinished audit can be left while another starts and later resumed by selecting its own row.
+- Each saved-audit row shows engagement/name, scan ID, target summary, profile, status, last update, completion/coverage, pending work, and last blocked/paused reason. The detail view offers: Resume this audit, Start another audit, Add checks as a linked pass, View report, and Cancel/return. Resume never silently switches to another scan ID.
+- **Add checks as a linked pass** allows selecting additional supported modules/check categories for the same engagement. It creates a new pass linked to the selected audit and preserves earlier attempts, findings, and evidence; it does not rewrite completed work or inherit old POST/auth consent.
+- Wizard pages, in order: language; create/select engagement; targets and exclusions; scope/ports/methods/subdomain discovery; rate/concurrency/time budget; authorization summary; optional auth-profile; discovery; adaptive plan preview; separate POST decision; run; report/export. Back navigation must preserve entered values without treating a preview as consent.
+- The scope page presents apex and wildcard subdomains separately. For a full authorized domain audit, the operator can explicitly include passive subdomain discovery and `*.domain`; discovered children are added only within that grant and host/task budgets. The **Allow all checks in this scope** control must show the resulting exact grants and exclusions before confirmation. It cannot add an unreviewed wildcard, third-party CNAME target, IP range, method, or action.
+- Auth-profile setup is driven by the versioned profile format in this plan. The TUI selects or validates a local profile, lists actor aliases/roles and missing secret references without exposing secret values, and resolves credentials only at run time. The usual BOLA/BFLA path is automatic: discover routes/specs and bounded read-only object candidates, establish each actor's own-object baseline, then compare same-role actors and elevated roles. Do not ask the operator to provide a route-by-route matrix when evidence is sufficient. Ask for only a small seed mapping (role, collection, owned test object IDs, expected access) when ownership or permission semantics remain ambiguous; otherwise record that area as not tested.
+- Before POST, show the exact discovered routes, supported probe class, request count, whether a harmless marker may remain, and available cleanup behavior. POST has its own scope permission and run-time confirmation. A plain unique `Hello from PENTAGRA`-style marker may be created only under that gate; record its ID/route and attempt authorized cleanup when the application exposes a clearly identified test record and cleanup is explicitly supported. Never use a state-changing business action or executable stored payload as a generic test. If cleanup is unavailable or fails, mark the remaining marker clearly in the report and audit UI.
+- Progress is a structured event stream. TUI and CLI logs show current audit ID, phase/module, concise progress, discovered counts, candidate/confirmed state, rate/backoff, scope denials, unavailable tools, and why work is paused/skipped. `all` selects English live logs; report output remains RU and EN variants with shared finding/evidence IDs. Never display credentials, cookies, tokens, raw bodies, or unmasked sensitive values.
+- If the configured time budget expires, persist current results and pending queue, show the reason and estimated continuation, and offer to return to the saved-audit list or resume later. Cancellation and interruption also preserve completed checkpoints. The operator must be able to start or resume another scan without losing this audit's identity or state.
+
 ## Authorization and data models
 
 ### Scope policy
@@ -291,6 +304,9 @@ Likely files: internal/tui, storage read API, command adapters.
 
 - Implement full audit wizard with target/scope review, wildcard subdomain consent, Allow all within scope, auth-profile selection, discovery progress, and explicit POST review.
 - Implement audit list, resume one saved scan, start another independent scan, and create a linked pass with additional modules.
+- Implement the ordered wizard and saved-audit detail actions from “TUI interaction details”; selecting an audit is always explicit and does not collapse parallel engagements into one current slot.
+- Implement auth-profile entry/selection without exposing secrets. Auto-discover BOLA/BFLA route/object candidates from evidence; prompt for only the minimal unresolved role/object mapping, never require per-route manual authoring as the default.
+- Show exact POST routes and marker/cleanup implications before the separate Enter confirmation; preserve partial work and offer a later continuation when a budget expires.
 - Make all prompts and live progress respect selected language; all mode logs are English.
 
 Acceptance: several saved scans can be selected independently; current scope is revalidated before resume/extension; completed work and history remain intact.
