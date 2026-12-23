@@ -1,0 +1,220 @@
+package storage
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"strings"
+	"time"
+	"unicode"
+
+	"penta/internal/security"
+	"penta/internal/target"
+)
+
+const (
+	maxSavedAudits       = 100
+	maxSavedAuditTargets = 8
+	maxSavedAuditReason  = 240
+	maxSavedTargetBytes  = 4096
+)
+
+// SavedAuditTaskCounts summarizes existing task checkpoints without exposing
+// their serialized results.
+type SavedAuditTaskCounts struct {
+	Total     int `json:"total"`
+	Pending   int `json:"pending"`
+	Running   int `json:"running"`
+	Terminal  int `json:"terminal"`
+	Completed int `json:"completed"`
+	Failed    int `json:"failed"`
+	Skipped   int `json:"skipped"`
+}
+
+// SavedAudit contains only metadata safe for a saved-audit selector. Targets
+// are normalized to host/origin summaries; scope and task-result contents are
+// never returned.
+type SavedAudit struct {
+	ID                  string               `json:"id"`
+	EngagementID        string               `json:"engagement_id"`
+	EngagementName      string               `json:"engagement_name"`
+	ProfileID           string               `json:"profile_id"`
+	Status              string               `json:"status"`
+	Targets             []string             `json:"targets,omitempty"`
+	TargetCount         int                  `json:"target_count"`
+	LastUpdatedAt       time.Time            `json:"last_updated_at"`
+	LatestAttemptNumber int                  `json:"latest_attempt_number"`
+	LatestAttemptStatus string               `json:"latest_attempt_status,omitempty"`
+	Tasks               SavedAuditTaskCounts `json:"tasks"`
+	LastReason          string               `json:"last_reason,omitempty"`
+}
+
+// ListSavedAudits returns at most limit independent scan records, newest
+// update first. It reads existing scans, attempts, and task checkpoints only.
+// The limit must be between 1 and maxSavedAudits.
+func (store *Store) ListSavedAudits(ctx context.Context, limit int) ([]SavedAudit, error) {
+	if store == nil || store.db == nil {
+		return nil, fmt.Errorf("list saved audits: storage is not open")
+	}
+	if limit < 1 || limit > maxSavedAudits {
+		return nil, fmt.Errorf("saved-audit limit must be between 1 and %d", maxSavedAudits)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	query := `
+WITH task_stats AS (
+	SELECT scan_id,
+		COUNT(*) AS total,
+		SUM(CASE WHEN status='pending' THEN 1 ELSE 0 END) AS pending,
+		SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running,
+		SUM(CASE WHEN status NOT IN ('pending','running') THEN 1 ELSE 0 END) AS terminal,
+		SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
+		SUM(CASE WHEN status LIKE 'failed%' OR status='cancelled' THEN 1 ELSE 0 END) AS failed,
+		SUM(CASE WHEN status LIKE 'skipped%' OR status IN ('denied_scope','blocked_dependency') THEN 1 ELSE 0 END) AS skipped,
+		MAX(COALESCE(completed_at, started_at, '')) AS latest_task_at
+	FROM tasks GROUP BY scan_id
+), latest_task_reason AS (
+	SELECT scan_id, error FROM (
+		SELECT scan_id, error,
+			ROW_NUMBER() OVER (PARTITION BY scan_id ORDER BY COALESCE(completed_at, started_at, '') DESC, id DESC) AS row_number
+		FROM tasks WHERE error IS NOT NULL AND trim(error)<>''
+	) WHERE row_number=1
+)
+SELECT s.id, s.engagement_id, e.name, COALESCE(s.profile_id,''), s.status, s.targets_json,
+	COALESCE(a.attempt_number,0), COALESCE(a.status,''),
+	MAX(COALESCE(s.started_at,''), COALESCE(s.completed_at,''), COALESCE(a.started_at,''), COALESCE(a.completed_at,''), COALESCE(ts.latest_task_at,'')) AS updated_at,
+	COALESCE(ts.total,0), COALESCE(ts.pending,0), COALESCE(ts.running,0), COALESCE(ts.terminal,0),
+	COALESCE(ts.completed,0), COALESCE(ts.failed,0), COALESCE(ts.skipped,0),
+	COALESCE(ltr.error,''), s.summary
+FROM scans s
+JOIN engagements e ON e.id=s.engagement_id
+LEFT JOIN task_stats ts ON ts.scan_id=s.id
+LEFT JOIN scan_attempts a ON a.scan_id=s.id AND a.attempt_number=(SELECT MAX(a2.attempt_number) FROM scan_attempts a2 WHERE a2.scan_id=s.id)
+LEFT JOIN latest_task_reason ltr ON ltr.scan_id=s.id
+ORDER BY updated_at DESC, s.id DESC
+LIMIT ?`
+	rows, err := store.db.QueryContext(ctx, query, limit)
+	if err != nil {
+		return nil, fmt.Errorf("query saved audits: %w", err)
+	}
+	defer rows.Close()
+
+	result := make([]SavedAudit, 0, min(limit, 16))
+	for rows.Next() {
+		var item SavedAudit
+		var targetsJSON, updatedAt, taskReason, summary string
+		if err := rows.Scan(
+			&item.ID, &item.EngagementID, &item.EngagementName, &item.ProfileID, &item.Status, &targetsJSON,
+			&item.LatestAttemptNumber, &item.LatestAttemptStatus, &updatedAt,
+			&item.Tasks.Total, &item.Tasks.Pending, &item.Tasks.Running, &item.Tasks.Terminal,
+			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Skipped, &taskReason, &summary,
+		); err != nil {
+			return nil, fmt.Errorf("read saved audit: %w", err)
+		}
+		item.LastUpdatedAt, err = parseTime(updatedAt)
+		if err != nil {
+			return nil, fmt.Errorf("parse saved-audit update time: %w", err)
+		}
+		item.Targets, item.TargetCount, err = savedAuditTargets(targetsJSON)
+		if err != nil {
+			return nil, fmt.Errorf("decode saved-audit targets: %w", err)
+		}
+		item.LastReason = safeSavedAuditReason(taskReason)
+		if item.LastReason == "" {
+			item.LastReason = scanSummaryReason(summary)
+		}
+		result = append(result, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate saved audits: %w", err)
+	}
+	return result, nil
+}
+
+func savedAuditTargets(encoded string) ([]string, int, error) {
+	if len(encoded) > 1<<20 {
+		return nil, 0, fmt.Errorf("target list exceeds its read limit")
+	}
+	var rawTargets []string
+	if err := json.Unmarshal([]byte(encoded), &rawTargets); err != nil {
+		return nil, 0, err
+	}
+	result := make([]string, 0, min(len(rawTargets), maxSavedAuditTargets))
+	for _, raw := range rawTargets {
+		if len(raw) > maxSavedTargetBytes {
+			continue
+		}
+		parsed, err := parseSavedTarget(raw)
+		if err != nil || len(parsed) != 1 {
+			continue
+		}
+		result = append(result, safeTargetSummary(parsed[0]))
+	}
+	return result[:min(len(result), maxSavedAuditTargets)], len(rawTargets), nil
+}
+
+func parseSavedTarget(raw string) ([]target.Target, error) {
+	if strings.Contains(raw, "://") {
+		parsedURL, err := url.Parse(raw)
+		if err != nil || parsedURL == nil || parsedURL.Hostname() == "" ||
+			(parsedURL.Scheme != "http" && parsedURL.Scheme != "https") {
+			return nil, fmt.Errorf("invalid target URL")
+		}
+		origin := parsedURL.Scheme + "://" + parsedURL.Hostname()
+		if parsedURL.Port() != "" {
+			origin = parsedURL.Scheme + "://" + net.JoinHostPort(parsedURL.Hostname(), parsedURL.Port())
+		}
+		return target.Parse(origin)
+	}
+	return target.Parse(raw)
+}
+
+func safeTargetSummary(value target.Target) string {
+	if value.Scheme == "" {
+		if value.Port != 0 {
+			return net.JoinHostPort(value.Host, fmt.Sprint(value.Port))
+		}
+		return value.Host
+	}
+	host := value.Host
+	if value.Port != 0 {
+		if (value.Scheme == "http" && value.Port != 80) || (value.Scheme == "https" && value.Port != 443) {
+			host = net.JoinHostPort(host, fmt.Sprint(value.Port))
+		} else if strings.Contains(host, ":") {
+			host = "[" + host + "]"
+		}
+	}
+	return value.Scheme + "://" + host
+}
+
+func scanSummaryReason(encoded string) string {
+	var summary struct {
+		Reason string `json:"reason"`
+	}
+	if json.Unmarshal([]byte(encoded), &summary) != nil {
+		return ""
+	}
+	return safeSavedAuditReason(summary.Reason)
+}
+
+func safeSavedAuditReason(reason string) string {
+	redacted := security.Redact(strings.TrimSpace(reason))
+	redacted = strings.Map(func(character rune) rune {
+		if unicode.IsControl(character) {
+			return ' '
+		}
+		return character
+	}, redacted)
+	clean := strings.Join(strings.Fields(redacted), " ")
+	if clean == "" {
+		return ""
+	}
+	runes := []rune(clean)
+	if len(runes) > maxSavedAuditReason {
+		clean = string(runes[:maxSavedAuditReason-1]) + "…"
+	}
+	return clean
+}
