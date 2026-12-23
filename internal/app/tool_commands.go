@@ -73,7 +73,7 @@ func newToolsCommandWithFactory(factory toolManagerFactory) *cobra.Command {
 				return err
 			}
 			if statusJSON {
-				return writeJSON(cmd.OutOrStdout(), statuses)
+				return writeJSON(cmd.OutOrStdout(), redactToolStatuses(statuses))
 			}
 			return writeToolStatuses(cmd.OutOrStdout(), statuses)
 		},
@@ -175,7 +175,7 @@ func writeSetupResult(cmd *cobra.Command, manager *toolmanager.Manager, report t
 		reportPath = path
 	}
 	if jsonOutput {
-		if err := writeJSON(cmd.OutOrStdout(), report); err != nil {
+		if err := writeJSON(cmd.OutOrStdout(), toolmanager.RedactInstallReport(report)); err != nil {
 			return err
 		}
 	} else {
@@ -194,6 +194,20 @@ func writeSetupResult(cmd *cobra.Command, manager *toolmanager.Manager, report t
 		}
 	}
 	return nil
+}
+
+func redactToolStatuses(statuses []toolmanager.ToolStatus) []toolmanager.ToolStatus {
+	redacted := make([]toolmanager.ToolStatus, len(statuses))
+	copy(redacted, statuses)
+	for index := range redacted {
+		status := &redacted[index]
+		status.ToolID = security.Redact(status.ToolID)
+		status.Name = security.Redact(status.Name)
+		status.Version = security.Redact(status.Version)
+		status.Path = security.Redact(status.Path)
+		status.Message = security.Redact(status.Message)
+	}
+	return redacted
 }
 
 func writeToolStatuses(writer io.Writer, statuses []toolmanager.ToolStatus) error {

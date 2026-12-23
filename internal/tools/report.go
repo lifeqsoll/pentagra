@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"penta/internal/security"
 )
 
 type InstallReport struct {
@@ -68,6 +70,7 @@ func (manager *Manager) WriteInstallReport(report InstallReport, destination str
 	if report.CreatedAt.IsZero() {
 		report.CreatedAt = time.Now().UTC()
 	}
+	report = RedactInstallReport(report)
 	if destination == "" {
 		destination = filepath.Join(".data", "reports", "tool-manager", "install-"+report.CreatedAt.UTC().Format("20060102T150405.000000000Z")+".json")
 	}
@@ -127,4 +130,22 @@ func (manager *Manager) WriteInstallReport(report InstallReport, destination str
 		return "", fmt.Errorf("atomically write installation report: %w", err)
 	}
 	return destination, nil
+}
+
+// RedactInstallReport returns a copy with credential-shaped values removed
+// from fields that may be displayed or persisted.
+func RedactInstallReport(report InstallReport) InstallReport {
+	report.Root = security.Redact(report.Root)
+	results := make([]InstallResult, len(report.Results))
+	copy(results, report.Results)
+	for index := range results {
+		result := &results[index]
+		result.ToolID = security.Redact(result.ToolID)
+		result.Version = security.Redact(result.Version)
+		result.Path = security.Redact(result.Path)
+		result.SHA256 = security.Redact(result.SHA256)
+		result.Message = security.Redact(result.Message)
+	}
+	report.Results = results
+	return report
 }

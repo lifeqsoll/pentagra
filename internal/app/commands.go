@@ -19,6 +19,7 @@ import (
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
+	"penta/internal/security"
 	"penta/internal/storage"
 	toolmanager "penta/internal/tools"
 	builtinmodules "penta/modules"
@@ -426,6 +427,7 @@ func newConfigCommand() *cobra.Command {
 			if err != nil {
 				return err
 			}
+			cfg.Tools.ManagedDirectory = security.Redact(cfg.Tools.ManagedDirectory)
 			data, err := yaml.Marshal(cfg)
 			if err != nil {
 				return fmt.Errorf("encode config: %w", err)

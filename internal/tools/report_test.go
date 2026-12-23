@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -165,5 +166,41 @@ func TestInstallReportIsPrivateAndDeterministic(t *testing.T) {
 	}
 	if _, err := manager.WriteInstallReport(report, filepath.Join(root, "..", "outside.json")); err == nil {
 		t.Fatal("report path outside the workspace was accepted")
+	}
+}
+
+func TestInstallReportRedactsCredentialShapedPathsAndMessages(t *testing.T) {
+	manager, root := multiToolManager(t, &installRunner{}, CurrentPlatform().OS)
+	const secret = "fixture-install-report-secret"
+	manager.Root = filepath.Join(root, "token="+secret)
+	manager.ManagedDir = filepath.Join(manager.Root, ".local", "tools")
+	if err := os.MkdirAll(manager.Root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	report := InstallReport{
+		Root: manager.Root,
+		Results: []InstallResult{{
+			ToolID: "first-tool", Status: StatusFailed,
+			Path:    filepath.Join(manager.Root, "token="+secret, "first"),
+			Message: "install failed for token=" + secret,
+		}},
+	}
+	path, err := manager.WriteInstallReport(report, filepath.Join(".data", "reports", "redacted.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), secret) {
+		t.Fatalf("install report JSON leaked credential-shaped path or message: %s", data)
+	}
+	var decoded InstallReport
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatalf("install report JSON is invalid: %v; output=%s", err, data)
+	}
+	if !strings.Contains(decoded.Root, "[REDACTED]") || !strings.Contains(decoded.Results[0].Path, "[REDACTED]") || !strings.Contains(decoded.Results[0].Message, "[REDACTED]") {
+		t.Fatalf("install report fields were not redacted: %#v", decoded)
 	}
 }

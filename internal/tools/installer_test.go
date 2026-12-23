@@ -291,6 +291,32 @@ func TestInstallRejectsGroupWritableExistingManagedBinaryBeforeExecution(t *test
 	}
 }
 
+func TestWorkspacePathsAllowStickyWritableParent(t *testing.T) {
+	base := t.TempDir()
+	parent := filepath.Join(base, "sticky")
+	if err := os.Mkdir(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(parent, 0o1777); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&os.ModeSticky == 0 {
+		t.Skip("filesystem does not preserve the sticky bit")
+	}
+	root := filepath.Join(parent, "workspace")
+	if err := os.Mkdir(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := &Manager{Root: root, ManagedDir: filepath.Join(root, ".local", "tools")}
+	if _, _, err := manager.workspacePaths(); err != nil {
+		t.Fatalf("workspacePaths() rejected a root beneath a sticky parent: %v", err)
+	}
+}
+
 func withinRoot(root, path string) bool {
 	rel, err := filepath.Rel(root, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))

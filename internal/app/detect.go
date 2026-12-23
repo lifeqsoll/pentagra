@@ -182,7 +182,7 @@ func runQuestionnaire(input io.Reader, output io.Writer, questionnaire *wizard.Q
 			continue
 		}
 		if err != nil {
-			if _, writeErr := fmt.Fprintf(output, "%v\n", err); writeErr != nil {
+			if _, writeErr := fmt.Fprintf(output, "%s\n", security.EscapeTerminalControls(security.Redact(err.Error()))); writeErr != nil {
 				return writeErr
 			}
 		}
