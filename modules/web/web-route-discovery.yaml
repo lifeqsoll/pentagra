@@ -1,0 +1,25 @@
+id: web-route-discovery
+version: 0.1.0
+description: PENTAGRA built-in bounded same-origin GET route, form, and OpenAPI inventory; does not submit forms or invoke API operations. External Katana execution remains disabled until request-level egress enforcement is validated.
+status: implemented
+opt_in: true
+dependencies: []
+applicable_profiles: [web-application, rest-api]
+required_tools: []
+permissions: [network:connect, scope:explicit]
+risk_level: low
+activity: active
+timeout: 5m
+rate_limit: 4
+input_schema:
+  type: object
+  required: [target, port]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+output_schema:
+  type: object
+  properties:
+    routes: {type: array}
+    forms: {type: array}
+    api_operations: {type: array}

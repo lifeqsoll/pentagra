@@ -79,7 +79,13 @@ penta scan --profile network-service-audit --target AUTHORIZED_IP \
   --scope SCOPE.yaml --ack-authorized --json
 ```
 
-The web profile checks security headers and version metadata from scoped HEAD responses, sends one OPTIONS CORS preflight only when `OPTIONS` is allowed, and follows at most five root-response redirects manually. Each redirect hostname and resolved IP must pass the same scope checks; loops and changed out-of-scope DNS answers stop the chain. Fixed diagnostic GET checks run only when `GET` is allowed and read at most 4 KiB per response. Bodies are not stored.
+The web profile checks security headers and version metadata from scoped HEAD responses, sends one OPTIONS CORS preflight only when `OPTIONS` is allowed, and follows at most five root-response redirects manually. Each redirect hostname and resolved IP must pass the same scope checks; loops and changed out-of-scope DNS answers stop the chain. Fixed diagnostic GET checks run only when `GET` is allowed and read at most 4 KiB per response. Bodies are not stored. Route/form/OpenAPI inventory is available by explicitly selecting `web-route-discovery`; it uses bounded same-origin GET requests and does not submit forms or invoke API operations.
+
+```sh
+penta scan --profile rest-api --target https://AUTHORIZED_API_HOST \
+  --modules web-route-discovery --ports 443 --scope SCOPE.yaml \
+  --ack-authorized --json
+```
 
 The mail profile audits MX, SPF, DMARC, and DNSSEC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail. Add `--dkim-selector SELECTOR` once per known selector to query DKIM; PENTAGRA does not guess or enumerate selectors and omits the public-key value from reports.
 

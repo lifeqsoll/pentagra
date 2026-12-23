@@ -887,6 +887,54 @@ policy:
 	}
 }
 
+func TestScanDryRunCanSelectRouteDiscoveryWithoutNetworkOrStorage(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(root, "route-discovery-scope.yaml")
+	contents := `engagement:
+  name: local route discovery fixture
+  authorized: true
+targets:
+  domains: [app.example.test]
+policy:
+  passive: true
+  active_scanning: true
+  max_rate: 2
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [443]
+  allowed_methods: [DNS_QUERY, TLS_HANDSHAKE, HEAD, NUCLEI_HTTP_SAFE, GET]
+  allowed_categories: [dns, tls, http, vulnerability]
+`
+	if err := os.WriteFile(scopePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := newScanCommandWithDependencies(scanDependencies{})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "rest-api", "--target", "https://app.example.test", "--modules", "web-route-discovery", "--ports", "443", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("route discovery dry-run: %v; output=%s", err, output.String())
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatalf("decode route discovery plan: %v; output=%s", err, output.String())
+	}
+	found := false
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "web-route-discovery" {
+			found = task.Method == "GET" && task.Category == "http" && task.Port == 443 && task.InitialStatus == ""
+		}
+	}
+	if !found {
+		t.Fatalf("dry-run did not produce an authorized route-discovery GET: %#v", plan.Tasks)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created scan storage, stat error=%v", err)
+	}
+}
+
 func TestScanCLIPlansExplicitDKIMAndOptInAXFROptions(t *testing.T) {
 	t.Run("DKIM selector", func(t *testing.T) {
 		root := t.TempDir()

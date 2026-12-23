@@ -323,7 +323,7 @@ Acceptance: several saved scans can be selected independently; current scope is 
 
 Order: Block 0 → Block 1 → Block 2 and Block 7 in parallel → Block 3 → Blocks 4/5 → Block 6 → Block 8 → Block 9.
 
-Use exactly one subagent at a time. The subagent owns Block 7 only. The primary agent owns all other blocks and report-model integration points outside Block 7. Coordinate report fields through the plan before edits; avoid simultaneous changes to shared files. Future agents must read this plan and its implementation ledger before editing.
+Use exactly one subagent at a time. Assign each subagent one bounded block or review task and name the files it may change; the primary agent owns integration files outside that assignment. Coordinate shared report or planner fields through this plan before edits and avoid simultaneous changes to shared files. Future agents must read this plan and the private implementation journal before editing.
 
 ## Acceptance gates
 

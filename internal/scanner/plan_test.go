@@ -676,6 +676,45 @@ func TestBuildPlanWorksWithBuiltInWebProfileModules(t *testing.T) {
 	}
 }
 
+func TestWebRouteDiscoveryIsOptInUntilTheAdaptivePlannerSelectsIt(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, ok := registry.Get("web-route-discovery")
+	if !ok || !module.OptIn {
+		t.Fatalf("web-route-discovery module = %#v, found=%t; want implemented opt-in module", module, ok)
+	}
+
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "route discovery plan fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "HEAD", "TLS_HANDSHAKE", "NUCLEI_HTTP_SAFE"},
+			AllowedCategories: []string{"http", "tls", "dns", "vulnerability"},
+		},
+	}
+	targets := parsedTargets(t, "https://app.example.test")
+	defaultPlan, err := BuildPlanWithPorts("web-application", nil, nil, "standard", targets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range defaultPlan.Tasks {
+		if task.ModuleID == "web-route-discovery" {
+			t.Fatal("default web profile plan included route discovery before adaptive selection")
+		}
+	}
+
+	explicitPlan, err := BuildPlanWithPorts("web-application", []string{"web-route-discovery"}, nil, "standard", targets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(explicitPlan.Tasks) != 1 || explicitPlan.Tasks[0].ModuleID != "web-route-discovery" || explicitPlan.Tasks[0].Method != "GET" {
+		t.Fatalf("explicit route discovery plan = %#v; want one scoped GET task", explicitPlan.Tasks)
+	}
+}
+
 func TestBuildPlanCreatesExplicitlyScopedNmapTask(t *testing.T) {
 	registry, err := modules.LoadFS(builtinmodules.Builtins)
 	if err != nil {

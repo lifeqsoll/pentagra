@@ -36,6 +36,7 @@ import (
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	tlsadapter "penta/internal/scanner/adapters/tls"
+	webdiscoveryadapter "penta/internal/scanner/adapters/webdiscovery"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/storage"
@@ -642,6 +643,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
+		"web-route-discovery":         webdiscoveryadapter.Adapter{},
 		"panel-fingerprint":           proxyvpnadapter.PanelAdapter{},
 		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
 		"network-service-audit":       nmap.Adapter{Runner: runner},

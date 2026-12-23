@@ -26,6 +26,8 @@ import (
 	postgresadapter "penta/internal/scanner/adapters/postgres"
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
+	webdiscoveryadapter "penta/internal/scanner/adapters/webdiscovery"
+	"penta/internal/scope"
 	"penta/internal/storage"
 	"penta/internal/target"
 	builtinmodules "penta/modules"
@@ -378,6 +380,44 @@ func TestBuildScanAdaptersRegisterDNSSECAndOptInAXFRAdapters(t *testing.T) {
 	}
 	if _, ok := adapters["dns-zone-transfer"].(dnsauditadapter.AXFRAdapter); !ok {
 		t.Fatalf("dns-zone-transfer adapter = %T", adapters["dns-zone-transfer"])
+	}
+}
+
+func TestWebRouteDiscoveryIsRegisteredAndSelectableWithScopedGET(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("load module registry: %v", err)
+	}
+	module, ok := registry.Get("web-route-discovery")
+	if !ok || module.Status != modules.StatusImplemented || len(module.RequiredTools) != 0 {
+		t.Fatalf("web-route-discovery metadata = %#v, found=%t; want implemented in-process module", module, ok)
+	}
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	if _, ok := adapters["web-route-discovery"].(webdiscoveryadapter.Adapter); !ok {
+		t.Fatalf("web-route-discovery adapter = %T", adapters["web-route-discovery"])
+	}
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local integration fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET"}, AllowedCategories: []string{"http"},
+		},
+	}
+	plan, err := scanner.BuildPlanWithPorts("web-application", []string{"web-route-discovery"}, nil, "standard", parsedTargets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	if len(plan.Tasks) != 1 || plan.Tasks[0].ModuleID != "web-route-discovery" || plan.Tasks[0].Method != "GET" || plan.Tasks[0].Category != "http" || plan.Tasks[0].MaxResolvedAddresses < 1 {
+		t.Fatalf("route-discovery plan = %#v; want one authorized HTTP GET task", plan.Tasks)
 	}
 }
 

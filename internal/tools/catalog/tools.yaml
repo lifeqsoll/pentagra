@@ -195,7 +195,7 @@ tools:
     profiles: [web, enterprise]
     estimated_size_bytes: 83886080
     project_url: https://github.com/projectdiscovery/katana
-    warning: Crawling is disabled until a PENTA module implements scoped request handling.
+    warning: External Katana execution remains disabled; PENTAGRA uses a built-in bounded crawler while a Katana request-level egress boundary is unverified.
 
   - id: gobuster
     name: Gobuster
