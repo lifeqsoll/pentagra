@@ -152,7 +152,7 @@ Automatic BOLA/BFLA discovery:
 
 - Existing DNS inventory and DNSSEC modules.
 - Existing passive-subdomain-discovery/subfinder, only with explicit subdomain scope.
-- New Katana module for bounded GET-only crawling, form extraction, OpenAPI/Swagger discovery, and route metadata.
+- New bounded GET-only route-discovery adapter for forms, OpenAPI/Swagger discovery, and route metadata. Prefer a PENTAGRA in-process HTTP client so every request can pass the existing authorization/rate gate and handle redirects explicitly. Use the external Katana binary only if the enforcement proof in the next section succeeds; otherwise report Katana as unavailable/unused and do not invoke it.
 - No Katana automatic form fill, login submission, destructive action, or external-origin crawl by default.
 - OpenAPI/Swagger parsing is bounded by response size and task/time budget and produces route/parameter inventory, not automatic invocation of every operation.
 
@@ -232,16 +232,16 @@ Likely files: internal/scope, internal/config, new internal/authprofile, CLI wir
 
 Acceptance: secrets never persisted; default scope still denies unauthorized actions; wildcard and explicit targets have distinct tests.
 
-### Block 2 — Katana/OpenAPI route discovery (primary)
+### Block 2 — bounded route/OpenAPI discovery (primary)
 
-Likely files: modules/web, profiles/web, internal/scanner/adapters/katana (new), adapter registration, Tool Manager catalog.
+Likely files: modules/web, profiles/web, a bounded route-discovery adapter (new), adapter registration, Tool Manager catalog.
 
-- Implement bounded route/form/spec discovery with GET-only policy.
+- Implement bounded route/form/spec discovery with GET-only policy. The implementation may be in-process instead of invoking Katana if that is what makes per-request PENTAGRA enforcement auditable.
 - Parse strict structured output; sanitize URL and response metadata.
 - Feed discovered in-scope hosts/routes into the next plan phase.
 - Keep external-origin and out-of-scope discoveries as skipped evidence.
 
-Acceptance: fixture crawler discovery produces stable route IDs, respects depth/page/time budgets, and cannot submit forms or crawl external targets.
+Acceptance: fixture crawler discovery produces stable route IDs, respects depth/page/time/response-size/rate/host budgets, manually validates every redirect and DNS/host transition, and cannot submit forms or crawl external targets. Any external crawler path remains disabled until it independently passes the same enforcement tests.
 
 ### Block 3 — ZAP adapter and request enforcement (primary)
 
