@@ -8,6 +8,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
+	"penta/internal/report"
 	"penta/internal/storage"
 )
 
@@ -18,6 +19,12 @@ type savedLoaded struct {
 	err        error
 }
 type savedBrowser struct {
+	column   int
+	read     ReadReport
+	preview  bool
+	document []string
+	opts     report.MarkdownOptions
+
 	load                         ListAudits
 	cancel                       context.CancelFunc
 	generation                   uint64
@@ -49,6 +56,24 @@ func (m *HomeModel) startSaved() tea.Cmd {
 }
 func (m HomeModel) updateSaved(key string) (tea.Model, tea.Cmd) {
 	s := &m.saved
+	if s.preview {
+		var cmd tea.Cmd
+		switch key {
+		case "esc", "q":
+			s.stop()
+			s.preview = false
+			s.document = nil
+			s.offset = 0
+		case "left", "right", "down", "pgdown", "up", "pgup", "home", "end":
+			s.scrollReport(key)
+		case "l", "v":
+			if s.cancel == nil {
+				s.changeReportOption(key)
+				cmd = s.startReport()
+			}
+		}
+		return m, cmd
+	}
 	switch key {
 	case "esc", "q":
 		if s.detail {
@@ -65,6 +90,10 @@ func (m HomeModel) updateSaved(key string) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case "enter":
+		if s.detail && s.read != nil {
+			cmd := s.startReport()
+			return m, cmd
+		}
 		s.detail = len(s.rows) > 0 && !s.failed
 	case "down":
 		if s.detail {
@@ -87,7 +116,7 @@ func (s savedBrowser) details() []string {
 	if !a.LastUpdatedAt.IsZero() {
 		updated = a.LastUpdatedAt.UTC().Format(time.RFC3339)
 	}
-	lines := []string{a.ID, a.EngagementName, a.ProfileID + " · " + a.Status, "Updated: " + updated, fmt.Sprintf("Attempt %d · %s", a.LatestAttemptNumber, a.LatestAttemptStatus), "Coverage: " + a.Coverage, fmt.Sprintf("Completed: %d/%d recorded tasks", a.Tasks.Completed, a.Tasks.Total), fmt.Sprintf("Pending: %d · Running: %d", a.Tasks.Pending, a.Tasks.Running), fmt.Sprintf("Failed: %d · Skipped: %d", a.Tasks.Failed, a.Tasks.Skipped)}
+	lines := []string{a.ID, a.EngagementName, a.ProfileID + " · " + a.Status, "Updated: " + updated, fmt.Sprintf("Attempt %d · %s", a.LatestAttemptNumber, a.LatestAttemptStatus), "Coverage: " + a.Coverage, fmt.Sprintf("Completed: %d/%d recorded tasks", a.Tasks.Completed, a.Tasks.Total), fmt.Sprintf("Pending: %d · Running: %d", a.Tasks.Pending, a.Tasks.Running), fmt.Sprintf("Failed: %d · Cancelled: %d · Skipped: %d", a.Tasks.Failed, a.Tasks.Cancelled, a.Tasks.Skipped)}
 	if a.LastReason != "" {
 		lines = append(lines, "Reason: "+a.LastReason)
 	}
@@ -115,6 +144,8 @@ func (s savedBrowser) view() string {
 	switch {
 	case s.cancel != nil:
 		lines = append(lines, "Loading…")
+	case s.preview:
+		return s.reportView(w, h)
 	case s.failed:
 		lines = append(lines, "Could not read saved audits.")
 	case len(s.rows) == 0:
@@ -123,6 +154,9 @@ func (s savedBrowser) view() string {
 		details := s.details()
 		lines = append(lines, details[min(s.offset, len(details)-1):]...)
 		footer = "↑/↓ Scroll · Esc Back"
+		if s.read != nil {
+			footer = "Enter Report · " + footer
+		}
 	default:
 		size := max(1, h-2)
 		start := s.index / size * size

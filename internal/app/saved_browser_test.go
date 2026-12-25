@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,5 +49,33 @@ func TestSavedBrowserReadsExistingWorkspace(t *testing.T) {
 		if row.Coverage != map[string]string{"scan-a": "partial", "scan-b": "unknown"}[row.ID] {
 			t.Fatal(row)
 		}
+	}
+}
+
+func TestSavedReportPreview(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	ctx := context.Background()
+	db, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	now := time.Now().UTC()
+	for _, id := range []string{"alpha", "beta"} {
+		if err := db.CreateScan(ctx, storage.ScanRecord{ID: id, EngagementID: "eng-test", EngagementName: "local", ProfileID: "linux-vps", Status: "running", ScopeYAML: "fixture", Targets: []string{"local"}, StartedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.PersistScanReport(ctx, "alpha", "eng-test", report.Report{ID: "alpha", GeneratedAt: now, Title: "Example token=superprivate"}); err != nil {
+		t.Fatal(err)
+	}
+	opts := report.MarkdownOptions{Variant: report.ReportVariantTechnical, Language: report.ReportLanguageAll}
+	doc, err := readSavedReport(ctx, "alpha", opts)
+	if err != nil || !strings.Contains(doc, "Технический отчёт") || !strings.Contains(doc, "Technical Report") || strings.Contains(doc, "superprivate") {
+		t.Fatalf("unexpected report: %v %.140s", err, doc)
+	}
+	if doc, err := readSavedReport(ctx, "beta", opts); err == nil || doc != "" {
+		t.Fatal("missing report was displayed")
 	}
 }

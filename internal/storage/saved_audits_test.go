@@ -136,3 +136,42 @@ func createSavedAuditForTest(t *testing.T, store *Store, scanID, engagementID, e
 		t.Fatalf("CreateScan(%s): %v", scanID, err)
 	}
 }
+
+func TestSavedAuditAttemptBoundaries(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	createSavedAuditForTest(t, db, "older", "eng", "Example", "linux-vps", now, "local")
+	createSavedAuditForTest(t, db, "newer", "eng", "Example", "linux-vps", now.Add(time.Nanosecond), "local")
+	rows, err := db.ListSavedAudits(ctx, 1)
+	if err != nil || len(rows) != 1 || rows[0].ID != "newer" {
+		t.Errorf("fractional ordering %v %v", rows, err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO scan_reports(scan_id,report_json,updated_at) VALUES ('newer','{"coverage":{"state":"full"},"reproducibility":{"attempt_number":1}}',?)`, formatTime(now)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`UPDATE scan_attempts SET status='completed' WHERE scan_id='newer'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`INSERT INTO scan_attempts(scan_id, attempt_number,status,started_at,scope_reference,configuration_digest,schema_version,ownership_protocol,summary) VALUES ('newer',2,'running',?,'','','v1','','{}')`, formatTime(now.Add(time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	for i, reason := range []string{"older", "cancelled https://example.test/personal?name=Alice"} {
+		at := now.Add(2*time.Second + time.Duration(i))
+		if err := db.UpsertTask(ctx, "newer", TaskRecord{ID: fmt.Sprintf("task-%d", 1-i), ModuleID: "inventory", Status: "cancelled", StartedAt: now, CompletedAt: at, Reason: reason}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err = db.ListSavedAudits(ctx, 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatal(rows, err)
+	}
+	a := rows[0]
+	if a.Coverage != "unknown" || a.Tasks.Cancelled != 2 || a.Tasks.Failed != 0 || !a.LastUpdatedAt.Equal(now.Add(2*time.Second+1)) || a.LastReason != "cancelled [REDACTED]" {
+		t.Errorf("unexpected summary %+v", a)
+	}
+}

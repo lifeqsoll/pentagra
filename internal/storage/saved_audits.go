@@ -29,6 +29,7 @@ type SavedAuditTaskCounts struct {
 	Running   int `json:"running"`
 	Terminal  int `json:"terminal"`
 	Completed int `json:"completed"`
+	Cancelled int `json:"cancelled"`
 	Failed    int `json:"failed"`
 	Skipped   int `json:"skipped"`
 }
@@ -65,6 +66,8 @@ func (store *Store) ListSavedAudits(ctx context.Context, limit int) ([]SavedAudi
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// formatTime writes UTC RFC3339Nano. Strip Z before lexical comparisons
+	// so exact seconds sort before their fractions, including nanosecond ties.
 	query := `
 WITH task_stats AS (
 	SELECT scan_id,
@@ -73,27 +76,29 @@ WITH task_stats AS (
 		SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running,
 		SUM(CASE WHEN status NOT IN ('pending','running') THEN 1 ELSE 0 END) AS terminal,
 		SUM(CASE WHEN status='completed' THEN 1 ELSE 0 END) AS completed,
-		SUM(CASE WHEN status LIKE 'failed%' OR status='cancelled' THEN 1 ELSE 0 END) AS failed,
+		SUM(CASE WHEN status LIKE 'failed%' THEN 1 ELSE 0 END) AS failed,
+ SUM(CASE WHEN status='cancelled' THEN 1 ELSE 0 END) AS cancelled,
 		SUM(CASE WHEN status LIKE 'skipped%' OR status IN ('denied_scope','blocked_dependency') THEN 1 ELSE 0 END) AS skipped,
-		MAX(COALESCE(completed_at, started_at, '')) AS latest_task_at
+		MAX(rtrim(COALESCE(completed_at, started_at, ''),'Z')) AS latest_task_at
 	FROM tasks GROUP BY scan_id
 ), latest_task_reason AS (
 	SELECT scan_id, error FROM (
 		SELECT scan_id, error,
-			ROW_NUMBER() OVER (PARTITION BY scan_id ORDER BY COALESCE(completed_at, started_at, '') DESC, id DESC) AS row_number
+			ROW_NUMBER() OVER (PARTITION BY scan_id ORDER BY rtrim(COALESCE(completed_at, started_at, ''),'Z') DESC, id DESC) AS row_number
 		FROM tasks WHERE error IS NOT NULL AND trim(error)<>''
 	) WHERE row_number=1
 )
 SELECT s.id, s.engagement_id, e.name, COALESCE(s.profile_id,''), s.status, s.targets_json,
 	COALESCE(a.attempt_number,0), COALESCE(a.status,''),
-	MAX(COALESCE(s.started_at,''), COALESCE(s.completed_at,''), COALESCE(a.started_at,''), COALESCE(a.completed_at,''), COALESCE(ts.latest_task_at,'')) AS updated_at,
+	MAX(rtrim(COALESCE(s.started_at,''),'Z'), rtrim(COALESCE(s.completed_at,''),'Z'), rtrim(COALESCE(a.started_at,''),'Z'), rtrim(COALESCE(a.completed_at,''),'Z'), COALESCE(ts.latest_task_at,'')) AS updated_at,
 	COALESCE(ts.total,0), COALESCE(ts.pending,0), COALESCE(ts.running,0), COALESCE(ts.terminal,0),
-	COALESCE(ts.completed,0), COALESCE(ts.failed,0), COALESCE(ts.skipped,0),
+	COALESCE(ts.completed,0), COALESCE(ts.failed,0), COALESCE(ts.cancelled,0), COALESCE(ts.skipped,0),
 	COALESCE(ltr.error,''), s.summary,
  CASE WHEN json_valid(r.report_json) THEN
- CASE json_extract(r.report_json,'$.coverage.state')
+ CASE WHEN COALESCE(json_extract(r.report_json,'$.reproducibility.attempt_number'),1) != COALESCE(a.attempt_number,1)
+ THEN 'unknown' ELSE CASE json_extract(r.report_json,'$.coverage.state')
  WHEN 'partial' THEN 'partial' WHEN 'full' THEN 'full' WHEN 'none' THEN 'none'
- ELSE 'unknown' END ELSE 'unknown' END
+ ELSE 'unknown' END END ELSE 'unknown' END
 FROM scans s
 LEFT JOIN scan_reports r ON r.scan_id=s.id
 JOIN engagements e ON e.id=s.engagement_id
@@ -116,11 +121,11 @@ LIMIT ?`
 			&item.ID, &item.EngagementID, &item.EngagementName, &item.ProfileID, &item.Status, &targetsJSON,
 			&item.LatestAttemptNumber, &item.LatestAttemptStatus, &updatedAt,
 			&item.Tasks.Total, &item.Tasks.Pending, &item.Tasks.Running, &item.Tasks.Terminal,
-			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Skipped, &taskReason, &summary, &item.Coverage,
+			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Cancelled, &item.Tasks.Skipped, &taskReason, &summary, &item.Coverage,
 		); err != nil {
 			return nil, fmt.Errorf("read saved audit: %w", err)
 		}
-		item.LastUpdatedAt, err = parseTime(updatedAt)
+		item.LastUpdatedAt, err = parseTime(updatedAt + "Z")
 		if err != nil {
 			return nil, fmt.Errorf("parse saved-audit update time: %w", err)
 		}
@@ -214,7 +219,13 @@ func safeSavedAuditReason(reason string) string {
 		}
 		return character
 	}, redacted)
-	clean := strings.Join(strings.Fields(redacted), " ")
+	words := strings.Fields(redacted)
+	for i, word := range words {
+		if strings.Contains(word, "://") || strings.HasPrefix(word, "/") || strings.Contains(word, "?") {
+			words[i] = "[REDACTED]"
+		}
+	}
+	clean := strings.Join(words, " ")
 	if clean == "" {
 		return ""
 	}
