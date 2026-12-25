@@ -119,6 +119,14 @@ func (s Scope) Authorize(req Request) error {
 		if !s.Policy.Passive {
 			return deny("passive collection is disabled by policy")
 		}
+		if strings.EqualFold(strings.TrimSpace(req.Method), "SUBDOMAIN_DISCOVERY") {
+			if !s.Policy.SubdomainDiscovery {
+				return deny("subdomain discovery is not authorized by policy")
+			}
+			if !hasExplicitDomainGrant(s.Targets, req.Host) {
+				return deny("subdomain discovery requires an explicitly included domain root")
+			}
+		}
 		if req.Category != "" && len(s.Policy.AllowedCategories) > 0 && !containsFold(s.Policy.AllowedCategories, req.Category) {
 			return deny("category is not allowed")
 		}
@@ -129,6 +137,16 @@ func (s Scope) Authorize(req Request) error {
 		}
 		if req.Action == ActionAuthenticated && !s.Policy.AuthenticatedAudit {
 			return deny("authenticated audit is not enabled by policy")
+		}
+		method := strings.ToUpper(strings.TrimSpace(req.Method))
+		if method == "POST" && !s.Policy.AllowPost {
+			return deny("POST is not authorized by policy")
+		}
+		if method == "POST" && !req.ConfirmPost {
+			return deny("POST requires explicit operator confirmation")
+		}
+		if method == "PUT" || method == "PATCH" || method == "DELETE" {
+			return deny(fmt.Sprintf("state-changing method %s is unsupported", method))
 		}
 		if req.Port < 1 || req.Port > 65535 || !containsPort(s.Policy.AllowedPorts, req.Port) {
 			return deny("port is not allowed")
@@ -213,6 +231,20 @@ func targetMatches(targets Targets, rawHost string) bool {
 	}
 	for _, grant := range targets.Domains {
 		if domainMatches(normalized, grant) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasExplicitDomainGrant(targets Targets, rawHost string) bool {
+	host, err := normalizeDomain(rawHost, false)
+	if err != nil {
+		return false
+	}
+	for _, grant := range targets.Domains {
+		normalized, err := normalizeDomain(grant, true)
+		if err == nil && !strings.HasPrefix(normalized, "*.") && normalized == host {
 			return true
 		}
 	}

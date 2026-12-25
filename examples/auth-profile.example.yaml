@@ -1,0 +1,25 @@
+# Copy this file to a private location and set mode 0600 before validation.
+# Credential values stay in the environment and are never written here.
+version: 1
+id: client-test-accounts
+origin: https://app.example.test
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_A_TOKEN
+  - id: user_b
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_B_TOKEN
+  - id: admin
+    role: admin
+    auth:
+      type: cookie-env
+      cookie_env: PENTA_ADMIN_COOKIE
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []

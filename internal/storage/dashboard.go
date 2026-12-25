@@ -19,16 +19,18 @@ import (
 )
 
 const (
-	maxGraphNodes       = 50000
-	maxGraphEdges       = 100000
-	maxDashboardScans   = 100
-	maxDashboardNotes   = 200
-	maxDashboardHistory = 500
-	maxNoteExportCount  = 5000
-	maxNoteExportFiles  = 5000
-	maxNoteExportBytes  = 32 << 20
-	maxNoteTitleBytes   = 512
-	maxNoteContentBytes = 256 << 10
+	maxGraphNodes              = 50000
+	maxGraphEdges              = 100000
+	maxDashboardScans          = 100
+	maxDashboardNotes          = 200
+	maxDashboardHistory        = 500
+	maxNoteExportCount         = 5000
+	maxNoteExportFiles         = 5000
+	maxNoteExportBytes         = 32 << 20
+	maxNoteTitleBytes          = 512
+	maxNoteContentBytes        = 256 << 10
+	maxNoteTagsJSONBytes       = 16 << 10
+	maxDashboardNoteReferences = 1024
 )
 
 var ErrDashboardNoteExportLimit = errors.New("dashboard note export limit exceeded")
@@ -582,6 +584,9 @@ func (store *Store) SaveDashboardNote(ctx context.Context, input DashboardNote) 
 	}
 	input.Title = security.Redact(input.Title)
 	input.Content = security.Redact(input.Content)
+	if len(input.Title) > maxNoteTitleBytes || len(input.Content) > maxNoteContentBytes {
+		return DashboardNote{}, errors.New("redacted note exceeds its size limit")
+	}
 	input.Tags = normalizeDashboardTags(input.Tags)
 	if input.ID == "" {
 		id, err := newID()
@@ -598,6 +603,9 @@ func (store *Store) SaveDashboardNote(ctx context.Context, input DashboardNote) 
 		}
 	}
 	links = filteredLinks
+	if len(links) > maxDashboardNoteReferences {
+		return DashboardNote{}, fmt.Errorf("note may have at most %d wiki links", maxDashboardNoteReferences)
+	}
 	now := time.Now().UTC()
 	tagsJSON, err := json.Marshal(input.Tags)
 	if err != nil {
@@ -648,17 +656,29 @@ func (store *Store) SaveDashboardNote(ctx context.Context, input DashboardNote) 
 		}
 	}
 	var revision int
-	var previousTitle, previousContent, previousTags string
-	err = tx.QueryRowContext(ctx, `SELECT revision, title, content, tags_json FROM note_versions WHERE note_id=? ORDER BY revision DESC LIMIT 1`, input.ID).Scan(&revision, &previousTitle, &previousContent, &previousTags)
+	var previousTitle, previousContent, previousTags sql.NullString
+	var previousTitleLength, previousContentLength, previousTagsLength int
+	err = tx.QueryRowContext(ctx, `SELECT revision,
+		CASE WHEN length(CAST(title AS BLOB)) <= ? THEN title ELSE NULL END,
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		CASE WHEN length(CAST(tags_json AS BLOB)) <= ? THEN tags_json ELSE NULL END,
+		length(CAST(title AS BLOB)), length(CAST(content AS BLOB)), length(CAST(tags_json AS BLOB))
+		FROM note_versions WHERE note_id=? ORDER BY revision DESC LIMIT 1`, maxNoteTitleBytes, maxNoteContentBytes, maxNoteTagsJSONBytes, input.ID).
+		Scan(&revision, &previousTitle, &previousContent, &previousTags, &previousTitleLength, &previousContentLength, &previousTagsLength)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return DashboardNote{}, fmt.Errorf("read note history: %w", err)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		revision = 1
-	} else if previousTitle == input.Title && previousContent == input.Content && previousTags == string(tagsJSON) {
-		revision = 0
 	} else {
-		revision++
+		if !previousTitle.Valid || !previousContent.Valid || !previousTags.Valid || previousTitleLength > maxNoteTitleBytes || previousContentLength > maxNoteContentBytes || previousTagsLength > maxNoteTagsJSONBytes {
+			return DashboardNote{}, errors.New("stored note history size is invalid")
+		}
+		if previousTitle.String == input.Title && previousContent.String == input.Content && previousTags.String == string(tagsJSON) {
+			revision = 0
+		} else {
+			revision++
+		}
 	}
 	if revision > 0 {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO note_versions(note_id, revision, title, content, tags_json, updated_at) VALUES (?, ?, ?, ?, ?, ?)`, input.ID, revision, input.Title, input.Content, string(tagsJSON), formatTime(now)); err != nil {
@@ -770,6 +790,9 @@ func extractWikiLinks(content string) []string {
 		if _, exists := seen[key]; exists {
 			continue
 		}
+		if len(result) >= maxDashboardNoteReferences {
+			return append(result, target)
+		}
 		seen[key] = struct{}{}
 		result = append(result, target)
 	}
@@ -791,13 +814,26 @@ func (store *Store) ListDashboardNotes(ctx context.Context, search string, limit
 	if limit < 1 || limit > maxDashboardNotes {
 		return nil, fmt.Errorf("note list limit must be 1..%d", maxDashboardNotes)
 	}
-	query := `SELECT id, title, content, created_at, updated_at FROM notes`
-	args := []any{}
-	if strings.TrimSpace(search) != "" {
-		query += ` WHERE instr(lower(title),lower(?))>0 OR instr(lower(content),lower(?))>0`
-		args = append(args, strings.TrimSpace(search), strings.TrimSpace(search))
+	var oversized int
+	if err := store.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notes WHERE length(CAST(id AS BLOB)) > 128 OR length(CAST(title AS BLOB)) > ? OR length(CAST(content AS BLOB)) > ? OR length(CAST(created_at AS BLOB)) > 64 OR length(CAST(updated_at AS BLOB)) > 64)`, maxNoteTitleBytes, maxNoteContentBytes).Scan(&oversized); err != nil {
+		return nil, fmt.Errorf("check dashboard note sizes: %w", err)
 	}
-	query += ` ORDER BY updated_at DESC, id LIMIT ?`
+	if oversized != 0 {
+		return nil, errors.New("stored dashboard note size is invalid")
+	}
+	query := `SELECT CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE NULL END,
+		CASE WHEN length(CAST(title AS BLOB)) <= ? THEN title ELSE NULL END,
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE NULL END,
+		CASE WHEN length(CAST(updated_at AS BLOB)) <= 64 THEN updated_at ELSE NULL END,
+		length(CAST(id AS BLOB)), length(CAST(title AS BLOB)), length(CAST(content AS BLOB)), length(CAST(created_at AS BLOB)), length(CAST(updated_at AS BLOB)) FROM notes`
+	args := []any{maxNoteTitleBytes, maxNoteContentBytes}
+	if strings.TrimSpace(search) != "" {
+		query += ` WHERE length(CAST(title AS BLOB)) <= ? AND length(CAST(content AS BLOB)) <= ? AND length(CAST(created_at AS BLOB)) <= 64 AND length(CAST(updated_at AS BLOB)) <= 64 AND (instr(lower(title),lower(?))>0 OR instr(lower(content),lower(?))>0)`
+		args = append(args, maxNoteTitleBytes, maxNoteContentBytes, strings.TrimSpace(search), strings.TrimSpace(search))
+	}
+	query += ` ORDER BY CASE WHEN length(CAST(updated_at AS BLOB)) <= 64 THEN updated_at ELSE '' END DESC,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?`
 	args = append(args, limit)
 	rows, err := store.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -807,16 +843,24 @@ func (store *Store) ListDashboardNotes(ctx context.Context, search string, limit
 	result := make([]DashboardNote, 0)
 	for rows.Next() {
 		var note DashboardNote
-		var created, updated string
-		if err := rows.Scan(&note.ID, &note.Title, &note.Content, &created, &updated); err != nil {
+		var noteID, title, content, createdAt, updatedAt sql.NullString
+		var idLength, titleLength, contentLength, createdLength, updatedLength int
+		if err := rows.Scan(&noteID, &title, &content, &createdAt, &updatedAt, &idLength, &titleLength, &contentLength, &createdLength, &updatedLength); err != nil {
 			return nil, fmt.Errorf("read dashboard note: %w", err)
 		}
-		note.Title, note.Content = security.Redact(note.Title), security.Redact(note.Content)
-		note.CreatedAt, err = parseTime(created)
+		if !noteID.Valid || idLength < 1 || idLength > 128 || !stableIDPattern.MatchString(noteID.String) || titleLength < 1 || titleLength > maxNoteTitleBytes || contentLength < 0 || contentLength > maxNoteContentBytes || createdLength < 1 || createdLength > 64 || updatedLength < 1 || updatedLength > 64 || !title.Valid || !content.Valid || !createdAt.Valid || !updatedAt.Valid {
+			return nil, errors.New("stored dashboard note size is invalid")
+		}
+		note.ID = noteID.String
+		note.Title, note.Content = security.Redact(title.String), security.Redact(content.String)
+		if len(note.Title) > maxNoteTitleBytes || len(note.Content) > maxNoteContentBytes {
+			return nil, errors.New("redacted dashboard note exceeds its size limit")
+		}
+		note.CreatedAt, err = parseTime(createdAt.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse note created_at: %w", err)
 		}
-		note.UpdatedAt, err = parseTime(updated)
+		note.UpdatedAt, err = parseTime(updatedAt.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse note updated_at: %w", err)
 		}
@@ -837,7 +881,45 @@ func (store *Store) ListDashboardNotes(ctx context.Context, search string, limit
 }
 
 func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]DashboardNote, error) {
-	rows, err := store.db.QueryContext(ctx, `SELECT id, title, content, created_at, updated_at FROM notes ORDER BY lower(title), id LIMIT ?`, maxNoteExportCount+1)
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin note export snapshot: %w", err)
+	}
+	defer tx.Rollback()
+	var oversized int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notes WHERE length(CAST(id AS BLOB)) > 128 OR length(CAST(title AS BLOB)) > ? OR length(CAST(content AS BLOB)) > ? OR length(CAST(created_at AS BLOB)) > 64 OR length(CAST(updated_at AS BLOB)) > 64)`, maxNoteTitleBytes, maxNoteContentBytes).Scan(&oversized); err != nil {
+		return nil, fmt.Errorf("check note export sizes: %w", err)
+	}
+	if oversized != 0 {
+		return nil, fmt.Errorf("%w: note field size", ErrDashboardNoteExportLimit)
+	}
+	var tooManyNotes int
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM notes LIMIT 1 OFFSET ?)`, maxNoteExportCount).Scan(&tooManyNotes); err != nil {
+		return nil, fmt.Errorf("check note count for export: %w", err)
+	}
+	if tooManyNotes != 0 {
+		return nil, fmt.Errorf("%w: note count", ErrDashboardNoteExportLimit)
+	}
+	var rawNoteBytes int64
+	if err := tx.QueryRowContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT COALESCE(SUM(length(CAST(n.title AS BLOB)) + length(CAST(n.content AS BLOB))), 0)
+		FROM notes n JOIN export_notes e ON e.id=n.id`, maxNoteTitleBytes, maxNoteExportCount).Scan(&rawNoteBytes); err != nil {
+		return nil, fmt.Errorf("check raw note export bytes: %w", err)
+	}
+	if rawNoteBytes < 0 || rawNoteBytes > maxNoteExportBytes {
+		return nil, fmt.Errorf("%w: raw note bytes", ErrDashboardNoteExportLimit)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE NULL END,
+		CASE WHEN length(CAST(title AS BLOB)) <= ? THEN title ELSE NULL END,
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE NULL END,
+		CASE WHEN length(CAST(updated_at AS BLOB)) <= 64 THEN updated_at ELSE NULL END,
+		length(CAST(id AS BLOB)), length(CAST(title AS BLOB)), length(CAST(content AS BLOB)), length(CAST(created_at AS BLOB)), length(CAST(updated_at AS BLOB))
+		FROM notes ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?`, maxNoteTitleBytes, maxNoteContentBytes, maxNoteTitleBytes, maxNoteExportCount)
 	if err != nil {
 		return nil, fmt.Errorf("query notes for export: %w", err)
 	}
@@ -846,20 +928,28 @@ func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]Dashboar
 	totalBytes := 0
 	for rows.Next() {
 		var note DashboardNote
-		var created, updated string
-		if err := rows.Scan(&note.ID, &note.Title, &note.Content, &created, &updated); err != nil {
+		var noteID, title, content, created, updated sql.NullString
+		var idLength, titleLength, contentLength, createdLength, updatedLength int
+		if err := rows.Scan(&noteID, &title, &content, &created, &updated, &idLength, &titleLength, &contentLength, &createdLength, &updatedLength); err != nil {
 			return nil, fmt.Errorf("read note for export: %w", err)
 		}
-		totalBytes += len(note.Title) + len(note.Content)
-		if totalBytes > maxNoteExportBytes || len(result) >= maxNoteExportCount {
+		if len(result) >= maxNoteExportCount || idLength < 1 || idLength > 128 || titleLength < 1 || titleLength > maxNoteTitleBytes || contentLength < 0 || contentLength > maxNoteContentBytes || createdLength < 1 || createdLength > 64 || updatedLength < 1 || updatedLength > 64 || !noteID.Valid || !title.Valid || !content.Valid || !created.Valid || !updated.Valid || !stableIDPattern.MatchString(noteID.String) {
 			return nil, fmt.Errorf("%w: note count or size", ErrDashboardNoteExportLimit)
 		}
-		note.Title, note.Content = security.Redact(note.Title), security.Redact(note.Content)
-		note.CreatedAt, err = parseTime(created)
+		note.ID = noteID.String
+		note.Title, note.Content = security.Redact(title.String), security.Redact(content.String)
+		if len(note.Title) > maxNoteTitleBytes || len(note.Content) > maxNoteContentBytes {
+			return nil, fmt.Errorf("%w: redacted note size", ErrDashboardNoteExportLimit)
+		}
+		totalBytes += len(note.Title) + len(note.Content)
+		if totalBytes > maxNoteExportBytes {
+			return nil, fmt.Errorf("%w: redacted archive size", ErrDashboardNoteExportLimit)
+		}
+		note.CreatedAt, err = parseTime(created.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse exported note created_at: %w", err)
 		}
-		note.UpdatedAt, err = parseTime(updated)
+		note.UpdatedAt, err = parseTime(updated.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse exported note updated_at: %w", err)
 		}
@@ -879,17 +969,42 @@ func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]Dashboar
 		ids[result[index].ID] = index
 		result[index].Tags = []string{}
 	}
-	tagRows, err := store.db.QueryContext(ctx, `SELECT note_id, tag FROM note_tags ORDER BY note_id, lower(tag)`)
+	var excessiveTagNote int
+	if err := tx.QueryRowContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT EXISTS(SELECT 1 FROM export_notes n WHERE EXISTS(SELECT 1 FROM note_tags t WHERE t.note_id=n.id LIMIT 1 OFFSET 32))`, maxNoteTitleBytes, maxNoteExportCount).Scan(&excessiveTagNote); err != nil {
+		return nil, fmt.Errorf("check note export tag counts: %w", err)
+	}
+	if excessiveTagNote != 0 {
+		return nil, fmt.Errorf("%w: note tag count", ErrDashboardNoteExportLimit)
+	}
+	tagRows, err := tx.QueryContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT t.note_id, CASE WHEN length(CAST(t.tag AS BLOB)) <= 64 THEN t.tag ELSE NULL END, length(CAST(t.tag AS BLOB))
+		FROM note_tags t JOIN export_notes n ON n.id=t.note_id
+		ORDER BY t.note_id, CASE WHEN length(CAST(t.tag AS BLOB)) <= 64 THEN lower(t.tag) ELSE '' END, t.rowid LIMIT ?`, maxNoteTitleBytes, maxNoteExportCount, maxNoteExportCount*32+1)
 	if err != nil {
 		return nil, fmt.Errorf("query note tags for export: %w", err)
 	}
 	for tagRows.Next() {
-		var noteID, tag string
-		if err := tagRows.Scan(&noteID, &tag); err != nil {
+		var noteID string
+		var tag sql.NullString
+		var tagLength int
+		if err := tagRows.Scan(&noteID, &tag, &tagLength); err != nil {
 			return nil, fmt.Errorf("read exported note tag: %w", err)
 		}
 		if index, exists := ids[noteID]; exists {
-			result[index].Tags = append(result[index].Tags, security.Redact(tag))
+			redactedTag := security.Redact(tag.String)
+			if !tag.Valid || tagLength < 1 || tagLength > 64 || len(redactedTag) > 64 || len(result[index].Tags) >= 32 {
+				return nil, fmt.Errorf("%w: note tag size or count", ErrDashboardNoteExportLimit)
+			}
+			totalBytes += len(redactedTag)
+			if totalBytes > maxNoteExportBytes {
+				return nil, fmt.Errorf("%w: redacted archive size", ErrDashboardNoteExportLimit)
+			}
+			result[index].Tags = append(result[index].Tags, redactedTag)
 		}
 	}
 	if err := tagRows.Err(); err != nil {
@@ -898,16 +1013,52 @@ func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]Dashboar
 	if err := tagRows.Close(); err != nil {
 		return nil, fmt.Errorf("close note tags for export: %w", err)
 	}
-	attachmentRows, err := store.db.QueryContext(ctx, `SELECT note_id, id, filename, content_type, size, sha256, created_at, content FROM note_attachments ORDER BY note_id, lower(filename), filename`)
+	var tooManyAttachments int
+	if err := tx.QueryRowContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT EXISTS(SELECT 1 FROM note_attachments a JOIN export_notes n ON n.id=a.note_id LIMIT 1 OFFSET ?)`, maxNoteTitleBytes, maxNoteExportCount, maxNoteExportFiles).Scan(&tooManyAttachments); err != nil {
+		return nil, fmt.Errorf("check note attachment export count: %w", err)
+	}
+	if tooManyAttachments != 0 {
+		return nil, fmt.Errorf("%w: raw attachment count", ErrDashboardNoteExportLimit)
+	}
+	var rawAttachmentBytes int64
+	if err := tx.QueryRowContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT COALESCE(SUM(length(CAST(a.content AS BLOB))), 0)
+		FROM note_attachments a JOIN export_notes n ON n.id=a.note_id`, maxNoteTitleBytes, maxNoteExportCount).Scan(&rawAttachmentBytes); err != nil {
+		return nil, fmt.Errorf("check raw note attachment export bytes: %w", err)
+	}
+	if rawAttachmentBytes < 0 || rawAttachmentBytes > maxNoteExportBytes {
+		return nil, fmt.Errorf("%w: raw attachment bytes", ErrDashboardNoteExportLimit)
+	}
+	attachmentRows, err := tx.QueryContext(ctx, `WITH export_notes AS (SELECT id FROM notes
+		ORDER BY CASE WHEN length(CAST(title AS BLOB)) <= ? THEN lower(title) ELSE '' END,
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE '' END LIMIT ?)
+		SELECT a.note_id, CASE WHEN length(CAST(a.id AS BLOB)) <= 128 THEN a.id ELSE NULL END,
+			CASE WHEN length(CAST(a.filename AS BLOB)) <= 255 THEN a.filename ELSE NULL END,
+			CASE WHEN length(CAST(a.content_type AS BLOB)) <= 128 THEN a.content_type ELSE NULL END,
+			a.size,
+			CASE WHEN length(CAST(a.sha256 AS BLOB)) <= 64 THEN a.sha256 ELSE NULL END,
+			CASE WHEN length(CAST(a.created_at AS BLOB)) <= 64 THEN a.created_at ELSE NULL END,
+			length(CAST(a.content AS BLOB)), CASE WHEN length(CAST(a.content AS BLOB)) <= ? THEN a.content ELSE NULL END,
+			length(CAST(a.id AS BLOB)), length(CAST(a.sha256 AS BLOB)), length(CAST(a.created_at AS BLOB))
+		FROM note_attachments a JOIN export_notes n ON n.id=a.note_id
+		ORDER BY a.note_id, CASE WHEN length(CAST(a.filename AS BLOB)) <= 255 THEN lower(a.filename) ELSE '' END,
+		CASE WHEN length(CAST(a.filename AS BLOB)) <= 255 THEN a.filename ELSE '' END LIMIT ?`, maxNoteTitleBytes, maxNoteExportCount, MaxDashboardAttachmentBytes, maxNoteExportFiles)
 	if err != nil {
 		return nil, fmt.Errorf("query note attachments for export: %w", err)
 	}
 	defer attachmentRows.Close()
 	attachmentCount := 0
 	for attachmentRows.Next() {
-		var noteID, created string
+		var noteID string
 		var attachment DashboardAttachmentInfo
-		if err := attachmentRows.Scan(&noteID, &attachment.ID, &attachment.Filename, &attachment.ContentType, &attachment.Size, &attachment.SHA256, &created, &attachment.Content); err != nil {
+		var id, filename, contentType, hashValue, created sql.NullString
+		var contentLength, idLength, hashLength, createdLength int
+		if err := attachmentRows.Scan(&noteID, &id, &filename, &contentType, &attachment.Size, &hashValue, &created, &contentLength, &attachment.Content, &idLength, &hashLength, &createdLength); err != nil {
 			return nil, fmt.Errorf("read note attachment for export: %w", err)
 		}
 		index, exists := ids[noteID]
@@ -915,17 +1066,30 @@ func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]Dashboar
 			continue
 		}
 		attachmentCount++
-		if attachmentCount > maxNoteExportFiles || attachment.Size > MaxDashboardAttachmentBytes {
+		if attachmentCount > maxNoteExportFiles || !id.Valid || !stableIDPattern.MatchString(id.String) || idLength > 128 || !filename.Valid || !contentType.Valid || !hashValue.Valid || !created.Valid || !validDashboardAttachmentFilename(filename.String) || len(contentType.String) < 1 || len(contentType.String) > 128 || !validStoredAttachmentSHA256(hashValue.String) || hashLength != 64 || createdLength < 1 || createdLength > 64 || attachment.Size < 1 || attachment.Size > MaxDashboardAttachmentBytes || contentLength < 1 || contentLength > MaxDashboardAttachmentBytes {
 			return nil, fmt.Errorf("%w: attachment count or size", ErrDashboardNoteExportLimit)
 		}
-		if attachment.Size != len(attachment.Content) {
+		if attachment.Size != contentLength || contentLength != len(attachment.Content) {
 			return nil, fmt.Errorf("stored note attachment size does not match its content")
+		}
+		attachment.ID, attachment.Filename = id.String, filename.String
+		attachment.SHA256 = hashValue.String
+		attachment.ContentType, err = normalizeStoredAttachmentContentType(attachment.Filename, contentType.String)
+		if err != nil {
+			return nil, fmt.Errorf("stored note attachment content type is invalid")
+		}
+		attachment.Content = redactStoredAttachmentContent(attachment.Filename, attachment.ContentType, attachment.Content)
+		if len(attachment.Content) > MaxDashboardAttachmentBytes {
+			return nil, fmt.Errorf("%w: redacted attachment size", ErrDashboardNoteExportLimit)
 		}
 		totalBytes += len(attachment.Filename) + len(attachment.Content)
 		if totalBytes > maxNoteExportBytes {
-			return nil, fmt.Errorf("%w: total archive size", ErrDashboardNoteExportLimit)
+			return nil, fmt.Errorf("%w: redacted archive size", ErrDashboardNoteExportLimit)
 		}
-		attachment.CreatedAt, err = parseTime(created)
+		attachment.Size = len(attachment.Content)
+		contentHash := sha256.Sum256(attachment.Content)
+		attachment.SHA256 = hex.EncodeToString(contentHash[:])
+		attachment.CreatedAt, err = parseTime(created.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse exported note attachment timestamp: %w", err)
 		}
@@ -933,6 +1097,9 @@ func (store *Store) ListDashboardNotesForExport(ctx context.Context) ([]Dashboar
 	}
 	if err := attachmentRows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate note attachments for export: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("finish note export snapshot: %w", err)
 	}
 	return result, nil
 }
@@ -946,17 +1113,31 @@ func (store *Store) GetDashboardNote(ctx context.Context, id string) (DashboardN
 
 func (store *Store) getDashboardNote(ctx context.Context, id string) (DashboardNote, error) {
 	var note DashboardNote
-	var created, updated string
-	err := store.db.QueryRowContext(ctx, `SELECT id, title, content, created_at, updated_at FROM notes WHERE id=?`, id).
-		Scan(&note.ID, &note.Title, &note.Content, &created, &updated)
+	var title, content sql.NullString
+	var createdAt, updatedAt sql.NullString
+	var titleLength, contentLength, createdLength, updatedLength int
+	err := store.db.QueryRowContext(ctx, `SELECT id,
+		CASE WHEN length(CAST(title AS BLOB)) <= ? THEN title ELSE NULL END,
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE NULL END,
+		CASE WHEN length(CAST(updated_at AS BLOB)) <= 64 THEN updated_at ELSE NULL END,
+		length(CAST(title AS BLOB)), length(CAST(content AS BLOB)), length(CAST(created_at AS BLOB)), length(CAST(updated_at AS BLOB))
+		FROM notes WHERE id=?`, maxNoteTitleBytes, maxNoteContentBytes, id).
+		Scan(&note.ID, &title, &content, &createdAt, &updatedAt, &titleLength, &contentLength, &createdLength, &updatedLength)
 	if err != nil {
 		return DashboardNote{}, err
 	}
-	note.Title, note.Content = security.Redact(note.Title), security.Redact(note.Content)
-	if note.CreatedAt, err = parseTime(created); err != nil {
+	if titleLength < 1 || titleLength > maxNoteTitleBytes || contentLength < 0 || contentLength > maxNoteContentBytes || createdLength < 1 || createdLength > 64 || updatedLength < 1 || updatedLength > 64 || !title.Valid || !content.Valid || !createdAt.Valid || !updatedAt.Valid {
+		return DashboardNote{}, errors.New("stored dashboard note size is invalid")
+	}
+	note.Title, note.Content = security.Redact(title.String), security.Redact(content.String)
+	if len(note.Title) > maxNoteTitleBytes || len(note.Content) > maxNoteContentBytes {
+		return DashboardNote{}, errors.New("redacted dashboard note exceeds its size limit")
+	}
+	if note.CreatedAt, err = parseTime(createdAt.String); err != nil {
 		return DashboardNote{}, fmt.Errorf("parse note created_at: %w", err)
 	}
-	if note.UpdatedAt, err = parseTime(updated); err != nil {
+	if note.UpdatedAt, err = parseTime(updatedAt.String); err != nil {
 		return DashboardNote{}, fmt.Errorf("parse note updated_at: %w", err)
 	}
 	if err := store.enrichDashboardNote(ctx, &note); err != nil {
@@ -966,18 +1147,29 @@ func (store *Store) getDashboardNote(ctx context.Context, id string) (DashboardN
 }
 
 func (store *Store) enrichDashboardNote(ctx context.Context, note *DashboardNote) error {
-	tagRows, err := store.db.QueryContext(ctx, `SELECT tag FROM note_tags WHERE note_id=? ORDER BY lower(tag), tag`, note.ID)
+	tagRows, err := store.db.QueryContext(ctx, `SELECT CASE WHEN length(CAST(tag AS BLOB)) <= 64 THEN tag ELSE NULL END, length(CAST(tag AS BLOB))
+		FROM note_tags WHERE note_id=? ORDER BY CASE WHEN length(CAST(tag AS BLOB)) <= 64 THEN lower(tag) ELSE '' END, id LIMIT 33`, note.ID)
 	if err != nil {
 		return fmt.Errorf("query note tags: %w", err)
 	}
 	note.Tags = []string{}
 	for tagRows.Next() {
-		var tag string
-		if err := tagRows.Scan(&tag); err != nil {
+		var tag sql.NullString
+		var tagLength int
+		if err := tagRows.Scan(&tag, &tagLength); err != nil {
 			tagRows.Close()
 			return fmt.Errorf("read note tag: %w", err)
 		}
-		note.Tags = append(note.Tags, security.Redact(tag))
+		if !tag.Valid || tagLength < 1 || tagLength > 64 || len(note.Tags) >= 32 {
+			tagRows.Close()
+			return errors.New("stored dashboard note tags exceed their size or count limit")
+		}
+		redactedTag := security.Redact(tag.String)
+		if len(redactedTag) > 64 {
+			tagRows.Close()
+			return errors.New("redacted dashboard note tag exceeds its size limit")
+		}
+		note.Tags = append(note.Tags, redactedTag)
 	}
 	if err := tagRows.Err(); err != nil {
 		tagRows.Close()
@@ -986,18 +1178,33 @@ func (store *Store) enrichDashboardNote(ctx context.Context, note *DashboardNote
 	if err := tagRows.Close(); err != nil {
 		return fmt.Errorf("close note tags: %w", err)
 	}
-	linkRows, err := store.db.QueryContext(ctx, `SELECT COALESCE(target.title, link.target_id) FROM note_links link LEFT JOIN notes target ON link.target_type='note' AND target.id=link.target_id WHERE link.note_id=? ORDER BY lower(COALESCE(target.title, link.target_id)), COALESCE(target.title, link.target_id)`, note.ID)
+	linkRows, err := store.db.QueryContext(ctx, `SELECT
+		CASE WHEN length(CAST(COALESCE(target.title, link.target_id) AS BLOB)) <= ? THEN COALESCE(target.title, link.target_id) ELSE NULL END,
+		length(CAST(COALESCE(target.title, link.target_id) AS BLOB))
+		FROM note_links link LEFT JOIN notes target ON link.target_type='note' AND target.id=link.target_id
+		WHERE link.note_id=? ORDER BY CASE WHEN length(CAST(COALESCE(target.title, link.target_id) AS BLOB)) <= ? THEN lower(COALESCE(target.title, link.target_id)) ELSE '' END,
+		link.rowid LIMIT ?`, maxNoteTitleBytes, note.ID, maxNoteTitleBytes, maxDashboardNoteReferences+1)
 	if err != nil {
 		return fmt.Errorf("query note links: %w", err)
 	}
 	note.Links = []string{}
 	for linkRows.Next() {
-		var target string
-		if err := linkRows.Scan(&target); err != nil {
+		var target sql.NullString
+		var targetLength int
+		if err := linkRows.Scan(&target, &targetLength); err != nil {
 			linkRows.Close()
 			return fmt.Errorf("read note link: %w", err)
 		}
-		note.Links = append(note.Links, security.Redact(target))
+		if !target.Valid || targetLength < 1 || targetLength > maxNoteTitleBytes || len(note.Links) >= maxDashboardNoteReferences {
+			linkRows.Close()
+			return errors.New("stored dashboard note links exceed their size or count limit")
+		}
+		redactedTarget := security.Redact(target.String)
+		if len(redactedTarget) > maxNoteTitleBytes {
+			linkRows.Close()
+			return errors.New("redacted dashboard note link exceeds its size limit")
+		}
+		note.Links = append(note.Links, redactedTarget)
 	}
 	if err := linkRows.Err(); err != nil {
 		linkRows.Close()
@@ -1006,18 +1213,33 @@ func (store *Store) enrichDashboardNote(ctx context.Context, note *DashboardNote
 	if err := linkRows.Close(); err != nil {
 		return fmt.Errorf("close note links: %w", err)
 	}
-	backlinkRows, err := store.db.QueryContext(ctx, `SELECT DISTINCT n.title FROM note_links l JOIN notes n ON n.id=l.note_id WHERE (l.target_type='note' AND l.target_id=?) OR (l.target_type IN ('reference','entity','finding','service','evidence','host','domain','ip') AND lower(l.target_id)=lower(?)) ORDER BY lower(n.title), n.title`, note.ID, note.Title)
+	backlinkRows, err := store.db.QueryContext(ctx, `SELECT DISTINCT
+		CASE WHEN length(CAST(n.title AS BLOB)) <= ? THEN n.title ELSE NULL END,
+		length(CAST(n.title AS BLOB))
+		FROM note_links l JOIN notes n ON n.id=l.note_id
+		WHERE (l.target_type='note' AND l.target_id=?) OR (l.target_type IN ('reference','entity','finding','service','evidence','host','domain','ip') AND lower(l.target_id)=lower(?))
+		ORDER BY CASE WHEN length(CAST(n.title AS BLOB)) <= ? THEN lower(n.title) ELSE '' END LIMIT ?`, maxNoteTitleBytes, note.ID, note.Title, maxNoteTitleBytes, maxDashboardNoteReferences+1)
 	if err != nil {
 		return fmt.Errorf("query note backlinks: %w", err)
 	}
 	note.Backlinks = []string{}
 	for backlinkRows.Next() {
-		var sourceTitle string
-		if err := backlinkRows.Scan(&sourceTitle); err != nil {
+		var sourceTitle sql.NullString
+		var titleLength int
+		if err := backlinkRows.Scan(&sourceTitle, &titleLength); err != nil {
 			backlinkRows.Close()
 			return fmt.Errorf("read note backlink: %w", err)
 		}
-		note.Backlinks = append(note.Backlinks, security.Redact(sourceTitle))
+		if !sourceTitle.Valid || titleLength < 1 || titleLength > maxNoteTitleBytes || len(note.Backlinks) >= maxDashboardNoteReferences {
+			backlinkRows.Close()
+			return errors.New("stored dashboard note backlinks exceed their size or count limit")
+		}
+		redactedTitle := security.Redact(sourceTitle.String)
+		if len(redactedTitle) > maxNoteTitleBytes {
+			backlinkRows.Close()
+			return errors.New("redacted dashboard note backlink exceeds its size limit")
+		}
+		note.Backlinks = append(note.Backlinks, redactedTitle)
 	}
 	if err := backlinkRows.Err(); err != nil {
 		backlinkRows.Close()
@@ -1037,23 +1259,67 @@ func (store *Store) GetDashboardNoteHistory(ctx context.Context, id string) ([]D
 	if !stableIDPattern.MatchString(id) {
 		return nil, errors.New("note ID is invalid")
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT revision, title, content, tags_json, updated_at FROM note_versions WHERE note_id=? ORDER BY revision DESC LIMIT ?`, id, maxDashboardHistory)
+	var totalBytes int
+	if err := store.db.QueryRowContext(ctx, `SELECT COALESCE(SUM(version_bytes), 0) FROM (
+		SELECT length(CAST(title AS BLOB)) + length(CAST(content AS BLOB)) + length(CAST(tags_json AS BLOB)) + length(CAST(updated_at AS BLOB)) AS version_bytes
+		FROM note_versions WHERE note_id=? ORDER BY revision DESC LIMIT ?)`, id, maxDashboardHistory).Scan(&totalBytes); err != nil {
+		return nil, fmt.Errorf("check note history size: %w", err)
+	}
+	if totalBytes > maxNoteExportBytes {
+		return nil, fmt.Errorf("%w: note history size", ErrDashboardNoteExportLimit)
+	}
+	rows, err := store.db.QueryContext(ctx, `SELECT revision,
+		CASE WHEN length(CAST(title AS BLOB)) <= ? THEN title ELSE NULL END,
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		CASE WHEN length(CAST(tags_json AS BLOB)) <= ? THEN tags_json ELSE NULL END,
+		CASE WHEN length(CAST(updated_at AS BLOB)) <= 64 THEN updated_at ELSE NULL END,
+		length(CAST(title AS BLOB)), length(CAST(content AS BLOB)), length(CAST(tags_json AS BLOB)), length(CAST(updated_at AS BLOB))
+		FROM note_versions WHERE note_id=? ORDER BY revision DESC LIMIT ?`, maxNoteTitleBytes, maxNoteContentBytes, 16<<10, id, maxDashboardHistory)
 	if err != nil {
 		return nil, fmt.Errorf("query note history: %w", err)
 	}
 	defer rows.Close()
 	result := make([]DashboardNoteVersion, 0)
+	returnedBytes := 0
 	for rows.Next() {
 		var item DashboardNoteVersion
-		var tags, updated string
-		if err := rows.Scan(&item.Revision, &item.Title, &item.Content, &tags, &updated); err != nil {
+		var title, content, tags sql.NullString
+		var updated sql.NullString
+		var titleLength, contentLength, tagsLength, updatedLength int
+		if err := rows.Scan(&item.Revision, &title, &content, &tags, &updated, &titleLength, &contentLength, &tagsLength, &updatedLength); err != nil {
 			return nil, fmt.Errorf("read note history: %w", err)
 		}
-		if err := json.Unmarshal([]byte(tags), &item.Tags); err != nil {
+		if titleLength < 1 || titleLength > maxNoteTitleBytes || contentLength < 0 || contentLength > maxNoteContentBytes || tagsLength < 2 || tagsLength > 16<<10 || updatedLength < 1 || updatedLength > 64 || !title.Valid || !content.Valid || !tags.Valid || !updated.Valid {
+			return nil, fmt.Errorf("%w: note history field size", ErrDashboardNoteExportLimit)
+		}
+		item.Title, item.Content = security.Redact(title.String), security.Redact(content.String)
+		if len(item.Title) > maxNoteTitleBytes || len(item.Content) > maxNoteContentBytes {
+			return nil, fmt.Errorf("%w: redacted note history size", ErrDashboardNoteExportLimit)
+		}
+		returnedBytes += len(item.Title) + len(item.Content)
+		if returnedBytes > maxNoteExportBytes {
+			return nil, fmt.Errorf("%w: redacted note history aggregate size", ErrDashboardNoteExportLimit)
+		}
+		if err := json.Unmarshal([]byte(tags.String), &item.Tags); err != nil {
 			return nil, fmt.Errorf("decode note history tags")
 		}
-		item.Title, item.Content = security.Redact(item.Title), security.Redact(item.Content)
-		item.UpdatedAt, err = parseTime(updated)
+		if len(item.Tags) > 32 {
+			return nil, fmt.Errorf("%w: note history tag count", ErrDashboardNoteExportLimit)
+		}
+		for index, tag := range item.Tags {
+			if len(tag) > 64 || !utf8.ValidString(tag) {
+				return nil, fmt.Errorf("%w: note history tag size", ErrDashboardNoteExportLimit)
+			}
+			item.Tags[index] = security.Redact(tag)
+			if len(item.Tags[index]) > 64 {
+				return nil, fmt.Errorf("%w: redacted note history tag size", ErrDashboardNoteExportLimit)
+			}
+			returnedBytes += len(item.Tags[index])
+			if returnedBytes > maxNoteExportBytes {
+				return nil, fmt.Errorf("%w: redacted note history aggregate size", ErrDashboardNoteExportLimit)
+			}
+		}
+		item.UpdatedAt, err = parseTime(updated.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse note history timestamp: %w", err)
 		}

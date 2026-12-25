@@ -34,6 +34,14 @@ func BuildPlan(profileID string, include, exclude []string, preset string, targe
 // selection. The authorization scope remains authoritative and denied ports
 // retain a task-level scope denial.
 func BuildPlanWithPorts(profileID string, include, exclude []string, preset string, targets []target.Target, authorized scope.Scope, registry *modules.Registry, requestedPorts []int) (Plan, error) {
+	return BuildPlanWithPortsAndConsent(profileID, include, exclude, preset, targets, authorized, registry, requestedPorts, false)
+}
+
+// BuildPlanWithPortsAndConsent marks the current run's explicit POST
+// confirmation on the in-memory tasks. The plan records the confirmation for
+// audit history, while Task.PostConsent is deliberately not serialized and
+// must be supplied again when a saved scan is resumed.
+func BuildPlanWithPortsAndConsent(profileID string, include, exclude []string, preset string, targets []target.Target, authorized scope.Scope, registry *modules.Registry, requestedPorts []int, postConsent bool) (Plan, error) {
 	profileID = strings.TrimSpace(profileID)
 	if !profileIdentifier.MatchString(profileID) {
 		return Plan{}, fmt.Errorf("invalid profile ID")
@@ -132,7 +140,8 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 
 	plan := Plan{
 		ProfileID: profileID, EngagementName: strings.TrimSpace(authorized.Engagement.Name), Preset: preset, Targets: selectedTargets, TotalHosts: totalHosts,
-		MaxRate: authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
+		PostConsentGranted: postConsent,
+		MaxRate:            authorized.Policy.MaxRate, MaxConcurrency: authorized.Policy.MaxConcurrency,
 		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
 		ScopeExclusions: scopeExclusionLabels(authorized.Exclusions), ModuleVersions: make(map[string]string, len(moduleList)),
 		ScopeRestrictions: report.ScopeRestrictionsFromPolicy(authorized.Policy),
@@ -173,7 +182,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				}
 				task := Task{
 					ModuleID: module.ID, ModuleVersion: version, ProfileID: profileID, Target: endpoint, Port: port, Action: action,
-					Category: category, Method: method,
+					Category: category, Method: method, PostConsent: postConsent,
 					Rate:        minInt(module.RateLimit, authorized.Policy.MaxRate),
 					Concurrency: authorized.Policy.MaxConcurrency, HostsRequested: totalHosts,
 					Preset: preset, Timeout: time.Duration(module.Timeout), AuthorizedScope: authorized,
@@ -181,7 +190,7 @@ func BuildPlanWithPorts(profileID string, include, exclude []string, preset stri
 				if module.ID == "passive-subdomain-discovery" {
 					task.MaxDiscoveredHosts = discoveryBudgets[endpointKey(endpoint)]
 				}
-				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint" || module.ID == "http-analysis" || module.ID == "network-service-audit" || isServiceAPIAdapter(module.ID)) && endpoint.Kind == target.KindDomain {
+				if (module.ID == "postgres-capability" || module.ID == "postgres-inventory" || module.ID == "mysql-capability" || module.ID == "mongodb-capability" || module.ID == "panel-fingerprint" || module.ID == "http-analysis" || module.ID == "web-route-discovery" || module.ID == "network-service-audit" || isServiceAPIAdapter(module.ID)) && endpoint.Kind == target.KindDomain {
 					task.MaxResolvedAddresses = addressBudgets[endpointKey(endpoint)]
 				}
 				task.ID = taskID(module.ID, endpoint, port)
@@ -489,6 +498,8 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "tls", "TLS_HANDSHAKE"
 	case "http-analysis", "panel-fingerprint":
 		return "http", "HEAD"
+	case "web-route-discovery":
+		return "http", "GET"
 	case "web-template-audit":
 		return "vulnerability", "NUCLEI_HTTP_SAFE"
 	case "postgres-capability":
@@ -566,7 +577,7 @@ func authorizeTask(authorized scope.Scope, task Task) error {
 	}
 	return authorized.Authorize(scope.Request{
 		Host: host, Port: task.Port, Action: task.Action, Category: task.Category,
-		Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency,
+		Method: task.Method, ConfirmPost: task.PostConsent, Rate: task.Rate, Concurrency: task.Concurrency,
 		HostsRequested: task.HostsRequested, At: time.Now(),
 	})
 }

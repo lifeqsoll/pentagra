@@ -3,7 +3,8 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "build": "node node_modules/esbuild/bin/esbuild src/app.js --bundle --minify --legal-comments=external --outfile=dist/app.js",
+    "pages": "node pages.mjs",
+    "build": "node node_modules/esbuild/bin/esbuild src/app.js --define:PAGES=false --bundle --minify --legal-comments=external --outfile=dist/app.js",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

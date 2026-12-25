@@ -76,6 +76,83 @@ func TestAuthorizeRequiresDomainExactOrExplicitWildcard(t *testing.T) {
 	}
 }
 
+func TestAuthorizeRequiresExplicitSubdomainDiscoveryPermission(t *testing.T) {
+	scope := testScope()
+	scope.Targets.Domains = []string{"example.org", "*.example.org"}
+	scope.Policy.AllowedCategories = append(scope.Policy.AllowedCategories, "dns")
+	request := activeRequest("example.org")
+	request.Action = ActionPassive
+	request.Port = 0
+	request.Category = "dns"
+	request.Method = "SUBDOMAIN_DISCOVERY"
+
+	if err := scope.Authorize(request); err == nil || !strings.Contains(err.Error(), "subdomain discovery") {
+		t.Fatalf("Authorize() error = %v, want explicit subdomain discovery permission denial", err)
+	}
+}
+
+func TestAuthorizeLimitsSubdomainDiscoveryToExplicitDomainRoots(t *testing.T) {
+	scope := testScope()
+	scope.Targets.Domains = []string{"example.org", "*.example.org"}
+	scope.Policy.SubdomainDiscovery = true
+	scope.Policy.AllowedCategories = append(scope.Policy.AllowedCategories, "dns")
+	request := activeRequest("example.org")
+	request.Action = ActionPassive
+	request.Port = 0
+	request.Category = "dns"
+	request.Method = "SUBDOMAIN_DISCOVERY"
+	if err := scope.Authorize(request); err != nil {
+		t.Fatalf("explicit domain root was denied for subdomain discovery: %v", err)
+	}
+
+	request.Host = "www.example.org"
+	if err := scope.Authorize(request); err == nil || !strings.Contains(err.Error(), "domain root") {
+		t.Fatalf("subdomain was allowed to start another root discovery: %v", err)
+	}
+}
+
+func TestAuthorizeRejectsPOSTWithoutSeparatePolicyPermission(t *testing.T) {
+	scope := testScope()
+	scope.Policy.AllowedMethods = append(scope.Policy.AllowedMethods, "POST")
+	request := activeRequest("example.org")
+	request.Method = "POST"
+
+	if err := scope.Authorize(request); err == nil || !strings.Contains(err.Error(), "POST") {
+		t.Fatalf("Authorize() error = %v, want separate POST permission denial", err)
+	}
+}
+
+func TestAuthorizeRequiresSeparatePOSTConfirmationForEachRun(t *testing.T) {
+	scope := testScope()
+	scope.Policy.AllowPost = true
+	scope.Policy.AllowedMethods = append(scope.Policy.AllowedMethods, "POST")
+	request := activeRequest("example.org")
+	request.Method = "POST"
+
+	if err := scope.Authorize(request); err == nil || !strings.Contains(err.Error(), "confirmation") {
+		t.Fatalf("Authorize() error = %v, want per-run POST confirmation denial", err)
+	}
+
+	request.ConfirmPost = true
+	if err := scope.Authorize(request); err != nil {
+		t.Fatalf("explicitly confirmed scoped POST denied: %v", err)
+	}
+}
+
+func TestAuthorizeRejectsStateChangingMethodsOutsidePOSTGate(t *testing.T) {
+	for _, method := range []string{"PUT", "PATCH", "DELETE"} {
+		t.Run(method, func(t *testing.T) {
+			scope := testScope()
+			scope.Policy.AllowedMethods = append(scope.Policy.AllowedMethods, method)
+			request := activeRequest("example.org")
+			request.Method = method
+			if err := scope.Authorize(request); err == nil {
+				t.Fatalf("Authorize() accepted %s without a dedicated supported action", method)
+			}
+		})
+	}
+}
+
 func TestAuthorizeHonorsIPCIDRAndExclusions(t *testing.T) {
 	scope := testScope()
 	if err := scope.Authorize(activeRequest("10.0.0.8")); err != nil {

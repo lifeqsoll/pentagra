@@ -267,6 +267,18 @@ func sanitize(report Report) Report {
 		}
 		evidence.Metadata = security.RedactMap(evidence.Metadata)
 	}
+	report.SensitiveEvidence = append([]SensitiveEvidenceSummary(nil), report.SensitiveEvidence...)
+	for i := range report.SensitiveEvidence {
+		summary := &report.SensitiveEvidence[i]
+		summary.EvidenceID = security.Redact(summary.EvidenceID)
+		summary.ModuleID = security.Redact(summary.ModuleID)
+		summary.Experiment = security.Redact(summary.Experiment)
+		summary.URL = security.Redact(summary.URL)
+		summary.Field = security.Redact(summary.Field)
+		summary.Category = security.Redact(summary.Category)
+		summary.Severity = security.Redact(summary.Severity)
+		summary.Recommendation = security.Redact(summary.Recommendation)
+	}
 	report.RemediationRoadmap = append([]RoadmapItem(nil), report.RemediationRoadmap...)
 	for i := range report.RemediationRoadmap {
 		report.RemediationRoadmap[i].Priority = security.Redact(report.RemediationRoadmap[i].Priority)

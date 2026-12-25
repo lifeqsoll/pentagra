@@ -1,0 +1,346 @@
+# Black-box Full: product implementation plan
+
+## State and authority
+
+- State: approved implementation plan; user requested implementation after this file is written.
+- Working branch at plan start: engineering/production-readiness.
+- Starting source checkpoint: e3edf22cfc49cb1d9d0ba07cda356699e8eef48e.
+- This feature is a new user-directed product scope. Do not edit PRODUCTION_SPEC.md.
+- rezerv40.ru is explicitly out of scope. Do not run any external target scan as part of this implementation.
+- All adapter and scanner verification uses local fixtures, mocks, synthetic targets, and controlled test services.
+- Keep production-readiness private journal and do not stage or publish private-directory contents.
+- One subagent at a time. Subagent work must stay within the named block and must not edit the files assigned to the primary agent.
+
+## Product intent
+
+Deliver a usable external black-box audit workflow for a security engineer. The operator selects an engagement, reviews exact authorization and exclusions, optionally supplies test-account references, confirms additional request classes such as POST, and starts one adaptive audit. PENTAGRA discovers the permitted surface, selects checks from evidence, records progress, and produces a client report plus a detailed technical report.
+
+The product must not imply that automation proves the target is secure. Every check, skip, denial, timeout, and unsupported area is visible. Findings distinguish confirmed vulnerabilities, candidates, observations, and untested areas.
+
+## Goals
+
+1. Reuse the current planner, scheduler, modules, adapters, SQLite checkpoints, reporting model, and Dashboard.
+2. Discover apex and authorized subdomains, web routes, forms, API descriptions, and service signals without leaving scope.
+3. Select tests from observed service and route evidence instead of running every module against every port.
+4. Add a managed ZAP active web/API engine with a locked policy and PENTAGRA-owned scope/rate enforcement.
+5. Add bounded SQLi and XSS validation without data extraction, DDL/DML, command execution, or service exhaustion.
+6. Add opt-in POST testing and authenticated BOLA/BFLA comparisons using test identities.
+7. Make long audits resumable and let operators switch between several saved audits.
+8. Produce localized Markdown client and technical reports, with structured evidence and transparent coverage.
+9. Preserve existing scope enforcement, redaction, provenance, and no-fabricated-results rules.
+
+## Non-goals and hard boundaries
+
+- No DoS, resource-exhaustion, credential stuffing, password guessing, unrestricted fuzzing, post-exploitation, shell execution, destructive business actions, or arbitrary template loading.
+- No SQL table creation or other DDL/DML to prove SQLi. No SQL data extraction, stacked queries, or heavy delay probes.
+- No external callback/OAST by default. A future callback mode would need a user-owned callback endpoint, explicit scope, and separate design.
+- A plain stored marker such as Hello from PENTAGRA [scan ID] proves persistence and output only. It is not proof of XSS execution.
+- Do not leave executable XSS content on a target. If execution confirmation is implemented, use a bounded browser-local canary and a dedicated test record with an explicit cleanup path.
+- Do not send POST, PUT, PATCH, DELETE, or other state-changing operations unless the relevant action is separately authorized. POST authorization does not authorize business transactions, deletion, email sending, or account changes.
+- Do not scan third-party CNAME destinations, external MX systems, or shared infrastructure merely because an in-scope hostname resolves to them.
+- No claim of complete business-logic coverage without operator-supplied roles, test data, and expected workflow semantics.
+
+## Current architecture and known gaps
+
+- Every network scan goes through the common planner/orchestrator and scope policy.
+- Scan records and task checkpoints are already stored in SQLite. CLI resume exists as penta resume SCAN_ID and reauthorizes pending work against the current scope.
+- TUI has a Resume Previous Audit menu item, but it is currently unavailable/phase-gated. The menu must be wired to a real saved-audit selector.
+- The report schema already has engagement, scope restrictions, module executions, evidence, findings, coverage, limitations, and reproducibility data. Markdown/JSON output already has 14 sections. Extend the existing model instead of introducing a parallel report format.
+- web-application/rest-api currently provide generic DNS/TLS/HTTP checks, not route/schema/API authorization testing.
+- Existing Nuclei integration uses workspace-pinned HEAD-only templates. It is not currently an SQLi/XSS parameter scanner.
+- The module/tool catalog contains Katana and ZAP. Tool status must be rechecked in the real workspace before changing catalog state. ZAP requires a Java runtime. httpx/dnsx may be absent and must remain explicit unavailable outcomes unless installed through the Tool Manager.
+- The current TUI Auto-Detect screen has a 10-minute timeout. Replace it with a configurable discovery budget that fits inside the overall audit budget.
+
+## Operator workflow
+
+1. Open the existing TUI and choose Auto Audit, or invoke the equivalent CLI command.
+2. Select report language: ru, en, or all. With all, the reports are bilingual and live logs use English.
+3. Create/select an engagement and review targets, exclusions, ports, windows, methods, subdomain policy, rate, concurrency, and total time budget.
+4. Full scope can include apex plus wildcard subdomains. Show this explicitly before authorization. A domain grant does not implicitly authorize unrelated CNAME targets or IP ranges.
+5. The Allow all checks in this scope action enables all implemented non-destructive checks over the already authorized targets and limits. It does not broaden the target list or silently enable POST, credentials, DoS, brute force, or destructive actions.
+6. Optionally select a local auth-profile reference. Credentials are never embedded in the scope file or CLI arguments.
+7. Run passive and read-only discovery first. Build an adaptive plan and show selected modules, targets, ports, routes, request classes, estimated volume, and reasons.
+8. Ask for POST consent after discovery, showing discovered POST routes and planned request count. In TUI, selecting the explicit POST consent and pressing Enter confirms. In noninteractive CLI, require an explicit flag and authorization acknowledgement.
+9. Run the approved plan. Display concise localized progress events with module, phase, progress, candidate findings, blocked work, and circuit-breaker events. Do not show raw secrets, tokens, cookies, or response bodies.
+10. Offer client, technical, or both report variants in the selected language and open the report preview in the existing Dashboard.
+11. A saved-audits view lists independent scan IDs. Resume continues pending tasks in one existing plan. Continue with additional checks creates a linked pass under the same engagement while preserving prior scan history.
+
+### TUI interaction details (operator decisions captured)
+
+- The TUI owns the complete flow; CLI flags remain available for automation and must enforce the same policy. Do not require an operator to hand-author route/object checks as the normal path.
+- The first wizard page creates a new audit or opens **Saved audits**. Saved audits are separate records with independent scan IDs, so an unfinished audit can be left while another starts and later resumed by selecting its own row.
+- Each saved-audit row shows engagement/name, scan ID, target summary, profile, status, last update, completion/coverage, pending work, and last blocked/paused reason. The detail view offers: Resume this audit, Start another audit, Add checks as a linked pass, View report, and Cancel/return. Resume never silently switches to another scan ID.
+- The selector keeps separate rows for unfinished, failed/interrupted, and completed audits; opening another row never replaces or merges its scan ID. Resume shows pending work and current reauthorization results before starting network activity.
+- **Add checks as a linked pass** allows selecting additional supported modules/check categories for the same engagement. It creates a new pass linked to the selected audit and preserves earlier attempts, findings, and evidence; it does not rewrite completed work or inherit old POST/auth consent.
+- Wizard pages, in order: language; create/select engagement; targets and exclusions; scope/ports/methods/subdomain discovery; rate/concurrency/time budget; authorization summary; optional auth-profile; discovery; adaptive plan preview; separate POST decision; run; report/export. Back navigation must preserve entered values without treating a preview as consent.
+- The scope page presents apex and wildcard subdomains separately. When the operator enters a domain and selects the full external-audit profile, the wizard automatically proposes passive subdomain discovery plus the explicit `*.domain` grant, then displays both as part of the authorization summary for confirmation. The operator can remove that grant or add exclusions before confirming. Discovered children are added only within the confirmed wildcard and host/task budgets. The **Allow all checks in this scope** control only enables supported checks after target scope is confirmed; it cannot add an unreviewed root, third-party CNAME target, IP range, method, or action.
+- Auth-profile setup is driven by the versioned profile format in this plan. The TUI selects or validates a local profile, lists actor aliases/roles and missing secret references without exposing secret values, and resolves credentials only at run time. The usual BOLA/BFLA path is automatic: discover routes/specs and bounded read-only object candidates, establish each actor's own-object baseline, then compare same-role actors and elevated roles. The preview lists generated comparisons and their evidence readiness. Do not ask the operator to provide a route-by-route matrix when evidence is sufficient. Ask for only a small seed mapping (role, collection, owned test object IDs, expected access) when ownership or permission semantics remain ambiguous; otherwise record that area as not tested.
+- Before POST, show the exact discovered routes, supported probe class, request count, whether a harmless marker may remain, and available cleanup behavior. POST has its own scope permission and run-time confirmation. A plain unique `Hello from PENTAGRA`-style marker may be created only under that gate; record its ID/route and attempt authorized cleanup when the application exposes a clearly identified test record and cleanup is explicitly supported. Never use a state-changing business action or executable stored payload as a generic test. If cleanup is unavailable or fails, mark the remaining marker clearly in the report and audit UI.
+- Progress is a structured event stream. TUI and CLI logs show current audit ID, phase/module, concise progress, discovered counts, candidate/confirmed state, rate/backoff, scope denials, unavailable tools, and why work is paused/skipped. `all` selects English live logs; report output remains RU and EN variants with shared finding/evidence IDs. Never display credentials, cookies, tokens, raw bodies, or unmasked sensitive values.
+- If the configured time budget expires, persist current results and pending queue, show the reason and estimated continuation, and offer to return to the saved-audit list or resume later. Cancellation and interruption also preserve completed checkpoints. The operator must be able to start or resume another scan without losing this audit's identity or state.
+
+## Authorization and data models
+
+### Scope policy
+
+Prefer extending the current explicit scope contract over creating a second authorization system. Add fields only when current fields cannot express the requested behavior.
+
+Required permissions include passive discovery, active non-destructive checks, authorized subdomain discovery, allowed ports/methods/categories, authenticated audit, and the opt-in POST action. Do not infer authorization from a CLI flag alone: action flag and scope permission must both allow the request.
+
+Subdomain behavior:
+
+- Full Black-box profile can request apex plus wildcard subdomains in its scope preview.
+- Passive discovery may enumerate names only within the authorized root domain.
+- Active checks may use a discovered subdomain only if wildcard/subdomain scope was explicitly confirmed and host/IP resolution remains authorized.
+- Out-of-domain CNAMEs and unresolved/unapproved addresses are observed or blocked, never silently scanned.
+- Apply max_hosts and task budgets to discovered names.
+
+### Auth-profile
+
+Create a versioned, validated local YAML format. Scope holds authorization; auth-profile holds actor labels, login configuration, and references to secrets. Secret values must not appear in YAML, argv, logs, reports, or SQLite checkpoints.
+
+Example shape:
+
+    version: 1
+    id: client-test-accounts
+    origin: https://app.example.test
+    actors:
+      - id: user_a
+        role: user
+        auth:
+          type: bearer-env
+          token_env: PENTA_USER_A_TOKEN
+      - id: user_b
+        role: user
+        auth:
+          type: bearer-env
+          token_env: PENTA_USER_B_TOKEN
+      - id: admin
+        role: admin
+        auth:
+          type: cookie-env
+          cookie_env: PENTA_ADMIN_COOKIE
+    discovery:
+      routes: auto
+      owned_objects: auto
+    optional_seeds: []
+
+Minimum modes: bearer token, cookie/session reference, and supported form login/recorded flow after adapter review. Unsupported SSO or multi-step authentication must be reported as not tested, not silently treated as anonymous coverage.
+
+Automatic BOLA/BFLA discovery:
+
+- Authenticate actors separately and build per-actor route/response inventories.
+- Import OpenAPI operations and routes observed through safe GET/HEAD browsing.
+- Identify candidate object collections and IDs only from bounded, in-scope, read-only responses.
+- Compare same-role actor object sets for BOLA candidates; compare role-visible functions for BFLA candidates.
+- Run owner-to-own-object baseline checks before cross-actor checks.
+- In the TUI plan preview, show the route, method, candidate object collection, actors/roles covered, source of the candidate (OpenAPI or observed safe response), and whether an owner baseline is established. Build the ordinary comparison matrix automatically from this evidence rather than asking for route-by-route checks.
+- Show each planned comparison as **auto-ready**, **needs a small mapping**, **not tested**, or **blocked by scope/policy**, with the reason. A missing optional seed must never silently become an assumed owner or an authorization expectation.
+- Do not infer ownership solely from IDs or response status. If ownership or expected access cannot be established, ask for a small optional resource/role/object seed mapping in the TUI and mark unresolved tests not tested.
+- Two same-role test actors cover a basic BOLA matrix. A third elevated actor is recommended for BFLA.
+- Authenticated requests must use the same rate, route, method, secret-redaction, and cancellation controls as unauthenticated checks.
+
+### POST and stored XSS
+
+- Default discovery records forms and POST API operations but sends no POST.
+- The operator's allow-post action is required in the UI/CLI and in scope.
+- After permission, only discovered in-scope operations and supported test classes are eligible.
+- A plain unique marker may be left as a documented test record if the operator chose POST and accepts that artifact. The report records its route and marker ID.
+- Treat marker persistence/echo as observation. Confirm XSS only if output context or an isolated browser-local canary gives sufficient evidence.
+- Never leave executable payloads available to ordinary users; use a test-only record and normal authorized cleanup if an execution canary is needed.
+
+## Adaptive audit modules
+
+### Discovery
+
+- Existing DNS inventory and DNSSEC modules.
+- Existing passive-subdomain-discovery/subfinder, only with explicit subdomain scope.
+- New bounded GET-only route-discovery adapter for forms, OpenAPI/Swagger discovery, and route metadata. Prefer a PENTAGRA in-process HTTP client so every request can pass the existing authorization/rate gate and handle redirects explicitly. Use the external Katana binary only if the enforcement proof in the next section succeeds; otherwise report Katana as unavailable/unused and do not invoke it.
+- No Katana automatic form fill, login submission, destructive action, or external-origin crawl by default.
+- OpenAPI/Swagger parsing is bounded by response size and task/time budget and produces route/parameter inventory, not automatic invocation of every operation.
+
+### Web and API validation
+
+- Keep existing HTTP, TLS, panel, and pinned Nuclei modules.
+- Add managed OWASP ZAP integration with a pinned, locked scan policy. Active scan rules must be categorized by method and risk.
+- SQLi: minimal read-only differential/error probes on eligible parameters. No DDL/DML, data extraction, stacked statements, or heavy timing tests. Database service detection remains a separate observation.
+- XSS: reflection/context check; optional isolated browser-local canary; stored checks use the explicit POST and test-record policy above.
+- Other low-impact categories can be added only with a clear test contract and evidence rule: path/config exposure, security header/CORS issues, and narrowly scoped authentication/authorization checks.
+- SSRF, command injection, RCE, OAST, and any state-changing validation require separate risk classification and are not enabled by the first automatic policy.
+
+### Service selection
+
+Reuse current DNS/TLS/Nmap/mail/database/service API modules. Use evidence-based routing: only call a protocol adapter after service signals meet its precondition. Port/version banners alone do not create confirmed products or findings.
+
+## Scope and rate enforcement for external tools
+
+ZAP/Katana must not bypass PENTAGRA policy. Before enabling active external scans:
+
+1. Define a supported integration boundary that constrains exact hosts, resolved IPs, ports, redirect behavior, methods, rate, concurrency, request count, response size, and time.
+2. Configure external tool scope/context and locked policy from the approved PENTAGRA plan.
+3. Add an egress guard/proxy or an equivalent request interception design. Verify what it can and cannot enforce for HTTPS CONNECT, redirects, DNS changes, and methods.
+4. Ensure every external request consumes the shared scan/module budget or a demonstrably equivalent bounded gate.
+5. Test attempted out-of-scope redirects, changed DNS, unapproved POST, cross-origin links, cancellation, rate ceilings, and tool child-process termination with local fixtures.
+6. Keep the active adapter disabled if any request path cannot be shown to remain in scope.
+
+## Long-running audit and saved-audit management
+
+- Initial configurable full-run budget: 90 minutes, extendable to 180 minutes. Discovery may take longer than the old 10-minute Auto-Detect cap.
+- Estimate work from authorized targets, discovered routes/parameters, enabled rules, configured rate/concurrency, and per-task timeouts. Do not use an arbitrary total of ten requests.
+- Respect scope rate and concurrency even when target responses are fast. Back off or stop on 429/5xx/latency/error thresholds.
+- Persist bounded progress checkpoints and partial report snapshots.
+- At deadline, save results, list remaining tasks and reasons, estimate continuation, and offer resume. Do not discard queued work or claim full coverage.
+- Saved-audit selector shows scan ID, engagement, targets, profile, status, last update, coverage, attempt, and pending-task count.
+- Continue one scan by scan ID. Starting another creates another scan ID. Add-more-checks creates a new linked pass in the same engagement; it does not rewrite earlier scan attempts.
+- Reauthorize every resumed or newly added task against current scope. Existing resume behavior is preserved.
+
+## Reports and live progress
+
+### Report outputs
+
+Produce from one canonical report model:
+
+- Client report: executive summary, scope and authorization, exclusions, methodology, timeline, coverage, findings, impact, remediation, limitations, and conclusion.
+- Technical report: exact module/rule/version, route/parameter/method, probe class, timestamp, sanitized request/response evidence, confidence/verification status, reproduction notes, and reason for skipped/blocked tests.
+- Both reports in Markdown, with tables for scope, modules, coverage, findings, tools, timeline, and task outcomes.
+- Language ru, en, or all. In all mode, emit complete Russian and English report variants with stable shared finding/evidence IDs; live logs are English.
+- JSON remains the canonical machine-readable artifact. PDF is a later export from the accepted Markdown/report model.
+
+### Sensitive evidence
+
+If a secret or other high-risk value is observed, report the responsible module and experiment, URL/field, category, severity, masked sample or fingerprint, evidence ID, and urgent recommendation. Never copy the raw secret into console logs, ordinary Markdown, or unencrypted artifacts.
+
+### Live event stream
+
+Use a structured event type as the source for TUI and CLI. Display phase, module, progress, discovered endpoints, finding state, rate/backoff, scope denial, unavailable tools, cancellation, and resume reasons. Language behavior follows the report-language selection. Sensitive request bodies and credentials are never rendered.
+
+## Implementation work blocks and ownership
+
+### Block 0 — Baseline and contracts (primary)
+
+Files: this plan, module/profile catalog, scope model, CLI references, capabilities documentation.
+
+- Record current behavior and tool availability without a target scan.
+- Define the scope/action matrix, audit states, profile IDs, coverage mapping, report contract, and TUI flow.
+- Update this plan/ledger when implementation findings change the contract.
+
+### Block 1 — Scope extensions and auth-profile foundation (primary)
+
+Likely files: internal/scope, internal/config, new internal/authprofile, CLI wiring.
+
+- Implement wildcard/subdomain permission semantics without widening current scope behavior.
+- Implement auth-profile schema validation and secret references.
+- Add exact consent gates for authenticated checks and POST.
+- Add CLI parsing and private file validation.
+
+Acceptance: secrets never persisted; default scope still denies unauthorized actions; wildcard and explicit targets have distinct tests.
+
+### Block 2 — bounded route/OpenAPI discovery (primary)
+
+Likely files: modules/web, profiles/web, a bounded route-discovery adapter (new), adapter registration, Tool Manager catalog.
+
+- Implement bounded route/form/spec discovery with GET-only policy. The implementation may be in-process instead of invoking Katana if that is what makes per-request PENTAGRA enforcement auditable.
+- Parse strict structured output; sanitize URL and response metadata.
+- Feed discovered in-scope hosts/routes into the next plan phase.
+- Keep external-origin and out-of-scope discoveries as skipped evidence.
+
+Acceptance: fixture crawler discovery produces stable route IDs, respects depth/page/time/response-size/rate/host budgets, manually validates every redirect and DNS/host transition, and cannot submit forms or crawl external targets. Any external crawler path remains disabled until it independently passes the same enforcement tests.
+
+### Block 3 — ZAP adapter and request enforcement (primary)
+
+Likely files: internal/scanner/adapters/zap (new), internal/tools, internal/requestgate or a dedicated scoped proxy, adapter registration and catalog.
+
+- Verify Java/runtime and pinned ZAP installation contract.
+- Implement a small integration spike before active scans.
+- Generate a locked ZAP policy and exact context from the plan.
+- Route all traffic through the validated enforcement boundary.
+
+Acceptance: no active ZAP run is enabled until the local integration test proves allowed requests pass and unapproved target/method/rate requests are blocked.
+
+### Block 4 — SQLi/XSS and POST validation (primary)
+
+Likely files: modules/web, internal/scanner/adapters/zap, internal/report finding provenance.
+
+- Define low-risk rule set and confidence criteria.
+- Add SQLi read-only differential/error validation and XSS reflection/context checks.
+- Add plain stored marker workflow with explicit POST gate.
+- Add optional isolated browser-local XSS execution canary only if no persistent executable artifact is left.
+
+Acceptance: synthetic fixtures demonstrate candidate versus confirmed classifications; there is no DDL/DML or data extraction test.
+
+### Block 5 — Adaptive profile and long-running orchestration (primary)
+
+Likely files: profiles, internal/scanner/plan.go, internal/app/orchestrator.go, progress persistence.
+
+- Add blackbox-full profile/entry point.
+- Build stage graph: scope → discovery → evidence classification → plan preview → POST consent → service-specific audit → report.
+- Persist dynamic work and partial results within existing checkpoints.
+- Compute estimates and offer resume at time budget.
+
+Acceptance: fixture signals select only applicable modules; restart/resume does not repeat completed work and reauthorizes pending work.
+
+### Block 6 — Authenticated BOLA/BFLA (primary, after Blocks 1–3)
+
+Likely files: internal/authprofile, web/auth adapters, adaptive plan, evidence model.
+
+- Authenticate actors independently using secret references.
+- Auto-discover routes and owned object candidates from bounded read-only responses.
+- Compare owner/self and cross-actor reads; compare role-visible functions.
+- Ask only for minimal mappings when ownership/expected permissions cannot be inferred.
+
+Acceptance: two same-role fixture actors can exercise a BOLA matrix; optional admin adds BFLA checks; missing semantics are reported as not tested, not findings.
+
+### Block 7 — Reports/localization/technical report (single subagent block)
+
+Likely files: internal/report/report.go, internal/report/markdown.go, report export/presentation paths, report localization tests.
+
+- Extend the existing schema rather than fork report generation.
+- Add client/technical/both variants, Markdown tables, ru/en/all language selection, bilingual all output, and safe secret summaries.
+- Preserve existing report fields, IDs, validation, coverage semantics, and older schema compatibility.
+- Do not edit scope, scanner adapters, profile planning, or TUI audit-list files.
+
+Acceptance: fixture report renders RU, EN, and bilingual variants from the same canonical data, preserves stable IDs, redacts secrets, and shows partial/unknown coverage honestly.
+
+### Block 8 — TUI audit workflow and saved-audit selector (primary after interfaces)
+
+Likely files: internal/tui, storage read API, command adapters.
+
+- Implement full audit wizard with target/scope review, wildcard subdomain consent, Allow all within scope, auth-profile selection, discovery progress, and explicit POST review.
+- Implement audit list, resume one saved scan, start another independent scan, and create a linked pass with additional modules.
+- Implement the ordered wizard and saved-audit detail actions from “TUI interaction details”; selecting an audit is always explicit and does not collapse parallel engagements into one current slot.
+- Implement auth-profile entry/selection without exposing secrets. Auto-discover BOLA/BFLA route/object candidates from evidence; prompt for only the minimal unresolved role/object mapping, never require per-route manual authoring as the default.
+- Show exact POST routes and marker/cleanup implications before the separate Enter confirmation; preserve partial work and offer a later continuation when a budget expires.
+- Make all prompts and live progress respect selected language; all mode logs are English.
+
+Acceptance: several saved scans can be selected independently; current scope is revalidated before resume/extension; completed work and history remain intact.
+
+### Block 9 — Integration, local lab, release readiness (primary + subagent review)
+
+- Run unit/integration tests using local fake web/API/auth services only.
+- Test cancellation, child process cleanup, scope, redaction, rate limits, budget expiry, resume, report variants, and tool-unavailable states.
+- Review full diff and update README, CLI_REFERENCE, CAPABILITIES, and operator documentation.
+- Generate a synthetic sample client and technical report so the operator can inspect the exact output before any real engagement.
+- Do not scan rezerv40.ru as part of release validation.
+
+## Dependencies and parallel work
+
+Order: Block 0 → Block 1 → Block 2 and Block 7 in parallel → Block 3 → Blocks 4/5 → Block 6 → Block 8 → Block 9.
+
+Use exactly one subagent at a time. Assign each subagent one bounded block or review task and name the files it may change; the primary agent owns integration files outside that assignment. Coordinate shared report or planner fields through this plan before edits and avoid simultaneous changes to shared files. Future agents must read this plan and the private implementation journal before editing.
+
+## Acceptance gates
+
+1. TUI/CLI show exact target, subdomain, port, method, and permission scope before active work.
+2. Allow-all applies only within that scope; POST and auth checks require their explicit scope grants and operator confirmations.
+3. Every tool request is bounded and externally mediated/configured; if enforcement cannot be established, active integration is disabled.
+4. SQLi/XSS results are evidence-backed and correctly separated into confirmed, candidate, observation, or not tested.
+5. Auth checks use actor-role/object comparisons and do not expose secrets.
+6. Runs can coexist as separate scan IDs; selected scan resume, new scan, and linked additional pass work independently.
+7. Time expiry saves partial work, gives the reason and remaining queue, and offers continuation.
+8. Client and technical Markdown reports render in ru/en/all with tables, scope, permissions/prohibitions, tool versions, test details, findings, redacted evidence, coverage, limitations, and resume state.
+9. All validation uses local fixtures/mocks and synthetic data. No result is fabricated and no test is disabled to pass.
+10. Full report and coverage do not claim that categories marked partial, blocked, unsupported, or not tested were cleared.
+
+## Implementation ledger
+
+Append one dated entry per completed block with changed files, commit, checks run, results, unresolved findings, and next block. Preserve the user's current branch and existing changes. Commit and push significant complete blocks after their relevant checks pass; do not push private journal files.

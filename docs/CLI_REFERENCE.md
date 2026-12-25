@@ -41,7 +41,14 @@ penta tools list
 penta tools status
 penta config show
 penta scope check --file SCOPE.yaml --host AUTHORIZED_HOST --action passive
+penta scope check --file SCOPE.yaml --host AUTHORIZED_HOST --action active \
+  --port 443 --category web --method POST --allow-post
+penta auth-profile validate --file AUTH_PROFILE.yaml
 ```
+
+An auth-profile is a local YAML file with owner-only permissions. It names actors and roles and refers to bearer tokens, cookies, and form-login credentials through environment-variable names; it never contains credential values. `auth-profile validate` checks the file and that the referenced environment values are present, then prints counts only. It does not authenticate to a target.
+
+Start from [`examples/auth-profile.example.yaml`](../examples/auth-profile.example.yaml), copy it to a private file with mode `0600`, and replace the environment-variable names with names set in the current process environment. The two `user` actors enable a basic cross-account comparison; an `admin` actor enables additional role comparisons. Route and object discovery default to `auto`; optional object seeds are only needed when ownership or expected access cannot be inferred from bounded read-only responses. Do not put token, cookie, username, or password values in the file.
 
 Configuration YAML is limited to 1 MiB and is rejected before parsing when it exceeds that size.
 Human-readable `scan`, `report`, `compare`, `detect`, tool status/install, and `penta tui` output renders terminal control characters as visible escape sequences. Dynamic TUI text and diagnostics are also checked by the credential redactor before display. Report Markdown escapes Markdown syntax; detection and tool diagnostics redact recognizable credential patterns before display.
@@ -72,9 +79,17 @@ penta scan --profile network-service-audit --target AUTHORIZED_IP \
   --scope SCOPE.yaml --ack-authorized --json
 ```
 
-The web profile checks security headers and version metadata from scoped HEAD responses, sends one OPTIONS CORS preflight only when `OPTIONS` is allowed, and follows at most five root-response redirects manually. Each redirect hostname and resolved IP must pass the same scope checks; loops and changed out-of-scope DNS answers stop the chain. Fixed diagnostic GET checks run only when `GET` is allowed and read at most 4 KiB per response. Bodies are not stored.
+The web profile checks security headers and version metadata from scoped HEAD responses, sends one OPTIONS CORS preflight only when `OPTIONS` is allowed, and follows at most five root-response redirects manually. Each redirect hostname and resolved IP must pass the same scope checks; loops and changed out-of-scope DNS answers stop the chain. Fixed diagnostic GET checks run only when `GET` is allowed and read at most 4 KiB per response. Bodies are not stored. Route/form/OpenAPI inventory is available by explicitly selecting `web-route-discovery`; it uses bounded same-origin GET requests and does not submit forms or invoke API operations.
+
+```sh
+penta scan --profile rest-api --target https://AUTHORIZED_API_HOST \
+  --modules web-route-discovery --ports 443 --scope SCOPE.yaml \
+  --ack-authorized --json
+```
 
 The mail profile audits MX, SPF, DMARC, and DNSSEC metadata and can inspect SMTP, IMAP, and POP3 transport security when the selected ports and scope allow those checks. SMTP probes follow MX priority; each MX hostname and resolved address must be in scope, and expansion is bounded. IMAP and POP3 use the supplied target host. The checks do not authenticate or submit mail. Add `--dkim-selector SELECTOR` once per known selector to query DKIM; PENTAGRA does not guess or enumerate selectors and omits the public-key value from reports.
+
+POST requires `policy.allow_post: true`, `POST` in `allowed_methods`, and a separate `--allow-post` confirmation for the current run. `penta scope check` also accepts `--allow-post` so the policy can be checked without a network request. The confirmation does not authorize PUT, PATCH, DELETE, or business transactions. Current built-in profiles do not send POST requests; the flag does not add a POST check by itself. A resumed scan requires `--allow-post` again before any pending POST task can run.
 
 ```sh
 penta scan --profile mail-security --target AUTHORIZED_DOMAIN \

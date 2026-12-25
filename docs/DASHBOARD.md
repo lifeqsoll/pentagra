@@ -35,7 +35,7 @@ The dashboard reads saved SQLite data; it does not start or resume a scan. Colle
 
 ## Note attachments
 
-Attachments are stored in the local SQLite database. Supported types are text, Markdown, CSV, JSON, YAML, log, PNG, JPEG, GIF, WebP, and PDF. Files are limited to 5 MiB each. Text attachments are redacted before storage. The ZIP vault export is limited to 5,000 notes, 5,000 attachments, and 32 MiB of uncompressed note and attachment data.
+Attachments are stored in the local SQLite database. Supported types are text, Markdown, CSV, JSON, YAML, log, PNG, JPEG, GIF, WebP, and PDF. Files are limited to 5 MiB each. Text attachments are redacted before storage. Attachment reads accept MIME values produced by the save path; parameterless `application/octet-stream` on a known text filename is canonicalized to UTF-8 plain text for safe legacy rows. SHA-256 values in legacy rows are treated as untrusted: metadata-only attachment lists omit the digest, while downloads and exports recompute it from the returned redacted content. The ZIP vault export is limited to 5,000 notes, 5,000 attachments, 32 tags per note, and 32 MiB of uncompressed note and attachment data; count and raw-byte checks run before sorted attachment content is read.
 
 ## Local security
 

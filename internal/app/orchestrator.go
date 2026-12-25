@@ -36,6 +36,7 @@ import (
 	proxyvpnadapter "penta/internal/scanner/adapters/proxyvpn"
 	serviceapiadapter "penta/internal/scanner/adapters/serviceapi"
 	tlsadapter "penta/internal/scanner/adapters/tls"
+	webdiscoveryadapter "penta/internal/scanner/adapters/webdiscovery"
 	"penta/internal/scope"
 	"penta/internal/security"
 	"penta/internal/storage"
@@ -65,7 +66,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
-	var dryRun, localMode, ackAuthorized, jsonOutput bool
+	var dryRun, localMode, ackAuthorized, postConsent, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "scan",
 		Short: "Run an authorized profile through the planner and adapters",
@@ -98,6 +99,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and print the plan without running adapters or creating a scan record")
 	command.Flags().BoolVar(&localMode, "local", false, "Run a local read-only profile against the local host")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
+	command.Flags().BoolVar(&postConsent, "allow-post", false, "Confirm separately authorized non-destructive POST checks for this run")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
 	command.Flags().StringVar(&outputPath, "output", "", "Atomically save a JSON report inside the workspace")
 	command.Flags().StringArrayVar(&dkimSelectors, "dkim-selector", nil, "Explicit DKIM selector to query; may be repeated, selector discovery is not performed")
@@ -177,7 +179,8 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	if err != nil {
 		return fmt.Errorf("load module registry: %w", err)
 	}
-	plan, err := scanner.BuildPlanWithPorts(profileID, include, exclude, preset, parsedTargets, currentScope, registry, portSelection)
+	postConsent, _ := cmd.Flags().GetBool("allow-post")
+	plan, err := scanner.BuildPlanWithPortsAndConsent(profileID, include, exclude, preset, parsedTargets, currentScope, registry, portSelection, postConsent)
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
 	}
@@ -271,7 +274,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
-	var ackAuthorized, jsonOutput bool
+	var ackAuthorized, postConsent, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "resume SCAN_ID",
 		Short: "Resume incomplete tasks in a saved scan",
@@ -299,6 +302,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	}
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the current YAML authorization scope file")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm current authorization for the saved targets")
+	command.Flags().BoolVar(&postConsent, "allow-post", false, "Confirm separately authorized non-destructive POST checks for this resume run")
 	command.Flags().IntVar(&threads, "threads", 0, "Maximum concurrency; cannot exceed either scope limit")
 	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed either scope limit")
 	command.Flags().DurationVar(&timeout, "timeout", 0, "Task timeout; cannot exceed the saved limit")
@@ -370,12 +374,14 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	basePlan.EngagementName = saved.EngagementName
 	basePlan.EngagementID = saved.EngagementID
 	basePlan.ScopeReference = scopeReference(currentScopeYAML)
-	currentPlan, err := scanner.BuildPlanWithPorts(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, currentScope, registry, requestedPorts)
+	postConsent, _ := cmd.Flags().GetBool("allow-post")
+	currentPlan, err := scanner.BuildPlanWithPortsAndConsent(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, currentScope, registry, requestedPorts, postConsent)
 	if err != nil {
 		return fmt.Errorf("revalidate current authorization: %w", err)
 	}
 	basePlan.MaxRate = minPositive(basePlan.MaxRate, currentPlan.MaxRate, storedPlan.MaxRate)
 	basePlan.MaxConcurrency = minPositive(basePlan.MaxConcurrency, currentPlan.MaxConcurrency, storedPlan.MaxConcurrency)
+	basePlan.PostConsentGranted = postConsent
 	applyRequestedTimeout(&basePlan, timeout)
 	storedByKey := make(map[string]scanner.Task, len(storedPlan.Tasks))
 	for _, task := range storedPlan.Tasks {
@@ -415,6 +421,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		if current, ok := currentByKey[taskKey(basePlan.Tasks[i])]; ok {
 			basePlan.Tasks[i].InitialStatus = current.InitialStatus
 			basePlan.Tasks[i].InitialReason = current.InitialReason
+			basePlan.Tasks[i].PostConsent = current.PostConsent
 			if current.InitialStatus != report.ExecutionDeniedScope {
 				basePlan.Tasks[i].AuthorizedScope = currentScope
 			}
@@ -636,6 +643,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
+		"web-route-discovery":         webdiscoveryadapter.Adapter{},
 		"panel-fingerprint":           proxyvpnadapter.PanelAdapter{},
 		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
 		"network-service-audit":       nmap.Adapter{Runner: runner},
@@ -927,9 +935,13 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 			toolVersions[tool.ToolID] = tool.DetectedVersion
 		}
 	}
+	restrictions := cloneScopeRestrictions(plan.ScopeRestrictions)
+	if restrictions != nil {
+		restrictions.PostConsent = plan.PostConsentGranted
+	}
 	result := report.Report{
 		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
-		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...), Restrictions: cloneScopeRestrictions(plan.ScopeRestrictions)},
+		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...), Restrictions: restrictions},
 		Methodology:     []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
 		ExecutionStatus: scanExecutionOutcome(len(plan.Tasks), resultList),
 		ToolVersions:    toolVersions, Tools: toolSnapshots,
@@ -1244,6 +1256,7 @@ func scanConfigurationDigest(plan scanner.Plan) string {
 	canonical := plan
 	canonical.ExecutionAttempt = 0
 	canonical.Warnings = nil
+	canonical.PostConsentGranted = false
 	canonical.Tasks = append([]scanner.Task(nil), plan.Tasks...)
 	for index := range canonical.Tasks {
 		canonical.Tasks[index].ID = ""

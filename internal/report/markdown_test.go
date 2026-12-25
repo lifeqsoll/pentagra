@@ -34,6 +34,229 @@ func TestMarkdownIncludesRequiredSections(t *testing.T) {
 	}
 }
 
+func TestMarkdownReportVariantsAndLanguages(t *testing.T) {
+	input := sampleReport()
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-http", ModuleID: "http-analysis", ModuleVersion: "2.1.0", ToolID: "fixture-http",
+		Status: ExecutionPartial, Reason: "one route was not tested", StartedAt: testTime(), CompletedAt: testTime().Add(time.Second),
+		Checks: []CheckResult{
+			{ID: "http-root", Name: "GET /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{"evidence-1"}},
+			{ID: "http-private", Name: "GET /private", ModuleID: "http-analysis", Required: true, Status: CheckNotSupported, SkipReason: "authentication fixture unavailable"},
+		},
+	}}
+	input.Tools = []ToolSnapshot{{ToolID: "fixture-http", DisplayName: "Fixture HTTP", DetectedVersion: "2.1.0", VersionDetectionStatus: VersionDetectionDetected, Availability: ToolAvailabilityAvailable, UsageStatus: ToolUsageUsed}}
+
+	tests := []struct {
+		name     string
+		options  MarkdownOptions
+		contains []string
+		omits    []string
+	}{
+		{
+			name:     "client english",
+			options:  MarkdownOptions{Variant: ReportVariantClient, Language: ReportLanguageEnglish},
+			contains: []string{"# Client Report", "## Executive Summary", "## Scope and Authorization", "## Coverage", "finding-1", "partial"},
+			omits:    []string{"Technical Evidence", "http-private", "fixture-http"},
+		},
+		{
+			name:     "technical russian",
+			options:  MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageRussian},
+			contains: []string{"# Технический отчёт", "## Выполнение проверок", "http-analysis", "http-private", "evidence-1", "fixture-http", "2.1.0"},
+			omits:    []string{"# Client Report"},
+		},
+		{
+			name:     "both english",
+			options:  MarkdownOptions{Variant: ReportVariantBoth, Language: ReportLanguageEnglish},
+			contains: []string{"# Client and Technical Report", "## Executive Summary", "## Technical Evidence", "finding-1", "http-private"},
+		},
+		{
+			name:     "both languages",
+			options:  MarkdownOptions{Variant: ReportVariantBoth, Language: ReportLanguageAll},
+			contains: []string{"# Client and Technical Report", "# Клиентский и технический отчёт", "## Executive Summary", "## Резюме", "finding-1", "http-private"},
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			var output bytes.Buffer
+			if err := WriteMarkdownWithOptions(&output, input, test.options); err != nil {
+				t.Fatalf("WriteMarkdownWithOptions(): %v", err)
+			}
+			got := output.String()
+			for _, value := range test.contains {
+				if !markdownReportContains(got, value) {
+					t.Errorf("report omitted %q: %s", value, got)
+				}
+			}
+			for _, value := range test.omits {
+				if markdownReportContains(got, value) {
+					t.Errorf("report unexpectedly contains %q: %s", value, got)
+				}
+			}
+			if test.name == "both languages" && strings.Count(got, "### "+escapeMarkdown("finding-1")) != 4 {
+				t.Errorf("bilingual report did not preserve one stable finding ID in both variants and languages: %s", got)
+			}
+		})
+	}
+}
+
+func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t *testing.T) {
+	input := sampleReport()
+	input.Coverage = &CoverageSummary{
+		State: CoveragePartial, TotalChecks: 2, RequiredChecks: 2, CompletedChecks: 1,
+		CompletedRequiredChecks: 1, SkippedChecks: 1,
+	}
+	input.Limitations = []string{
+		CoverageLimitation(CoveragePartial),
+		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
+	}
+	input.Evidence[0].SourceType = EvidenceSourceSelfReported
+	input.Evidence[0].Interpretation = "service claims missing header"
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-fixture", ModuleID: "fixture-module", ToolID: "fixture-tool", Status: ExecutionSkippedConfiguration,
+		Reason: "module was explicitly excluded",
+		Checks: []CheckResult{{
+			ID: "check-prereq", Name: "fixture prerequisite", ModuleID: "fixture-module", Required: true,
+			Status: CheckSkipped, SkipReason: "execution prerequisite was unavailable",
+		}, {
+			ID: "check-complete", Name: "fixture completed check", ModuleID: "fixture-module", Required: true, Status: CheckCompleted,
+		}},
+	}}
+
+	const (
+		englishCoverage     = "Coverage is partial; absence of findings does not establish that no issues exist."
+		russianCoverage     = "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем."
+		englishConfidence   = "The claim is based on a statement made by the observed service and may be spoofed."
+		russianConfidence   = "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано."
+		englishModuleReason = "module was explicitly excluded"
+		russianModuleReason = "Модуль явно исключён."
+		englishCheckReason  = "execution prerequisite was unavailable"
+		russianCheckReason  = "Предварительное условие выполнения недоступно."
+		unknownTargetText   = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
+	)
+
+	for _, test := range []struct {
+		language ReportLanguage
+		want     []string
+	}{
+		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, unknownTargetText}},
+		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, unknownTargetText}},
+		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, unknownTargetText}},
+	} {
+		var output bytes.Buffer
+		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: test.language}); err != nil {
+			t.Fatalf("WriteMarkdownWithOptions(language=%s): %v", test.language, err)
+		}
+		for _, expected := range test.want {
+			if !markdownReportContains(output.String(), expected) {
+				t.Errorf("language %s omitted %q: %s", test.language, expected, output.String())
+			}
+		}
+	}
+}
+
+func markdownReportContains(markdown, value string) bool {
+	if strings.HasPrefix(value, "# ") || strings.HasPrefix(value, "## ") || strings.HasPrefix(value, "|") {
+		return strings.Contains(markdown, value)
+	}
+	return strings.Contains(markdown, escapeMarkdown(value))
+}
+
+func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) {
+	input := sampleReport()
+	input.Scope.Targets = []string{"app.example.test"}
+	input.Scope.Exclusions = []string{"admin.example.test"}
+	input.Scope.Restrictions = &ScopeRestrictions{SubdomainDiscovery: true, AllowPost: true, PostConsent: true}
+	checkStarted := testTime().Add(-2 * time.Second)
+	checkFinished := testTime().Add(-time.Second)
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-http", ModuleID: "http-analysis", ToolID: "fixture-http", Status: ExecutionPartial,
+		Reason: "one route was not tested",
+		Checks: []CheckResult{
+			{ID: "http-root", Name: "GET /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{"evidence-1"}, StartedAt: &checkStarted, FinishedAt: &checkFinished},
+			{ID: "http-private", Name: "GET /private", ModuleID: "http-analysis", Required: true, Status: CheckNotSupported, SkipReason: "authentication fixture unavailable"},
+		},
+	}}
+	input.Tools = []ToolSnapshot{{ToolID: "fixture-http", DisplayName: "Fixture HTTP", DetectedVersion: "2.1.0", VersionDetectionStatus: VersionDetectionDetected, Availability: ToolAvailabilityAvailable, UsageStatus: ToolUsageUsed}}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantBoth, Language: ReportLanguageEnglish}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(): %v", err)
+	}
+	got := output.String()
+	for _, expected := range []string{
+		"| Target | Authorization |", "| Exclusion | Reason |", "| Module | Tool | Status | Version | Reason |",
+		"| Check ID | Check | Module | Status | Required | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
+		"| Finding ID | Title | Severity | Classification | Affected asset | Evidence IDs |",
+		"| Tool | Version | Availability | Use |", "| Time (UTC) | Event | Outcome | Details |",
+		"| http\\-analysis | fixture\\-http | partial | 2\\.1\\.0 | one route was not tested |",
+		"app.example.test", "admin.example.test", "http-root", "http-private", "finding-1", "fixture-http", "subdomain discovery", "POST authorization", "POST operator consent",
+		checkStarted.Format(time.RFC3339), checkFinished.Format(time.RFC3339),
+	} {
+		if !markdownReportContains(got, expected) {
+			t.Errorf("report omitted structured table content %q: %s", expected, got)
+		}
+	}
+}
+
+func TestMarkdownSensitiveSummaryUsesFingerprintAndRedactsSecrets(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), SensitiveEvidence: []SensitiveEvidenceSummary{{
+		EvidenceID: "evidence-secret-1", ModuleID: "http-analysis", Experiment: "http-form-check", URL: "https://app.example.test/login?token=private-token-value",
+		Field: "password", Category: "credential exposure", Severity: "high",
+		FingerprintSHA256: strings.Repeat("a", 64), Recommendation: "Rotate the exposed credential and remove it from the response.",
+	}}, Evidence: []Evidence{{
+		ID: "evidence-secret-1", Kind: "secret_observation", SourceTool: "fixture-http", Summary: "credential-like response marker",
+		Content: "body-only-secret-never-rendered", Metadata: map[string]any{"route": "/login", "method": "POST", "probe_class": "form", "response_summary": "401 Unauthorized"},
+	}}}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageEnglish}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(): %v", err)
+	}
+	got := output.String()
+	for _, value := range []string{"evidence-secret-1", "http-analysis", "http-form-check", "credential exposure", "high", strings.Repeat("a", 64), "Rotate the exposed credential", "route=/login", "method=POST", "probe_class=form", "401 Unauthorized"} {
+		if !markdownReportContains(got, value) {
+			t.Errorf("technical report omitted safe secret summary field %q: %s", value, got)
+		}
+	}
+	for _, secret := range []string{"private-token-value", "body-only-secret-never-rendered"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("technical report leaked a secret or raw response body %q: %s", secret, got)
+		}
+	}
+}
+
+func TestMarkdownRejectsInvalidSensitiveSummaryFingerprint(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), SensitiveEvidence: []SensitiveEvidenceSummary{{
+		EvidenceID: "evidence-secret-1", ModuleID: "http-analysis", Field: "password", Category: "credential exposure", Severity: "high", FingerprintSHA256: "not-a-sha256",
+	}}}
+	if err := WriteMarkdownWithOptions(&bytes.Buffer{}, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageEnglish}); err == nil {
+		t.Fatal("WriteMarkdownWithOptions() accepted an invalid sensitive-value fingerprint")
+	}
+}
+
+func TestMarkdownUnknownCoverageIsExplicitInRussian(t *testing.T) {
+	input := Report{GeneratedAt: testTime()}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantClient, Language: ReportLanguageRussian}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(): %v", err)
+	}
+	got := output.String()
+	for _, expected := range []string{"| Состояние |", "неизвестно", "Покрытие проверок неизвестно", "отсутствие находок не доказывает отсутствие проблем"} {
+		if !strings.Contains(got, expected) {
+			t.Errorf("Russian report did not disclose unknown coverage %q: %s", expected, got)
+		}
+	}
+}
+
+func TestMarkdownRejectsUnsupportedVariantOrLanguage(t *testing.T) {
+	for _, options := range []MarkdownOptions{
+		{Variant: "internal", Language: ReportLanguageEnglish},
+		{Variant: ReportVariantClient, Language: "fr"},
+	} {
+		if err := WriteMarkdownWithOptions(&bytes.Buffer{}, Report{GeneratedAt: testTime()}, options); err == nil {
+			t.Errorf("WriteMarkdownWithOptions() accepted unsupported options %#v", options)
+		}
+	}
+}
+
 func TestMarkdownOmitsUnknownEvidenceTimestamp(t *testing.T) {
 	input := sampleReport()
 	input.Evidence[0].CollectedAt = time.Time{}

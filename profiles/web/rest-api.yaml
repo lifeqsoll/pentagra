@@ -1,6 +1,6 @@
 id: rest-api
 name: REST API
-description: Generic DNS/TLS/HTTP perimeter checks for an API host; no REST route or schema discovery, request-body testing, or authentication-flow audit.
+description: Generic DNS/TLS/HTTP perimeter checks for an API host. Route and schema inventory is available through the explicitly selected web-route-discovery module; this profile does not send request bodies or audit authentication flows.
 category: api
 status: implemented
 modules: [dns-inventory, tls-audit, http-analysis, web-template-audit]

@@ -20,6 +20,8 @@ policy:
   passive: true
   active_scanning: true
   authenticated_audit: false
+  subdomain_discovery: true
+  allow_post: false
   exploitation: false
   dos: false
   credential_attacks: false

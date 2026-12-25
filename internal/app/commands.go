@@ -13,6 +13,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
+	"penta/internal/authprofile"
 	"penta/internal/config"
 	"penta/internal/modules"
 	"penta/internal/profiles"
@@ -36,6 +37,7 @@ func addCommands(root *cobra.Command, appVersion string) {
 	root.AddCommand(newDoctorCommand())
 	root.AddCommand(newConfigCommand())
 	root.AddCommand(newScopeCommand())
+	root.AddCommand(newAuthProfileCommand())
 	root.AddCommand(newReportCommand())
 	root.AddCommand(newCompareCommand())
 	root.AddCommand(newDetectCommand())
@@ -460,6 +462,7 @@ func newScopeCommand() *cobra.Command {
 			rate, _ := cmd.Flags().GetInt("rate")
 			concurrency, _ := cmd.Flags().GetInt("concurrency")
 			hosts, _ := cmd.Flags().GetInt("hosts")
+			allowPost, _ := cmd.Flags().GetBool("allow-post")
 			if file == "" || strings.TrimSpace(host) == "" {
 				return errors.New("scope check requires --file and --host")
 			}
@@ -477,7 +480,8 @@ func newScopeCommand() *cobra.Command {
 			}
 			err = parsed.Authorize(scope.Request{
 				Host: host, Port: port, Action: action, Category: category, Method: method,
-				Rate: rate, Concurrency: concurrency, HostsRequested: hosts, At: time.Now(),
+				ConfirmPost: allowPost,
+				Rate:        rate, Concurrency: concurrency, HostsRequested: hosts, At: time.Now(),
 			})
 			if err != nil {
 				return err
@@ -492,6 +496,7 @@ func newScopeCommand() *cobra.Command {
 	check.Flags().String("action", string(scope.ActionPassive), "Action type: passive, active, authenticated, or config_read")
 	check.Flags().String("category", "", "Action category")
 	check.Flags().String("method", "", "Action method")
+	check.Flags().Bool("allow-post", false, "Confirm this POST action for the current check")
 	check.Flags().Int("rate", 1, "Requested request rate")
 	check.Flags().Int("concurrency", 1, "Requested concurrency")
 	check.Flags().Int("hosts", 1, "Number of requested hosts")
@@ -499,8 +504,39 @@ func newScopeCommand() *cobra.Command {
 	return command
 }
 
+func newAuthProfileCommand() *cobra.Command {
+	command := &cobra.Command{
+		Use:   "auth-profile",
+		Short: "Validate local test-account profile references",
+		Args:  cobra.NoArgs,
+	}
+	validate := &cobra.Command{
+		Use:   "validate",
+		Short: "Validate a private auth-profile and its local credential references",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			file, _ := cmd.Flags().GetString("file")
+			if strings.TrimSpace(file) == "" {
+				return errors.New("auth-profile validate requires --file")
+			}
+			profile, err := authprofile.Load(file)
+			if err != nil {
+				return err
+			}
+			if err := profile.ValidateSecretReferences(os.LookupEnv); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintf(cmd.OutOrStdout(), "VALID auth-profile: %s (%d actors; %d secret references)\n", security.Redact(profile.ID), len(profile.Actors), profile.SecretReferenceCount())
+			return err
+		},
+	}
+	validate.Flags().String("file", "", "Path to a private YAML auth-profile")
+	command.AddCommand(validate)
+	return command
+}
+
 func newReportCommand() *cobra.Command {
-	var input, outputPath, format string
+	var input, outputPath, format, variant, language string
 	command := &cobra.Command{
 		Use:   "report",
 		Short: "Validate and export an existing JSON report",
@@ -543,9 +579,19 @@ func newReportCommand() *cobra.Command {
 			var writeErr error
 			switch strings.ToLower(format) {
 			case "json":
-				writeErr = report.WriteJSON(writer, auditReport)
+				if strings.TrimSpace(variant) != "" || strings.TrimSpace(language) != "" {
+					writeErr = errors.New("--variant and --language apply only to Markdown reports")
+				} else {
+					writeErr = report.WriteJSON(writer, auditReport)
+				}
 			case "markdown", "md":
-				writeErr = report.WriteMarkdown(writer, auditReport)
+				if strings.TrimSpace(variant) == "" && strings.TrimSpace(language) == "" {
+					writeErr = report.WriteMarkdown(writer, auditReport)
+				} else {
+					writeErr = report.WriteMarkdownWithOptions(writer, auditReport, report.MarkdownOptions{
+						Variant: report.ReportVariant(strings.ToLower(strings.TrimSpace(variant))), Language: report.ReportLanguage(strings.ToLower(strings.TrimSpace(language))),
+					})
+				}
 			default:
 				writeErr = fmt.Errorf("unsupported report format %q; use markdown or json", format)
 			}
@@ -567,6 +613,8 @@ func newReportCommand() *cobra.Command {
 	command.Flags().StringVar(&input, "input", "", "Path to the existing JSON report")
 	command.Flags().StringVarP(&outputPath, "output", "o", "", "Output path; existing files are never overwritten")
 	command.Flags().StringVar(&format, "format", "markdown", "Output format: markdown or json")
+	command.Flags().StringVar(&variant, "variant", "", "Markdown report variant: client, technical, or both")
+	command.Flags().StringVar(&language, "language", "", "Markdown report language: ru, en, or all")
 	return command
 }
 

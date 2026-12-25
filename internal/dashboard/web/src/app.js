@@ -1,9 +1,16 @@
 import Graph from "graphology";
+import { mountMap, icon } from "./topology.mjs";
+import { createSample } from "./sample.mjs";
+
+const sample = typeof PAGES !== "undefined" && PAGES ? createSample() : null;
+let disposeMap;
+const sampleViews = ["overview","infrastructure","findings","evidence","timeline"];
 import Sigma from "sigma";
 import { formatAttemptOutcome, formatCheckOutcome, formatCoverageSummary, formatExecutionFailure, formatLimitations, formatModulePhaseOutcome, formatProcessOutcome, formatReportSchemaVersion, formatScopeSummary, formatToolVersions } from "./execution-details.mjs";
-import { filteredGraphNodePage, graphPresentation, graphStatusMessage, minimapPoints, resetGraphView, summarizeInfrastructure } from "./graph-controls.mjs";
+import { filteredGraphNodePage, graphPresentation, graphStatusMessage, minimapPoints, resetGraphView } from "./graph-controls.mjs";
 import { confidenceDetails, evidenceDetails, findingDetails } from "./evidence-details.mjs";
 import { noteDeleteRequest, noteSaveRequest } from "./note-request.mjs";
+import { attachmentDigestLabel } from "./attachment-label.mjs";
 import { applyForCurrentNoteSelection, flushNoteBeforeSwitch, isCurrentNoteSelection, runSerializedNoteSave } from "./note-lifecycle.mjs";
 import { createPanelRequests, createViewRequests } from "./view-requests.mjs";
 
@@ -21,6 +28,7 @@ function toast(message, isError = false) {
 }
 
 async function api(path, options = {}) {
+  if (sample) return sample(path);
   const headers = new Headers(options.headers || {});
   if (state.session) headers.set("Authorization", `Bearer ${state.session}`);
   headers.set("Accept", "application/json");
@@ -63,7 +71,11 @@ function addText(parent, tag, value, className = "") {
 
 function setView(view, reloadGraph = true) {
   const supported = ["overview", "infrastructure", "graph", "findings", "notes", "evidence", "scans", "timeline", "reports"];
+  if (sample && !sampleViews.includes(view)) view = "infrastructure";
   if (!supported.includes(view)) view = "overview";
+  disposeMap?.();
+  disposeMap = null;
+  $("#updated-at").hidden = view !== "overview";
   const previousView = state.activeView;
   if (view !== "reports") {
     state.reportListRequest += 1;
@@ -91,7 +103,7 @@ function setView(view, reloadGraph = true) {
   $("#page-title").textContent = titles[view];
   const query = new URLSearchParams(location.search);
   query.set("view", view);
-  history.replaceState(null, "", `/?${query.toString()}`);
+  history.replaceState(null, "", `${location.pathname}?${query.toString()}`);
   if (view === "overview") loadOverview();
   if ((view === "graph" || view === "infrastructure") && reloadGraph) loadGraph();
   if (view === "scans") loadScans();
@@ -125,9 +137,10 @@ async function loadOverview() {
       ["VPN / proxy nodes", data.vpn_nodes, "Observed components"], ["Findings", data.findings, "Evidence-backed results"],
     ];
     grid.replaceChildren();
-    for (const [label, value, sub] of kpis) {
+    for (const [label, value] of kpis) {
+      if (value == null) continue;
       const card = document.createElement("article"); card.className = "kpi";
-      addText(card, "div", label, "kpi-label"); addText(card, "div", number(value), "kpi-value"); addText(card, "div", sub, "kpi-sub"); grid.append(card);
+      addText(card, "div", label, "kpi-label"); addText(card, "div", number(value), "kpi-value"); grid.append(card);
     }
     const scans = Array.isArray(data.recent_scans) ? data.recent_scans : [];
     recent.replaceChildren();
@@ -293,6 +306,11 @@ async function openEvidence(id, panel = $("#details")) {
   const request = state.panelRequests.begin(panel);
   const view = state.activeView;
   panel.setAttribute("aria-busy", "true");
+  const original = [...panel.childNodes];
+  function restore() {
+    panel.replaceChildren(...original);
+    panel.querySelector("button")?.focus();
+  }
   panel.replaceChildren(); addText(panel, "p", "Loading evidence…", "muted");
   try {
     const evidence = await api(`/api/evidence/${encodeURIComponent(id)}`, { signal: request.signal });
@@ -303,11 +321,13 @@ async function openEvidence(id, panel = $("#details")) {
     for (const [label, value] of details) {
       if (!value) continue; const field = document.createElement("div"); field.className = "detail-field"; addText(field, "small", label); addText(field, "div", value); panel.append(field);
     }
-    const pre = addText(panel, "pre", evidence.content || "No inline content was stored.", "evidence-content"); pre.style.whiteSpace = "pre-wrap"; pre.style.overflowWrap = "anywhere"; pre.style.fontSize = "10px"; pre.style.color = "#bfccd8";
+    addText(panel, "pre", evidence.content || "No inline content was stored.", "evidence-content");
+    addText(panel, "button", "Back", "button quiet").onclick = restore;
   } catch (error) {
     if (!request.isCurrent() || state.activeView !== view) return;
     panel.removeAttribute("aria-busy"); panel.replaceChildren();
     addText(panel, "p", `Evidence could not be loaded: ${error.message}`, "muted");
+    addText(panel, "button", "Back", "button quiet").onclick = restore;
     toast(error.message, true);
   } finally {
     request.finish();
@@ -322,7 +342,7 @@ function createGraph(nodes, edges) {
     graph.addNode(node.id, { label: node.label, type: node.type, x: position.x, y: position.y, size: node.type === "finding" ? 6 : node.type === "evidence" ? 3.5 : 4.5, color: nodeColor(node.type), confidence: node.confidence, severity: node.severity, nodeId: node.id });
   }
   for (const edge of edges) {
-    if (!graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
+    if (edge.source === edge.target || !graph.hasNode(edge.source) || !graph.hasNode(edge.target)) continue;
     graph.addEdgeWithKey(edge.id, edge.source, edge.target, { label: edge.type, size: 1, color: "#455565", edgeId: edge.id });
   }
   return { graph, positions };
@@ -359,6 +379,9 @@ async function loadGraph(view = state.activeView) {
     if (presentation !== "interactive") return;
     $("#graph-empty").hidden = state.nodes.length !== 0;
     if (state.renderer) { state.renderer.kill(); state.renderer = null; }
+    state.selected = "";
+    state.moving = "";
+    renderEmptyGraphDetails();
     const built = createGraph(state.nodes, state.edges);
     state.graph = built.graph;
     const positions = built.positions;
@@ -414,20 +437,11 @@ function drawMinimap(positions) {
 }
 
 function renderInfrastructureSummary() {
-  const target = $("#infrastructure-content"); target.replaceChildren();
-  const summary = summarizeInfrastructure(state.nodes, state.edges, state.graphTruncated);
-  const details = document.createElement("article"); details.className = "panel details";
-  addText(details, "h2", "Observed map");
-  let description = summary.entityCount === 0
-    ? "No infrastructure observations have been saved yet."
-    : `${summary.entityCount} entities and ${summary.relationshipCount} evidence-backed relationships are shown in the graph view. Select any node to inspect its source, confidence, connected systems, and attached evidence.`;
-  if (summary.truncated) description += " Counts may be incomplete because the graph response reached the 50,000-node display limit.";
-  addText(details, "p", description);
-  const button = addText(details, "button", "Open interactive graph", "button primary"); button.type = "button"; button.addEventListener("click", () => setView("graph")); target.append(details);
-  const list = document.createElement("article"); list.className = "panel"; addText(list, "h2", "Entity groups");
-  if (summary.groups.length === 0) addText(list, "p", "No entity groups are available yet.", "muted");
-  for (const { type, count } of summary.groups) { const row = document.createElement("div"); row.className = "scan-row"; addText(row, "strong", type); addText(row, "span", number(count), "badge"); list.append(row); }
-  target.append(list);
+  disposeMap = mountMap($("#infrastructure-content"), state.nodes, state.edges, {
+    truncated: state.graphTruncated,
+    openGraph: sample ? null : () => setView("graph"),
+    download: data => downloadBlob(new Blob([JSON.stringify(data,null,2)], {type:"application/json"}), "pentagra-map.json")
+  });
 }
 
 function applyGraphFilters() {
@@ -673,7 +687,9 @@ async function viewReport(item) {
   preview.textContent = "Loading report preview…";
   $("#report-preview-title").textContent = item.title || `Report ${item.scan.id}`;
   try {
-    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?format=markdown`, { credentials: "omit", cache: "no-store" });
+    const options = reportMarkdownOptions();
+    const query = new URLSearchParams({ format: "markdown", variant: options.variant, language: options.language });
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(item.scan.id)}/export?${query}`, { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report request failed (${response.status})`); }
     const markdown = await response.text();
     if (request !== state.reportPreviewRequest || state.activeView !== "reports") return;
@@ -685,11 +701,26 @@ async function viewReport(item) {
   }
 }
 
+function reportMarkdownOptions() {
+  return {
+    variant: $("#report-variant")?.value || "both",
+    language: $("#report-language")?.value || "en",
+  };
+}
+
 async function downloadReport(id, format) {
   try {
-    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?format=${encodeURIComponent(format)}`, { credentials: "omit", cache: "no-store" });
+    const query = new URLSearchParams({ format });
+    let fileName = `pentagra-report.${format === "markdown" ? "md" : "json"}`;
+    if (format === "markdown") {
+      const options = reportMarkdownOptions();
+      query.set("variant", options.variant);
+      query.set("language", options.language);
+      fileName = `pentagra-report-${options.variant}-${options.language}.md`;
+    }
+    const response = await authenticatedFetch(`/api/reports/${encodeURIComponent(id)}/export?${query}`, { credentials: "omit", cache: "no-store" });
     if (!response.ok) { const payload = await response.json().catch(() => ({})); throw new Error(payload.error || `Report export failed (${response.status})`); }
-    downloadBlob(await response.blob(), `pentagra-report.${format === "markdown" ? "md" : "json"}`);
+    downloadBlob(await response.blob(), fileName);
     toast(`${format === "markdown" ? "Markdown" : "JSON"} report downloaded.`);
   } catch (error) { toast(error.message, true); }
 }
@@ -743,7 +774,10 @@ async function loadFindings() {
       addText(card, "span", finding.severity || "unrated", "badge"); addText(card, "h3", finding.label);
       addText(card, "p", finding.metadata?.rationale || finding.metadata?.description || "The finding has no additional rationale stored.");
       if (finding.source_tool) addText(card, "small", `Source: ${finding.source_tool}`, "muted");
-      for (const [label, value] of findingDetails(finding)) addText(card, "small", `${label}: ${value}`, "muted");
+      const metadata = document.createElement("details");
+      addText(metadata, "summary", "Assessment details");
+      for (const [label, value] of findingDetails(finding)) addText(metadata, "small", `${label}: ${value}`, "muted");
+      card.append(metadata);
       const ids = [...(finding.metadata?.evidence_ids || []), ...(finding.metadata?.lifecycle_evidence_ids || [])];
       for (const id of new Set(ids)) { const button = addText(card, "button", "Open evidence", "evidence-button"); button.type = "button"; button.addEventListener("click", () => openEvidence(id, card)); }
       const canonicalID = finding.metadata?.canonical_id;
@@ -768,7 +802,7 @@ async function loadFindings() {
           }
         });
         card.append(history);
-      } else addText(card, "small", "Longitudinal history is unavailable for this legacy finding.", "muted");
+      }
       target.append(card);
     }
   } catch (error) {
@@ -881,7 +915,7 @@ function renderAttachments(note) {
   if (!items.length) { addText(target, "p", "No attachments.", "muted"); return; }
   for (const attachment of items) {
     const row = document.createElement("div"); row.className = "attachment-row";
-    const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachment.sha256.slice(0, 16)}`); row.append(detail);
+    const detail = document.createElement("div"); addText(detail, "strong", attachment.filename); addText(detail, "small", `${number(attachment.size)} bytes · ${attachmentDigestLabel(attachment.sha256)}`); row.append(detail);
     const actions = document.createElement("div"); actions.className = "attachment-actions";
     const download = addText(actions, "button", "Download", "button quiet"); download.type = "button"; download.addEventListener("click", async () => {
       try { const response = await authenticatedFetch(`/api/notes/${encodeURIComponent(note.id)}/attachments/${encodeURIComponent(attachment.id)}`, { credentials: "omit", cache: "no-store" }); if (!response.ok) throw new Error(`Download failed (${response.status})`); downloadBlob(await response.blob(), attachment.filename); } catch (error) { toast(error.message, true); }
@@ -1088,7 +1122,14 @@ async function initialize() {
   let session;
   const token = new URLSearchParams(location.hash.replace(/^#/, "")).get("token");
   try {
-    if (token) {
+    if (sample) {
+      session = {};
+      $(".brand").href = "./index.html";
+      $("#workspace-name").textContent = "Demo workspace";
+      $("#refresh").hidden = true;
+      for (const button of document.querySelectorAll("[data-view]")) button.hidden = !sampleViews.includes(button.dataset.view);
+      $('[data-open-view="scans"]').hidden = true;
+    } else if (token) {
       const response = await fetch("/api/session", { method: "POST", credentials: "omit", headers: { "Content-Type": "application/json", Accept: "application/json" }, body: JSON.stringify({ token }) });
       if (!response.ok) throw new Error("The one-time dashboard link is invalid or already used.");
       session = await response.json(); history.replaceState(null, "", `${location.pathname}${location.search}`);
@@ -1103,14 +1144,26 @@ async function initialize() {
   } catch {
     $("#auth-state").hidden = false; document.querySelectorAll(".view").forEach((section) => { section.hidden = true; }); document.querySelector(".topbar").hidden = true; return;
   }
-  for (const button of document.querySelectorAll("[data-view]")) button.addEventListener("click", () => setView(button.dataset.view));
+  $("#refresh").prepend(icon("refresh"));
+  for (const button of document.querySelectorAll("[data-view]")) {
+    button.prepend(icon(button.dataset.view));
+    button.addEventListener("click", () => setView(button.dataset.view));
+  }
   for (const button of document.querySelectorAll("[data-open-view]")) button.addEventListener("click", () => setView(button.dataset.openView));
   $("#refresh").addEventListener("click", () => setView(state.activeView));
   $("#compare-saved-reports").addEventListener("click", compareSavedReports);
   $("#graph-search").addEventListener("input", applyGraphFilters); $("#type-filter").addEventListener("change", applyGraphFilters);
   $("#graph-list-previous").addEventListener("click", () => { state.graphNodePage -= 1; renderAccessibleGraphNodes(); });
   $("#graph-list-next").addEventListener("click", () => { state.graphNodePage += 1; renderAccessibleGraphNodes(); });
-  $("#fit-graph").addEventListener("click", () => resetGraphView(state.renderer)); $("#show-all").addEventListener("click", () => { $("#graph-search").value = ""; $("#type-filter").value = ""; applyGraphFilters(); });
+  $("#fit-graph").addEventListener("click", () => resetGraphView(state.renderer));
+  $("#show-all").addEventListener("click", () => {
+    $("#graph-search").value = ""; $("#type-filter").value = "";
+    state.selected = "";
+    state.panelRequests.invalidate($("#details"));
+    $("#details").removeAttribute("aria-busy");
+    renderEmptyGraphDetails();
+    applyGraphFilters();
+  });
   $("#graph-export").addEventListener("change", (event) => { if (event.target.value) exportGraph(event.target.value); event.target.value = ""; });
   $("#finding-search").addEventListener("input", () => loadFindings()); $("#severity-filter").addEventListener("change", () => loadFindings());
   $("#note-search").addEventListener("input", () => loadNotes().catch((error) => toast(error.message, true)));
@@ -1140,7 +1193,8 @@ async function initialize() {
   for (const button of document.querySelectorAll("[data-export]")) button.addEventListener("click", () => exportGraph(button.dataset.export));
   $("#export-notes")?.addEventListener("click", exportNotes);
   $("#note-attachment")?.addEventListener("change", async (event) => { await uploadAttachment(event.target.files?.[0]); event.target.value = ""; });
-  const requestedView = new URLSearchParams(location.search).get("view") || "overview"; setView(requestedView);
+  const requestedView = new URLSearchParams(location.search).get("view") || (sample ? "infrastructure" : "overview");
+  setView(requestedView);
 }
 
 initialize().catch((error) => toast(error.message, true));

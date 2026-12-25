@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -39,13 +40,8 @@ func (store *Store) SaveDashboardAttachment(ctx context.Context, noteID, filenam
 		return DashboardAttachmentInfo{}, errors.New("note ID is invalid")
 	}
 	filename = strings.TrimSpace(filename)
-	if len(filename) == 0 || len(filename) > 255 || !utf8.ValidString(filename) || filepath.Base(filename) != filename || strings.ContainsAny(filename, "/\\\x00\r\n") || filename == "." || filename == ".." {
+	if !validDashboardAttachmentFilename(filename) {
 		return DashboardAttachmentInfo{}, errors.New("attachment filename is invalid")
-	}
-	for _, char := range filename {
-		if unicode.IsControl(char) {
-			return DashboardAttachmentInfo{}, errors.New("attachment filename is invalid")
-		}
 	}
 	if len(content) == 0 || len(content) > MaxDashboardAttachmentBytes {
 		return DashboardAttachmentInfo{}, fmt.Errorf("attachment size must be between 1 byte and %d bytes", MaxDashboardAttachmentBytes)
@@ -109,7 +105,28 @@ func (store *Store) ListDashboardAttachments(ctx context.Context, noteID string)
 	if !stableIDPattern.MatchString(noteID) {
 		return nil, errors.New("note ID is invalid")
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT id, filename, content_type, size, sha256, created_at FROM note_attachments WHERE note_id=? ORDER BY created_at, filename`, noteID)
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, fmt.Errorf("begin note attachment list snapshot: %w", err)
+	}
+	defer tx.Rollback()
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM (SELECT 1 FROM note_attachments WHERE note_id=? LIMIT ?)`, noteID, maxNoteExportFiles+1).Scan(&count); err != nil {
+		return nil, fmt.Errorf("count note attachments: %w", err)
+	}
+	if count > maxNoteExportFiles {
+		return nil, fmt.Errorf("stored note attachment count exceeds %d", maxNoteExportFiles)
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT
+		CASE WHEN length(CAST(id AS BLOB)) <= 128 THEN id ELSE NULL END,
+		CASE WHEN length(CAST(filename AS BLOB)) <= 255 THEN filename ELSE NULL END,
+		CASE WHEN length(CAST(content_type AS BLOB)) <= 128 THEN content_type ELSE NULL END,
+		size, CASE WHEN length(CAST(sha256 AS BLOB)) <= 64 THEN sha256 ELSE NULL END,
+		CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE NULL END,
+		length(CAST(content AS BLOB)), length(CAST(id AS BLOB)), length(CAST(filename AS BLOB)), length(CAST(content_type AS BLOB)), length(CAST(sha256 AS BLOB)), length(CAST(created_at AS BLOB))
+		FROM note_attachments WHERE note_id=? ORDER BY CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE '' END,
+		CASE WHEN length(CAST(filename AS BLOB)) <= 255 THEN lower(filename) ELSE '' END,
+		CASE WHEN length(CAST(filename AS BLOB)) <= 255 THEN filename ELSE '' END LIMIT ?`, noteID, maxNoteExportFiles+1)
 	if err != nil {
 		return nil, fmt.Errorf("query note attachments: %w", err)
 	}
@@ -117,11 +134,24 @@ func (store *Store) ListDashboardAttachments(ctx context.Context, noteID string)
 	result := make([]DashboardAttachmentInfo, 0)
 	for rows.Next() {
 		var item DashboardAttachmentInfo
-		var created string
-		if err := rows.Scan(&item.ID, &item.Filename, &item.ContentType, &item.Size, &item.SHA256, &created); err != nil {
+		var id, filename, contentType, sha256Value, created sql.NullString
+		var contentLength, idLength, filenameLength, contentTypeLength, hashLength, createdLength int
+		if err := rows.Scan(&id, &filename, &contentType, &item.Size, &sha256Value, &created, &contentLength, &idLength, &filenameLength, &contentTypeLength, &hashLength, &createdLength); err != nil {
 			return nil, fmt.Errorf("read note attachment: %w", err)
 		}
-		item.CreatedAt, err = parseTime(created)
+		if len(result) >= maxNoteExportFiles || !id.Valid || !stableIDPattern.MatchString(id.String) || idLength > 128 || !filename.Valid || !contentType.Valid || !sha256Value.Valid || !created.Valid || !validDashboardAttachmentFilename(filename.String) || filenameLength > 255 || contentTypeLength < 1 || contentTypeLength > 128 || !validStoredAttachmentSHA256(sha256Value.String) || createdLength < 1 || createdLength > 64 || item.Size < 1 || item.Size > MaxDashboardAttachmentBytes || contentLength != item.Size || contentLength > MaxDashboardAttachmentBytes {
+			return nil, errors.New("stored note attachment metadata or count is invalid")
+		}
+		item.ID = id.String
+		// List results do not read the attachment bytes, so a stored digest could be
+		// an arbitrary 64-character credential. Get/export recompute it from content.
+		item.SHA256 = ""
+		item.Filename = filename.String
+		item.ContentType, err = normalizeStoredAttachmentContentType(item.Filename, contentType.String)
+		if err != nil {
+			return nil, err
+		}
+		item.CreatedAt, err = parseTime(created.String)
 		if err != nil {
 			return nil, fmt.Errorf("parse note attachment timestamp: %w", err)
 		}
@@ -129,6 +159,12 @@ func (store *Store) ListDashboardAttachments(ctx context.Context, noteID string)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate note attachments: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("close note attachment rows: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("finish note attachment list snapshot: %w", err)
 	}
 	return result, nil
 }
@@ -139,16 +175,126 @@ func (store *Store) GetDashboardAttachment(ctx context.Context, noteID, attachme
 	}
 	var result DashboardAttachment
 	var created string
-	err := store.db.QueryRowContext(ctx, `SELECT id, filename, content_type, size, sha256, created_at, content FROM note_attachments WHERE note_id=? AND id=?`, noteID, attachmentID).
-		Scan(&result.ID, &result.Filename, &result.ContentType, &result.Size, &result.SHA256, &created, &result.Content)
+	var contentLength, filenameLength, contentTypeLength, hashLength, createdLength int
+	var filename, contentType, hashValue, createdAt sql.NullString
+	err := store.db.QueryRowContext(ctx, `SELECT id,
+		CASE WHEN length(CAST(filename AS BLOB)) <= 255 THEN filename ELSE NULL END,
+		CASE WHEN length(CAST(content_type AS BLOB)) <= 128 THEN content_type ELSE NULL END,
+		size, CASE WHEN length(CAST(sha256 AS BLOB)) <= 64 THEN sha256 ELSE NULL END,
+		CASE WHEN length(CAST(created_at AS BLOB)) <= 64 THEN created_at ELSE NULL END, length(CAST(content AS BLOB)),
+		CASE WHEN length(CAST(content AS BLOB)) <= ? THEN content ELSE NULL END,
+		length(CAST(filename AS BLOB)), length(CAST(content_type AS BLOB)), length(CAST(sha256 AS BLOB)), length(CAST(created_at AS BLOB))
+		FROM note_attachments WHERE note_id=? AND id=?`, MaxDashboardAttachmentBytes, noteID, attachmentID).
+		Scan(&result.ID, &filename, &contentType, &result.Size, &hashValue, &createdAt, &contentLength, &result.Content, &filenameLength, &contentTypeLength, &hashLength, &createdLength)
 	if err != nil {
 		return DashboardAttachment{}, err
 	}
+	if !filename.Valid || !contentType.Valid || !hashValue.Valid || !createdAt.Valid || !validDashboardAttachmentFilename(filename.String) || filenameLength > 255 || contentTypeLength < 1 || contentTypeLength > 128 || !validStoredAttachmentSHA256(hashValue.String) || hashLength != 64 || createdLength < 1 || createdLength > 64 {
+		return DashboardAttachment{}, errors.New("stored note attachment metadata is invalid")
+	}
+	result.Filename = filename.String
+	result.SHA256 = hashValue.String
+	created = createdAt.String
+	result.ContentType, err = normalizeStoredAttachmentContentType(result.Filename, contentType.String)
+	if err != nil {
+		return DashboardAttachment{}, err
+	}
+	if result.Size < 1 || result.Size > MaxDashboardAttachmentBytes || contentLength < 1 || contentLength > MaxDashboardAttachmentBytes || contentLength != result.Size {
+		return DashboardAttachment{}, errors.New("stored note attachment size is invalid")
+	}
+	if len(result.Content) != contentLength {
+		return DashboardAttachment{}, errors.New("stored note attachment content changed while reading")
+	}
+	result.Content = redactStoredAttachmentContent(result.Filename, result.ContentType, result.Content)
+	if len(result.Content) > MaxDashboardAttachmentBytes {
+		return DashboardAttachment{}, fmt.Errorf("redacted attachment exceeds the %d byte limit", MaxDashboardAttachmentBytes)
+	}
+	result.Size = len(result.Content)
+	hash := sha256.Sum256(result.Content)
+	result.SHA256 = hex.EncodeToString(hash[:])
 	result.CreatedAt, err = parseTime(created)
 	if err != nil {
 		return DashboardAttachment{}, fmt.Errorf("parse note attachment timestamp: %w", err)
 	}
 	return result, nil
+}
+
+func validDashboardAttachmentFilename(filename string) bool {
+	if len(filename) == 0 || len(filename) > 255 || !utf8.ValidString(filename) || filepath.Base(filename) != filename || strings.ContainsAny(filename, "/\\") || filename == "." || filename == ".." {
+		return false
+	}
+	for _, char := range filename {
+		if unicode.IsControl(char) {
+			return false
+		}
+	}
+	return true
+}
+
+func normalizeStoredAttachmentContentType(filename, contentType string) (string, error) {
+	if strings.ContainsFunc(contentType, unicode.IsControl) {
+		return "", errors.New("stored note attachment content type is invalid")
+	}
+	mediaType, parameters, err := mime.ParseMediaType(contentType)
+	if err != nil || mediaType == "" {
+		return "", errors.New("stored note attachment content type is invalid")
+	}
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".txt", ".md", ".csv", ".json", ".yaml", ".yml", ".log":
+		if mediaType == "application/octet-stream" && len(parameters) == 0 {
+			return "text/plain; charset=utf-8", nil
+		}
+		if mediaType != "text/plain" || (len(parameters) != 0 && (len(parameters) != 1 || !strings.EqualFold(parameters["charset"], "utf-8"))) {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return "text/plain; charset=utf-8", nil
+	case ".png":
+		if mediaType != "image/png" || len(parameters) != 0 {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return mediaType, nil
+	case ".jpg", ".jpeg":
+		if mediaType != "image/jpeg" || len(parameters) != 0 {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return mediaType, nil
+	case ".gif":
+		if mediaType != "image/gif" || len(parameters) != 0 {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return mediaType, nil
+	case ".webp":
+		if mediaType != "image/webp" || len(parameters) != 0 {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return mediaType, nil
+	case ".pdf":
+		if mediaType != "application/pdf" || len(parameters) != 0 {
+			return "", errors.New("stored note attachment content type is invalid")
+		}
+		return mediaType, nil
+	default:
+		return "", errors.New("stored note attachment content type is invalid")
+	}
+}
+
+func validStoredAttachmentSHA256(value string) bool {
+	if len(value) != sha256.Size*2 {
+		return false
+	}
+	decoded, err := hex.DecodeString(value)
+	return err == nil && len(decoded) == sha256.Size
+}
+
+func redactStoredAttachmentContent(filename, contentType string, content []byte) []byte {
+	declaredType, _, _ := mime.ParseMediaType(contentType)
+	detectedType, _, _ := mime.ParseMediaType(http.DetectContentType(content))
+	extension := strings.ToLower(filepath.Ext(filename))
+	textExtension := extension == ".txt" || extension == ".md" || extension == ".csv" || extension == ".json" || extension == ".yaml" || extension == ".yml" || extension == ".log"
+	if textExtension || strings.HasPrefix(strings.ToLower(declaredType), "text/") || strings.HasPrefix(strings.ToLower(detectedType), "text/") {
+		return []byte(security.Redact(string(content)))
+	}
+	return content
 }
 
 func (store *Store) DeleteDashboardAttachment(ctx context.Context, noteID, attachmentID string) error {
@@ -175,6 +321,11 @@ func scanDashboardAttachmentInfo(row dashboardAttachmentScanner) (DashboardAttac
 	if err := row.Scan(&item.ID, &item.Filename, &item.ContentType, &item.Size, &item.SHA256, &created); err != nil {
 		return DashboardAttachmentInfo{}, err
 	}
+	contentType, err := normalizeStoredAttachmentContentType(item.Filename, item.ContentType)
+	if err != nil {
+		return DashboardAttachmentInfo{}, err
+	}
+	item.ContentType = contentType
 	parsed, err := parseTime(created)
 	if err != nil {
 		return DashboardAttachmentInfo{}, fmt.Errorf("parse note attachment timestamp: %w", err)

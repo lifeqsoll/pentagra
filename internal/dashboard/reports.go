@@ -41,6 +41,20 @@ func (server *Server) handleReportExport(response http.ResponseWriter, request *
 		writeError(response, http.StatusBadRequest, "Report format must be json or markdown")
 		return
 	}
+	variant := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("variant")))
+	language := strings.ToLower(strings.TrimSpace(request.URL.Query().Get("language")))
+	if format == "json" && (variant != "" || language != "") {
+		writeError(response, http.StatusBadRequest, "Report variant and language apply only to Markdown")
+		return
+	}
+	if variant != "" && variant != string(report.ReportVariantClient) && variant != string(report.ReportVariantTechnical) && variant != string(report.ReportVariantBoth) {
+		writeError(response, http.StatusBadRequest, "Report variant must be client, technical, or both")
+		return
+	}
+	if language != "" && language != string(report.ReportLanguageRussian) && language != string(report.ReportLanguageEnglish) && language != string(report.ReportLanguageAll) {
+		writeError(response, http.StatusBadRequest, "Report language must be ru, en, or all")
+		return
+	}
 	saved, err := server.store.GetScanReport(request.Context(), request.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(response, http.StatusNotFound, "Saved report was not found")
@@ -55,10 +69,24 @@ func (server *Server) handleReportExport(response http.ResponseWriter, request *
 	filename := "pentagra-report.json"
 	if format == "markdown" {
 		contentType = "text/markdown; charset=utf-8"
-		filename = "pentagra-report.md"
-		if err := report.WriteMarkdown(&output, saved); err != nil {
-			writeError(response, http.StatusInternalServerError, "Saved report could not be rendered")
-			return
+		if variant != "" || language != "" {
+			if variant == "" {
+				variant = string(report.ReportVariantBoth)
+			}
+			if language == "" {
+				language = string(report.ReportLanguageEnglish)
+			}
+			filename = fmt.Sprintf("pentagra-report-%s-%s.md", variant, language)
+			if err := report.WriteMarkdownWithOptions(&output, saved, report.MarkdownOptions{Variant: report.ReportVariant(variant), Language: report.ReportLanguage(language)}); err != nil {
+				writeError(response, http.StatusInternalServerError, "Saved report could not be rendered")
+				return
+			}
+		} else {
+			filename = "pentagra-report.md"
+			if err := report.WriteMarkdown(&output, saved); err != nil {
+				writeError(response, http.StatusInternalServerError, "Saved report could not be rendered")
+				return
+			}
 		}
 	} else if err := report.WriteJSON(&output, saved); err != nil {
 		writeError(response, http.StatusInternalServerError, "Saved report could not be encoded")

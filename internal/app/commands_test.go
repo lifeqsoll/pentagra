@@ -141,6 +141,191 @@ func TestRootCommandsAreRegistered(t *testing.T) {
 	}
 }
 
+func TestAuthProfileValidateUsesPrivateEnvironmentReferences(t *testing.T) {
+	os.Setenv("PENTA_TEST_USER_A_TOKEN", "fixture-secret-user-a")
+	os.Setenv("PENTA_TEST_USER_B_TOKEN", "fixture-secret-user-b")
+	t.Cleanup(func() {
+		os.Unsetenv("PENTA_TEST_USER_A_TOKEN")
+		os.Unsetenv("PENTA_TEST_USER_B_TOKEN")
+	})
+	path := filepath.Join(t.TempDir(), "auth-profile.yaml")
+	contents := `version: 1
+id: fixture-accounts
+origin: https://app.example.test
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_TEST_USER_A_TOKEN
+  - id: user_b
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_TEST_USER_B_TOKEN
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "auth-profile", "validate", "--file", path)
+	if err != nil {
+		t.Fatalf("validate auth profile: %v; output=%q", err, output)
+	}
+	if !strings.Contains(output, "VALID auth-profile: fixture-accounts") || !strings.Contains(output, "2 actors") {
+		t.Fatalf("auth profile validation summary is incomplete: %q", output)
+	}
+	for _, secret := range []string{"fixture-secret-user-a", "fixture-secret-user-b"} {
+		if strings.Contains(output, secret) {
+			t.Fatalf("auth profile output exposed a secret: %q", output)
+		}
+	}
+}
+
+func TestAuthProfileValidateSupportsCookieAndSameOriginFormReferences(t *testing.T) {
+	t.Setenv("PENTA_TEST_USER_COOKIE", "fixture-cookie-value")
+	t.Setenv("PENTA_TEST_FORM_USER", "fixture-user")
+	t.Setenv("PENTA_TEST_FORM_PASSWORD", "fixture-password-value")
+	path := filepath.Join(t.TempDir(), "auth-profile.yaml")
+	contents := `version: 1
+id: cookie-and-form-fixture
+origin: https://app.example.test
+actors:
+  - id: cookie_user
+    role: user
+    auth:
+      type: cookie-env
+      cookie_env: PENTA_TEST_USER_COOKIE
+  - id: form_admin
+    role: admin
+    auth:
+      type: form-env
+      login_url: https://app.example.test/login
+      username_field: email
+      password_field: password
+      username_env: PENTA_TEST_FORM_USER
+      password_env: PENTA_TEST_FORM_PASSWORD
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "auth-profile", "validate", "--file", path)
+	if err != nil || !strings.Contains(output, "2 actors; 3 secret references") {
+		t.Fatalf("cookie/form auth profile validation failed, output=%q err=%v", output, err)
+	}
+	for _, secret := range []string{"fixture-cookie-value", "fixture-user", "fixture-password-value"} {
+		if strings.Contains(output, secret) {
+			t.Fatalf("auth profile output exposed a credential: %q", output)
+		}
+	}
+}
+
+func TestAuthProfileValidateRejectsInsecureFileAndEmbeddedSecrets(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "auth-profile.yaml")
+	contents := `version: 1
+id: fixture-accounts
+origin: https://app.example.test
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_TEST_USER_A_TOKEN
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []
+`
+	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runCommand(t, "auth-profile", "validate", "--file", path); err == nil || !strings.Contains(err.Error(), "private") {
+		t.Fatalf("insecure auth profile permissions were accepted, output=%q err=%v", output, err)
+	}
+	if err := os.Chmod(path, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	embedded := strings.Replace(contents, "token_env: PENTA_TEST_USER_A_TOKEN", "token: fixture-secret-value", 1)
+	if err := os.WriteFile(path, []byte(embedded), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runCommand(t, "auth-profile", "validate", "--file", path); err == nil || strings.Contains(err.Error(), "fixture-secret-value") || strings.Contains(output, "fixture-secret-value") {
+		t.Fatalf("embedded secret was accepted or echoed, output=%q err=%v", output, err)
+	}
+}
+
+func TestAuthProfileValidateRejectsSymlinkAndCrossOriginLogin(t *testing.T) {
+	directory := t.TempDir()
+	privatePath := filepath.Join(directory, "private-auth-profile.yaml")
+	contents := `version: 1
+id: fixture-accounts
+origin: https://app.example.test
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_TEST_USER_A_TOKEN
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []
+`
+	if err := os.WriteFile(privatePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	symlinkPath := filepath.Join(directory, "auth-profile-link.yaml")
+	if err := os.Symlink(privatePath, symlinkPath); err != nil {
+		t.Skipf("symlink unavailable in test environment: %v", err)
+	}
+	if output, err := runCommand(t, "auth-profile", "validate", "--file", symlinkPath); err == nil {
+		t.Fatalf("auth-profile validator followed a symlink, output=%q", output)
+	}
+
+	formProfile := strings.Replace(contents, "type: bearer-env\n      token_env: PENTA_TEST_USER_A_TOKEN", "type: form-env\n      login_url: https://auth.example.test/session\n      username_field: email\n      password_field: password\n      username_env: PENTA_TEST_USER_A_NAME\n      password_env: PENTA_TEST_USER_A_PASSWORD", 1)
+	formProfile = strings.Replace(formProfile, "id: fixture-accounts", "id: fixture-form-account", 1)
+	if err := os.WriteFile(privatePath, []byte(formProfile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if output, err := runCommand(t, "auth-profile", "validate", "--file", privatePath); err == nil || !strings.Contains(err.Error(), "origin") {
+		t.Fatalf("auth-profile accepted cross-origin form login, output=%q err=%v", output, err)
+	}
+}
+
+func TestAuthProfileValidationDoesNotEchoMissingSecretReferenceText(t *testing.T) {
+	const reference = "FIXTURE_SECRET_VALUE"
+	os.Unsetenv(reference)
+	path := filepath.Join(t.TempDir(), "auth-profile.yaml")
+	contents := `version: 1
+id: missing-reference-fixture
+origin: https://app.example.test
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: FIXTURE_SECRET_VALUE
+discovery:
+  routes: auto
+  owned_objects: auto
+optional_seeds: []
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "auth-profile", "validate", "--file", path)
+	if err == nil || strings.Contains(err.Error(), reference) || strings.Contains(output, reference) {
+		t.Fatalf("missing credential reference was echoed, output=%q err=%v", output, err)
+	}
+}
+
 func TestProfilesCommandListsRegistry(t *testing.T) {
 	output, err := runCommand(t, "profiles", "list")
 	if err != nil {
@@ -419,6 +604,36 @@ policy:
 	}
 }
 
+func TestScopeCheckRequiresScopePermissionAndPerRunPOSTConfirmation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "post-scope.yaml")
+	contents := `engagement:
+  name: local API fixture
+  authorized: true
+targets:
+  domains: [api.example.test]
+policy:
+  active_scanning: true
+  allow_post: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [443]
+  allowed_methods: [POST]
+  allowed_categories: [web]
+`
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	checkArgs := []string{"scope", "check", "--file", path, "--host", "api.example.test", "--port", "443", "--action", "active", "--category", "web", "--method", "POST"}
+	if output, err := runCommand(t, checkArgs...); err == nil || !strings.Contains(err.Error(), "confirmation") {
+		t.Fatalf("scope permission alone authorized POST, output=%q err=%v", output, err)
+	}
+	output, err := runCommand(t, append(checkArgs, "--allow-post")...)
+	if err != nil || !strings.Contains(output, "AUTHORIZED") {
+		t.Fatalf("explicit per-run POST confirmation was not accepted, output=%q err=%v", output, err)
+	}
+}
+
 func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	if output, err := runCommand(t, "report"); err == nil || !strings.Contains(err.Error(), "--input") {
 		t.Fatalf("report without input should explain --input, output=%q err=%v", output, err)
@@ -475,6 +690,23 @@ func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	for _, expected := range []string{"Report schema: " + report.ReportSchemaVersion, "Overall check coverage: **unknown**", "penta: unknown", "absence of findings does not establish that no issues exist"} {
 		if !strings.Contains(markdown, expected) {
 			t.Errorf("legacy Markdown export omitted %q: %s", expected, markdown)
+		}
+	}
+}
+
+func TestReportCommandSupportsLocalizedClientVariant(t *testing.T) {
+	input := filepath.Join(t.TempDir(), "report.json")
+	contents := `{"id":"scan-localized","title":"Synthetic client report","generated_at":"2026-11-30T10:00:00Z","scope":{"targets":["app.example.test"]}}`
+	if err := os.WriteFile(input, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "report", "--input", input, "--format", "markdown", "--variant", "client", "--language", "ru")
+	if err != nil {
+		t.Fatalf("localized report export: %v; output=%q", err, output)
+	}
+	for _, expected := range []string{"# Клиентский отчёт", "Название: Synthetic client report", "## Резюме", "## Покрытие", "неизвестно"} {
+		if !strings.Contains(output, expected) {
+			t.Errorf("localized CLI report omitted %q: %s", expected, output)
 		}
 	}
 }
@@ -583,6 +815,15 @@ func TestScanRequiresScopeAndAcknowledgmentBeforeCollection(t *testing.T) {
 	}
 }
 
+func TestScanAndResumeExposePerRunPOSTConfirmation(t *testing.T) {
+	if output, err := runCommand(t, "scan", "--profile", "web-application", "--target", "app.example.test", "--allow-post"); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("scan did not recognize POST consent before rejecting missing scope, output=%q err=%v", output, err)
+	}
+	if output, err := runCommand(t, "resume", "fixture-scan", "--allow-post"); err == nil || !strings.Contains(err.Error(), "--scope") {
+		t.Fatalf("resume did not require current scope after recognizing fresh POST consent, output=%q err=%v", output, err)
+	}
+}
+
 func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
@@ -604,6 +845,93 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); !os.IsNotExist(err) {
 		t.Fatalf("dry-run must not create a database, stat error=%v", err)
+	}
+}
+
+func TestOrchestratedScanDryRunRecordsCurrentPOSTConsent(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(root, "post-scope.yaml")
+	contents := `engagement:
+  name: local API fixture
+  authorized: true
+targets:
+  domains: [app.example.test]
+policy:
+  active_scanning: true
+  allow_post: true
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [443]
+  allowed_methods: [HEAD, POST]
+  allowed_categories: [http]
+`
+	if err := os.WriteFile(scopePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := newScanCommandWithDependencies(scanDependencies{})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "web-application", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--allow-post", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("dry-run with explicit POST confirmation: %v; output=%s", err, output.String())
+	}
+	var plan map[string]any
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatalf("decode dry-run plan: %v; output=%s", err, output.String())
+	}
+	if allowed, ok := plan["post_consent_granted"].(bool); !ok || !allowed {
+		t.Fatalf("dry-run did not record per-run POST confirmation: %s", output.String())
+	}
+}
+
+func TestScanDryRunCanSelectRouteDiscoveryWithoutNetworkOrStorage(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(root, "route-discovery-scope.yaml")
+	contents := `engagement:
+  name: local route discovery fixture
+  authorized: true
+targets:
+  domains: [app.example.test]
+policy:
+  passive: true
+  active_scanning: true
+  max_rate: 2
+  max_concurrency: 1
+  max_hosts: 1
+  allowed_ports: [443]
+  allowed_methods: [DNS_QUERY, TLS_HANDSHAKE, HEAD, NUCLEI_HTTP_SAFE, GET]
+  allowed_categories: [dns, tls, http, vulnerability]
+`
+	if err := os.WriteFile(scopePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := newScanCommandWithDependencies(scanDependencies{})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "rest-api", "--target", "https://app.example.test", "--modules", "web-route-discovery", "--ports", "443", "--scope", scopePath, "--ack-authorized", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("route discovery dry-run: %v; output=%s", err, output.String())
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
+		t.Fatalf("decode route discovery plan: %v; output=%s", err, output.String())
+	}
+	found := false
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "web-route-discovery" {
+			found = task.Method == "GET" && task.Category == "http" && task.Port == 443 && task.InitialStatus == ""
+		}
+	}
+	if !found {
+		t.Fatalf("dry-run did not produce an authorized route-discovery GET: %#v", plan.Tasks)
+	}
+	if _, err := os.Stat(filepath.Join(root, ".local", "share", "penta", "penta.db")); !os.IsNotExist(err) {
+		t.Fatalf("dry-run created scan storage, stat error=%v", err)
 	}
 }
 

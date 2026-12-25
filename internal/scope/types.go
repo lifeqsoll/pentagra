@@ -32,6 +32,8 @@ type Policy struct {
 	Passive            bool         `yaml:"passive"`
 	ActiveScanning     bool         `yaml:"active_scanning"`
 	AuthenticatedAudit bool         `yaml:"authenticated_audit"`
+	SubdomainDiscovery bool         `yaml:"subdomain_discovery"`
+	AllowPost          bool         `yaml:"allow_post"`
 	Exploitation       bool         `yaml:"exploitation"`
 	DoS                bool         `yaml:"dos"`
 	CredentialAttacks  bool         `yaml:"credential_attacks"`
@@ -64,6 +66,7 @@ type Request struct {
 	Action         Action
 	Category       string
 	Method         string
+	ConfirmPost    bool
 	Rate           int
 	Concurrency    int
 	HostsRequested int

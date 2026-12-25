@@ -43,6 +43,52 @@ policy:
 	}
 }
 
+func TestParseScopeReadsExplicitSubdomainAndPOSTPermissions(t *testing.T) {
+	input := `engagement:
+  name: authorized web engagement
+  authorized: true
+targets:
+  domains: [example.org, '*.example.org']
+policy:
+  passive: true
+  active_scanning: true
+  subdomain_discovery: true
+  allow_post: true
+  max_rate: 2
+  max_concurrency: 1
+  max_hosts: 10
+  allowed_ports: [443]
+  allowed_methods: [GET, HEAD, POST]
+  allowed_categories: [dns, web]
+`
+	parsed, err := Parse(strings.NewReader(input))
+	if err != nil {
+		t.Fatalf("Parse() rejected valid explicit permissions: %v", err)
+	}
+	if !parsed.Policy.SubdomainDiscovery || !parsed.Policy.AllowPost {
+		t.Fatalf("parsed permissions = subdomain:%t POST:%t, want both explicit grants", parsed.Policy.SubdomainDiscovery, parsed.Policy.AllowPost)
+	}
+}
+
+func TestParseScopeLeavesNewRiskPermissionsDisabledByDefault(t *testing.T) {
+	parsed, err := Parse(strings.NewReader(`engagement:
+  name: conservative engagement
+  authorized: true
+targets:
+  domains: [example.org]
+policy:
+  max_rate: 1
+  max_concurrency: 1
+  max_hosts: 1
+`))
+	if err != nil {
+		t.Fatalf("Parse() with omitted optional permissions: %v", err)
+	}
+	if parsed.Policy.SubdomainDiscovery || parsed.Policy.AllowPost {
+		t.Fatalf("omitted permissions defaulted on: subdomain:%t POST:%t", parsed.Policy.SubdomainDiscovery, parsed.Policy.AllowPost)
+	}
+}
+
 func TestParseRejectsUnknownFields(t *testing.T) {
 	input := `engagement:
   name: lab

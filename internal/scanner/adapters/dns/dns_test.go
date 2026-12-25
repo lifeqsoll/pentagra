@@ -122,6 +122,24 @@ func TestDNSAdaptersDenyOutOfScopeTargetBeforeToolResolution(t *testing.T) {
 	}
 }
 
+func TestSubfinderRequiresSubdomainPolicyBeforeToolResolution(t *testing.T) {
+	resolver := &countingToolStatusResolver{}
+	runner := &scanner.ProcessRunner{Tools: resolver, Workspace: t.TempDir()}
+	authorized := dnsScope()
+	authorized.Policy.SubdomainDiscovery = false
+	task := scanner.Task{
+		ModuleID: "passive-subdomain-discovery", Target: target.Target{Kind: target.KindDomain, Host: "example.org"},
+		Action: scope.ActionPassive, Category: "dns", Method: "SUBDOMAIN_DISCOVERY",
+		Rate: 5, Concurrency: 1, HostsRequested: 1, MaxDiscoveredHosts: 7, AuthorizedScope: authorized,
+	}
+
+	result := (SubfinderAdapter{Runner: runner}).Run(context.Background(), task)
+
+	if result.Status != report.ExecutionDeniedScope || resolver.calls != 0 {
+		t.Fatalf("subfinder ran without subdomain discovery permission: status=%s calls=%d reason=%q", result.Status, resolver.calls, result.Reason)
+	}
+}
+
 type countingToolStatusResolver struct{ calls int }
 
 func (resolver *countingToolStatusResolver) StatusForIDs(_ context.Context, ids []string) ([]tools.ToolStatus, error) {
@@ -220,6 +238,6 @@ func dnsScope() scope.Scope {
 	return scope.Scope{
 		Engagement: scope.Engagement{Name: "DNS fixture", Authorized: true},
 		Targets:    scope.Targets{Domains: []string{"example.org", "*.example.org"}},
-		Policy:     scope.Policy{Passive: true, ActiveScanning: true, MaxRate: 5, MaxConcurrency: 2, MaxHosts: 8, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE", "NUCLEI_HTTP_SAFE"}, AllowedCategories: []string{"dns", "http", "tls", "vulnerability"}},
+		Policy:     scope.Policy{Passive: true, ActiveScanning: true, SubdomainDiscovery: true, MaxRate: 5, MaxConcurrency: 2, MaxHosts: 8, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "TLS_HANDSHAKE", "NUCLEI_HTTP_SAFE"}, AllowedCategories: []string{"dns", "http", "tls", "vulnerability"}},
 	}
 }

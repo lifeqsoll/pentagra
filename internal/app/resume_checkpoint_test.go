@@ -100,6 +100,18 @@ func TestCheckpointConfigurationCompatibilityUsesSavedReportForLegacyPlan(t *tes
 	}
 }
 
+func TestCheckpointConfigurationIgnoresPerRunPOSTConsentChange(t *testing.T) {
+	base := scanner.Plan{
+		ProfileID: "web-application", ScopeReference: "sha256:scope",
+		Tasks: []scanner.Task{{ID: "task-1", ModuleID: "http-analysis", ModuleVersion: "1.0.0"}},
+	}
+	confirmed := base
+	confirmed.PostConsentGranted = true
+	if scanConfigurationDigest(base) != scanConfigurationDigest(confirmed) {
+		t.Fatal("changing per-run POST consent invalidated unrelated completed task checkpoints")
+	}
+}
+
 func TestCheckpointSchemaCompatibilityRequiresCurrentSchemaEvidence(t *testing.T) {
 	current := report.Report{ToolVersions: map[string]string{"report_schema": report.ReportSchemaVersion}}
 	previous := report.Report{ToolVersions: map[string]string{"report_schema": "1"}}

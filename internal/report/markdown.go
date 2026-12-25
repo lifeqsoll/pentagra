@@ -765,3 +765,712 @@ func escapeMarkdownStrings(values []string) []string {
 	}
 	return result
 }
+
+// ReportVariant selects the detail level of a localized Markdown report.
+type ReportVariant string
+
+const (
+	ReportVariantClient    ReportVariant = "client"
+	ReportVariantTechnical ReportVariant = "technical"
+	ReportVariantBoth      ReportVariant = "both"
+)
+
+// ReportLanguage selects the labels and static copy used in Markdown output.
+type ReportLanguage string
+
+const (
+	ReportLanguageRussian ReportLanguage = "ru"
+	ReportLanguageEnglish ReportLanguage = "en"
+	ReportLanguageAll     ReportLanguage = "all"
+)
+
+type MarkdownOptions struct {
+	Variant  ReportVariant
+	Language ReportLanguage
+}
+
+// WriteMarkdownWithOptions renders client, technical, or combined Markdown
+// variants from the canonical report model. WriteMarkdown remains unchanged
+// for callers that rely on its historical English layout.
+func WriteMarkdownWithOptions(w io.Writer, input Report, options MarkdownOptions) error {
+	if w == nil {
+		return fmt.Errorf("Markdown report writer must not be nil")
+	}
+	if options.Variant == "" {
+		options.Variant = ReportVariantBoth
+	}
+	if options.Language == "" {
+		options.Language = ReportLanguageEnglish
+	}
+	if options.Variant != ReportVariantClient && options.Variant != ReportVariantTechnical && options.Variant != ReportVariantBoth {
+		return fmt.Errorf("unsupported report variant %q; use client, technical, or both", options.Variant)
+	}
+	if options.Language != ReportLanguageEnglish && options.Language != ReportLanguageRussian && options.Language != ReportLanguageAll {
+		return fmt.Errorf("unsupported report language %q; use ru, en, or all", options.Language)
+	}
+	if err := input.validate(); err != nil {
+		return fmt.Errorf("invalid report: %w", err)
+	}
+	safe := CanonicalizeReport(input)
+	if err := safe.validate(); err != nil {
+		return fmt.Errorf("invalid report: %w", err)
+	}
+	languages := []ReportLanguage{options.Language}
+	if options.Language == ReportLanguageAll {
+		languages = []ReportLanguage{ReportLanguageEnglish, ReportLanguageRussian}
+	}
+	var output strings.Builder
+	for index, language := range languages {
+		if index > 0 {
+			output.WriteString("\n---\n\n")
+		}
+		writeLocalizedReport(&output, safe, options.Variant, language)
+	}
+	if _, err := io.WriteString(w, output.String()); err != nil {
+		return fmt.Errorf("write localized Markdown report: %w", err)
+	}
+	return nil
+}
+
+type markdownDictionary map[string]string
+
+func labelsFor(language ReportLanguage) markdownDictionary {
+	if language == ReportLanguageRussian {
+		return markdownDictionary{
+			"client_report": "Клиентский отчёт", "technical_report": "Технический отчёт", "both_report": "Клиентский и технический отчёт",
+			"generated": "Создано", "report_id": "ID отчёта", "executive_summary": "Резюме", "scope": "Объём и разрешение",
+			"targets": "Цель", "authorization": "Разрешение", "included": "Включена в согласованный объём", "exclusions": "Исключения",
+			"exclusion": "Исключение", "reason": "Причина", "restrictions": "Ограничение", "value": "Значение",
+			"methodology": "Методология", "timeline": "Хронология", "time_utc": "Время (UTC)", "event": "Событие",
+			"outcome": "Результат", "details": "Подробности", "coverage": "Покрытие", "coverage_state": "Состояние",
+			"total": "Всего", "required": "Обязательных", "completed_required": "Завершено обязательных", "failed": "Ошибок",
+			"timed_out": "По тайм-ауту", "cancelled": "Отменено", "skipped": "Пропущено", "unsupported": "Не поддерживается",
+			"pending": "Ожидает", "evidence_count": "Свидетельств", "partial_notice": "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
+			"unknown_notice": "Покрытие проверок неизвестно; отсутствие находок не доказывает отсутствие проблем.", "none_notice": "Обязательные проверки не завершены; отсутствие находок не доказывает отсутствие проблем.",
+			"full_notice": "Полное покрытие относится только к проверкам, указанным в этом отчёте, и не доказывает безопасность всей системы.",
+			"findings":    "Находки и рекомендации", "finding_id": "ID находки", "title": "Название", "severity": "Критичность",
+			"classification": "Классификация", "asset": "Затронутый ресурс", "evidence_ids": "ID свидетельств", "lifecycle": "Статус",
+			"description": "Описание", "impact": "Влияние", "remediation": "Исправление", "no_findings": "Находки не зарегистрированы.",
+			"recommendations": "Рекомендации", "limitations": "Ограничения", "conclusion": "Вывод", "absence_notice": "Отсутствие находок не доказывает безопасность проверенной среды.",
+			"technical_details": "Технические детали", "modules": "Выполнение модулей", "module": "Модуль", "tool": "Инструмент",
+			"status": "Статус", "version": "Версия", "module_reason": "Причина", "check_outcomes": "Выполнение проверок",
+			"check_id": "ID проверки", "check": "Проверка", "evidence": "Свидетельства", "check_reason": "Причина ошибки / пропуска",
+			"start": "Начало (UTC)", "finish": "Завершение (UTC)",
+			"no_modules": "Статусы выполнения модулей не сохранены.", "no_checks": "План отдельных проверок неизвестен.",
+			"detailed_findings": "Подробные находки", "confidence": "Уверенность", "verification": "Проверка результата",
+			"reproduction": "Воспроизведение", "rationale": "Обоснование", "evidence_references": "Технические свидетельства",
+			"source": "Источник", "type": "Тип", "safe_summary": "Безопасное описание", "route_parameter_method_probe": "Маршрут / параметр / метод / проба",
+			"tools": "Версии инструментов", "availability": "Доступность", "use": "Использование", "not_recorded": "Не записано",
+			"sensitive_evidence": "Сводка обнаруженных секретов", "experiment": "Эксперимент", "url": "URL", "field": "Поле",
+			"category": "Категория", "fingerprint": "SHA-256 отпечаток", "urgent_recommendation": "Срочная рекомендация",
+			"no_sensitive": "Сводки чувствительных данных не зарегистрированы.", "reproducibility": "Воспроизводимость", "engagement": "Проверка",
+			"execution_status": "Состояние выполнения", "unknown": "неизвестно", "yes": "да", "no": "нет", "completed": "завершено", "failed_status": "ошибка",
+			"available": "доступен", "unavailable": "недоступен", "used": "использовался", "not_used": "не использовался",
+			"full": "полное", "partial": "частичное", "none": "нет", "failed_exit": "ошибка завершения", "failed_parse": "ошибка разбора",
+			"failed_output_limit": "превышен лимит вывода", "cancelled_status": "отменено", "blocked_dependency": "заблокировано зависимостью",
+			"pending_status": "ожидает", "running": "выполняется", "skipped_status": "пропущено", "timed_out_status": "тайм-аут", "unsupported_status": "не поддерживается",
+			"confirmed_finding": "подтверждённая находка", "unverified_potential_issue": "неподтверждённая потенциальная проблема", "informational_observation": "информационное наблюдение",
+			"false_positive": "ложное срабатывание", "not_applicable": "не применимо", "insufficient_evidence": "недостаточно свидетельств",
+			"self-reported": "заявлено источником", "inferred": "выведено", "corroborated": "подтверждено несколькими источниками", "verified": "проверено",
+			"unverified": "не проверено", "conflicted": "противоречивые свидетельства",
+			"critical": "критическая", "high": "высокая", "medium": "средняя", "low": "низкая", "informational": "информационная", "info": "информация",
+			"new_status": "новая", "existing_status": "ранее найденная", "under_review_status": "на проверке", "resolved_status": "исправлена", "reopened_status": "повторно обнаружена", "not_observed_status": "не наблюдается",
+		}
+	}
+	return markdownDictionary{
+		"client_report": "Client Report", "technical_report": "Technical Report", "both_report": "Client and Technical Report",
+		"generated": "Generated", "report_id": "Report ID", "executive_summary": "Executive Summary", "scope": "Scope and Authorization",
+		"targets": "Target", "authorization": "Authorization", "included": "Included in authorized scope", "exclusions": "Exclusions",
+		"exclusion": "Exclusion", "reason": "Reason", "restrictions": "Restriction", "value": "Value", "methodology": "Methodology",
+		"timeline": "Timeline", "time_utc": "Time (UTC)", "event": "Event", "outcome": "Outcome", "details": "Details",
+		"coverage": "Coverage", "coverage_state": "State", "total": "Total", "required": "Required", "completed_required": "Required complete",
+		"failed": "Failed", "timed_out": "Timed out", "cancelled": "Cancelled", "skipped": "Skipped", "unsupported": "Not supported",
+		"pending": "Pending", "evidence_count": "Evidence records", "failed_status": "failed", "available": "available", "unavailable": "unavailable", "used": "used", "not_used": "not used", "partial_notice": "Coverage is partial; absence of findings does not establish that no issues exist.",
+		"unknown_notice": "Per-check coverage is unknown; absence of findings does not establish that no issues exist.",
+		"none_notice":    "No required checks completed; absence of findings does not establish that no issues exist.",
+		"full_notice":    "Full coverage applies only to checks declared in this report and does not establish system-wide security.",
+		"findings":       "Findings and Recommendations", "finding_id": "Finding ID", "title": "Title", "severity": "Severity",
+		"classification": "Classification", "asset": "Affected asset", "evidence_ids": "Evidence IDs", "lifecycle": "Status",
+		"description": "Description", "impact": "Impact", "remediation": "Remediation", "no_findings": "No findings recorded.",
+		"recommendations": "Recommendations", "limitations": "Limitations", "conclusion": "Conclusion", "absence_notice": "Absence of findings does not prove that the assessed environment is secure.",
+		"technical_details": "Technical Evidence", "modules": "Module Executions", "module": "Module", "tool": "Tool",
+		"status": "Status", "version": "Version", "module_reason": "Reason", "check_outcomes": "Check Outcomes",
+		"check_id": "Check ID", "check": "Check", "evidence": "Evidence IDs", "check_reason": "Reason",
+		"start": "Started (UTC)", "finish": "Finished (UTC)",
+		"no_modules": "No module execution statuses recorded.", "no_checks": "The individual check plan is unknown.",
+		"detailed_findings": "Detailed Findings", "confidence": "Confidence", "verification": "Verification status",
+		"reproduction": "Reproduction", "rationale": "Rationale", "evidence_references": "Evidence References",
+		"source": "Source", "type": "Type", "safe_summary": "Sanitized summary", "route_parameter_method_probe": "Route / parameter / method / probe",
+		"tools": "Tool Versions", "availability": "Availability", "use": "Use", "not_recorded": "Not recorded",
+		"sensitive_evidence": "Sensitive Evidence Summary", "experiment": "Experiment", "url": "URL", "field": "Field",
+		"category": "Category", "fingerprint": "SHA-256 fingerprint", "urgent_recommendation": "Urgent recommendation",
+		"no_sensitive": "No sensitive evidence summaries recorded.", "reproducibility": "Reproducibility", "engagement": "Engagement",
+		"execution_status": "Execution status", "unknown": "unknown", "yes": "yes", "no": "no", "completed": "completed",
+		"full": "full", "partial": "partial", "none": "none", "failed_exit": "failed exit", "failed_parse": "failed parse",
+		"failed_output_limit": "failed output limit", "cancelled_status": "cancelled", "blocked_dependency": "blocked dependency",
+		"pending_status": "pending", "running": "running", "skipped_status": "skipped", "timed_out_status": "timed out", "unsupported_status": "not supported",
+		"confirmed_finding": "confirmed finding", "unverified_potential_issue": "unverified potential issue", "informational_observation": "informational observation",
+		"false_positive": "false positive", "not_applicable": "not applicable", "insufficient_evidence": "insufficient evidence",
+		"self-reported": "self-reported", "inferred": "inferred", "corroborated": "corroborated", "verified": "verified", "unverified": "unverified", "conflicted": "conflicted",
+		"critical": "critical", "high": "high", "medium": "medium", "low": "low", "informational": "informational", "info": "info",
+		"new_status": "new", "existing_status": "existing", "under_review_status": "under review", "resolved_status": "resolved", "reopened_status": "reopened", "not_observed_status": "not observed",
+	}
+}
+
+func writeLocalizedReport(out *strings.Builder, report Report, variant ReportVariant, language ReportLanguage) {
+	text := labelsFor(language)
+	title := text["both_report"]
+	if variant == ReportVariantClient {
+		title = text["client_report"]
+	} else if variant == ReportVariantTechnical {
+		title = text["technical_report"]
+	}
+	fmt.Fprintf(out, "# %s\n\n", title)
+	fmt.Fprintf(out, "%s: %s\n\n", text["generated"], escapeMarkdown(report.GeneratedAt.UTC().Format(time.RFC3339)))
+	if report.ID != "" {
+		fmt.Fprintf(out, "%s: %s\n\n", text["report_id"], escapeMarkdown(report.ID))
+	}
+	if report.Title != "" {
+		fmt.Fprintf(out, "%s: %s\n\n", text["title"], escapeMarkdown(report.Title))
+	}
+	if variant == ReportVariantClient || variant == ReportVariantBoth {
+		writeClientReport(out, report, text, language)
+	}
+	if variant == ReportVariantTechnical || variant == ReportVariantBoth {
+		writeTechnicalReport(out, report, text, language)
+	}
+}
+
+func localizedSection(out *strings.Builder, title string) {
+	fmt.Fprintf(out, "## %s\n\n", title)
+}
+
+func writeClientReport(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	localizedSection(out, text["executive_summary"])
+	writeTextOrEmpty(out, report.Summary, text["not_recorded"])
+	localizedSection(out, text["scope"])
+	writeLocalizedScope(out, report.Scope, text, language)
+	localizedSection(out, text["methodology"])
+	writeListOrEmpty(out, report.Methodology, text["not_recorded"])
+	localizedSection(out, text["timeline"])
+	writeLocalizedTimeline(out, report, text, language)
+	localizedSection(out, text["coverage"])
+	writeLocalizedCoverageSummary(out, report, text, language)
+	localizedSection(out, text["findings"])
+	writeLocalizedFindings(out, report.Findings, text, language, false)
+	writeSensitiveSummary(out, report.SensitiveEvidence, text, language, false)
+	localizedSection(out, text["recommendations"])
+	writeListOrEmpty(out, report.Recommendations, text["not_recorded"])
+	localizedSection(out, text["limitations"])
+	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
+	localizedSection(out, text["conclusion"])
+	fmt.Fprintf(out, "%s: **%s**.\n\n%s\n\n", text["execution_status"], escapeMarkdown(localizedStatus(string(report.ExecutionStatus), text)), text["absence_notice"])
+}
+
+func writeTechnicalReport(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	localizedSection(out, text["scope"])
+	writeLocalizedScope(out, report.Scope, text, language)
+	localizedSection(out, text["modules"])
+	writeLocalizedModules(out, report, text, language)
+	localizedSection(out, text["coverage"])
+	writeLocalizedCoverageSummary(out, report, text, language)
+	localizedSection(out, text["check_outcomes"])
+	writeLocalizedCheckOutcomes(out, report.ModuleExecutions, text, language)
+	localizedSection(out, text["detailed_findings"])
+	writeLocalizedFindings(out, report.Findings, text, language, true)
+	localizedSection(out, text["technical_details"])
+	writeLocalizedEvidence(out, report.Evidence, text)
+	writeSensitiveSummary(out, report.SensitiveEvidence, text, language, true)
+	localizedSection(out, text["tools"])
+	writeLocalizedTools(out, report.ToolVersions, report.Tools, text, language)
+	localizedSection(out, text["timeline"])
+	writeLocalizedTimeline(out, report, text, language)
+	localizedSection(out, text["limitations"])
+	writeLocalizedListOrEmpty(out, report.Limitations, text["not_recorded"], language)
+	localizedSection(out, text["reproducibility"])
+	writeLocalizedReproducibility(out, report, text, language)
+}
+
+func writeLocalizedScope(out *strings.Builder, scope AuditScope, text markdownDictionary, language ReportLanguage) {
+	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil {
+		fmt.Fprintf(out, "%s.\n\n", text["not_recorded"])
+		return
+	}
+	if len(scope.Targets) > 0 {
+		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["targets"], text["authorization"])
+		for _, target := range scope.Targets {
+			fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(target), text["included"])
+		}
+		out.WriteString("\n")
+	}
+	if len(scope.Exclusions) > 0 {
+		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["exclusion"], text["reason"])
+		for _, exclusion := range scope.Exclusions {
+			fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(exclusion), localizedValue("excluded", language))
+		}
+		out.WriteString("\n")
+	}
+	if restrictions := scope.Restrictions; restrictions != nil {
+		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["restrictions"], text["value"])
+		rows := [][2]string{
+			{localizedValue("passive discovery", language), localizedBool(restrictions.Passive, text)},
+			{localizedValue("active scanning", language), localizedBool(restrictions.ActiveScanning, text)},
+			{localizedValue("authenticated audit", language), localizedBool(restrictions.AuthenticatedAudit, text)},
+			{localizedValue("subdomain discovery", language), localizedBool(restrictions.SubdomainDiscovery, text)},
+			{localizedValue("POST authorization", language), localizedBool(restrictions.AllowPost, text)},
+			{localizedValue("POST operator consent", language), localizedBool(restrictions.PostConsent, text)},
+			{localizedValue("exploitation", language), localizedBool(restrictions.Exploitation, text)},
+			{localizedValue("DoS", language), localizedBool(restrictions.DoS, text)},
+			{localizedValue("credential attacks", language), localizedBool(restrictions.CredentialAttacks, text)},
+			{localizedValue("maximum rate", language), fmt.Sprintf("%d requests/s", restrictions.MaxRate)},
+			{localizedValue("maximum concurrency", language), fmt.Sprint(restrictions.MaxConcurrency)},
+			{localizedValue("maximum hosts", language), fmt.Sprint(restrictions.MaxHosts)},
+		}
+		for _, row := range rows {
+			fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(row[0]), escapeMarkdown(row[1]))
+		}
+		if len(restrictions.AllowedPorts) > 0 {
+			ports := make([]string, len(restrictions.AllowedPorts))
+			for index, port := range restrictions.AllowedPorts {
+				ports[index] = fmt.Sprint(port)
+			}
+			fmt.Fprintf(out, "| %s | %s |\n", localizedValue("allowed ports", language), escapeMarkdown(strings.Join(ports, ", ")))
+		}
+		if len(restrictions.AllowedMethods) > 0 {
+			fmt.Fprintf(out, "| %s | %s |\n", localizedValue("allowed methods", language), escapeMarkdown(strings.Join(restrictions.AllowedMethods, ", ")))
+		}
+		if len(restrictions.AllowedCategories) > 0 {
+			fmt.Fprintf(out, "| %s | %s |\n", localizedValue("allowed categories", language), escapeMarkdown(strings.Join(restrictions.AllowedCategories, ", ")))
+		}
+		for _, window := range restrictions.TimeWindows {
+			fmt.Fprintf(out, "| %s | %s–%s |\n", localizedValue("authorized window", language), escapeMarkdown(window.Start), escapeMarkdown(window.End))
+		}
+		out.WriteString("\n")
+	}
+}
+
+func writeLocalizedModules(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	if len(report.ModuleExecutions) == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["no_modules"])
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n", text["module"], text["tool"], text["status"], text["version"], text["module_reason"])
+	for _, execution := range report.ModuleExecutions {
+		version := execution.ModuleVersion
+		if version == "" {
+			version = report.Reproducibility.ModuleVersions[execution.ModuleID]
+		}
+		if version == "" {
+			version = report.ToolVersions[execution.ToolID]
+		}
+		if version == "" {
+			for _, tool := range report.Tools {
+				if tool.ToolID == execution.ToolID {
+					version = tool.DetectedVersion
+					break
+				}
+			}
+		}
+		if version == "" {
+			version = text["unknown"]
+		}
+		reason := localizedGeneratedText(execution.Reason, language)
+		if execution.Failure != nil {
+			failure := string(execution.Failure.Code) + ": " + execution.Failure.Message
+			if reason == "" {
+				reason = failure
+			} else {
+				reason += " [" + failure + "]"
+			}
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n", escapeMarkdown(execution.ModuleID), escapeMarkdown(execution.ToolID),
+			escapeMarkdown(localizedStatus(string(execution.Status), text)), escapeMarkdown(version), escapeMarkdown(reason))
+	}
+	out.WriteString("\n")
+}
+
+func writeLocalizedCoverageSummary(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	summary := report.Coverage
+	if summary == nil {
+		summary = AggregateCoverage(report.ModuleExecutions)
+	}
+	if summary == nil {
+		fmt.Fprintf(out, "%s.\n\n", text["unknown_notice"])
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|\n",
+		text["coverage_state"], text["total"], text["required"], text["completed_required"], text["failed"], text["timed_out"], text["cancelled"], text["skipped"], text["unsupported"], text["pending"], text["evidence_count"])
+	fmt.Fprintf(out, "| %s | %d | %d | %d | %d | %d | %d | %d | %d | %d | %d |\n\n",
+		escapeMarkdown(localizedStatus(string(summary.State), text)), summary.TotalChecks, summary.RequiredChecks, summary.CompletedRequiredChecks,
+		summary.FailedChecks, summary.TimedOutChecks, summary.CancelledChecks, summary.SkippedChecks, summary.NotSupportedChecks, summary.PendingChecks, summary.EvidenceCount)
+	notice := text["unknown_notice"]
+	switch summary.State {
+	case CoverageFull:
+		notice = text["full_notice"]
+	case CoveragePartial:
+		notice = text["partial_notice"]
+	case CoverageNone:
+		notice = text["none_notice"]
+	}
+	fmt.Fprintf(out, "%s\n\n", notice)
+	_ = language
+}
+
+func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecution, text markdownDictionary, language ReportLanguage) {
+	checkCount := 0
+	for _, execution := range executions {
+		checkCount += len(execution.Checks)
+	}
+	if checkCount == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["no_checks"])
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---:|---|---|---|---|\n",
+		text["check_id"], text["check"], text["module"], text["status"], text["required"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
+	for _, execution := range executions {
+		for _, check := range execution.Checks {
+			reason := localizedGeneratedText(strings.TrimSpace(check.ErrorMessage), language)
+			if reason == "" {
+				reason = localizedGeneratedText(check.SkipReason, language)
+			}
+			if check.ErrorCode != "" {
+				reason = appendStatusDetail(reason, check.ErrorCode)
+			}
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				escapeMarkdown(check.ID), escapeMarkdown(check.Name), escapeMarkdown(check.ModuleID),
+				escapeMarkdown(localizedStatus(string(check.Status), text)), localizedBool(check.Required, text),
+				escapeMarkdown(localizedOptionalTime(check.StartedAt, text)), escapeMarkdown(localizedOptionalTime(check.FinishedAt, text)),
+				escapeMarkdown(strings.Join(check.EvidenceIDs, ", ")), escapeMarkdown(reason))
+		}
+	}
+	out.WriteString("\n")
+	_ = language
+}
+
+func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markdownDictionary, language ReportLanguage, technical bool) {
+	if len(findings) == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["no_findings"])
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|\n",
+		text["finding_id"], text["title"], text["severity"], text["classification"], text["asset"], text["evidence_ids"])
+	for _, finding := range findings {
+		evidenceIDs := append([]string(nil), finding.EvidenceIDs...)
+		if finding.EvidenceID != "" {
+			evidenceIDs = append(evidenceIDs, finding.EvidenceID)
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n",
+			escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(localizedStatus(finding.Severity, text)),
+			escapeMarkdown(localizedStatus(string(finding.Classification), text)), escapeMarkdown(finding.Asset), escapeMarkdown(strings.Join(uniqueStrings(evidenceIDs), ", ")))
+	}
+	out.WriteString("\n")
+	for _, finding := range findings {
+		fmt.Fprintf(out, "### %s — %s\n\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title))
+		if finding.Description != "" {
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["description"], escapeMarkdown(finding.Description))
+		}
+		if finding.Category != "" {
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["category"], escapeMarkdown(finding.Category))
+		}
+		if finding.Impact != "" {
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["impact"], escapeMarkdown(finding.Impact))
+		}
+		if finding.Remediation != "" {
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["remediation"], escapeMarkdown(finding.Remediation))
+		}
+		if technical {
+			if finding.ConfidenceClass != "" || finding.ConfidenceRationale != "" {
+				fmt.Fprintf(out, "**%s:** %s", text["confidence"], escapeMarkdown(localizedStatus(confidenceDisplay(finding.ConfidenceClass), text)))
+				if finding.ConfidenceRationale != "" {
+					fmt.Fprintf(out, " — %s", escapeMarkdown(localizedGeneratedText(finding.ConfidenceRationale, language)))
+				}
+				out.WriteString("\n\n")
+			}
+			if finding.VerificationStatus != "" {
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["verification"], escapeMarkdown(localizedStatus(string(finding.VerificationStatus), text)))
+			}
+			if finding.Reproducibility != "" {
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["reproduction"], escapeMarkdown(finding.Reproducibility))
+			}
+			if finding.Rationale != "" {
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["rationale"], escapeMarkdown(finding.Rationale))
+			}
+			if finding.Status != "" {
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["lifecycle"], escapeMarkdown(localizedStatus(finding.Status, text)))
+			}
+		}
+		_ = language
+	}
+}
+
+func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text markdownDictionary) {
+	if len(evidence) == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["not_recorded"])
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---|\n",
+		text["evidence_ids"], text["source"], text["type"], text["time_utc"], text["safe_summary"], text["route_parameter_method_probe"], text["confidence"]+" / "+text["verification"])
+	for _, item := range evidence {
+		label := item.ID
+		if label == "" {
+			label = item.Kind
+		}
+		summary := item.Summary
+		if item.ObservedValue != "" {
+			summary = appendStatusDetail(summary, item.ObservedValue)
+		}
+		if item.Interpretation != "" {
+			summary = appendStatusDetail(summary, item.Interpretation)
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			escapeMarkdown(label), escapeMarkdown(item.SourceTool), escapeMarkdown(item.Kind), escapeMarkdown(formatEvidenceTime(item.CollectedAt)),
+			escapeMarkdown(summary), escapeMarkdown(technicalEvidenceMetadata(item.Metadata)),
+			escapeMarkdown(strings.Trim(strings.Join([]string{localizedStatus(string(item.ConfidenceClass), text), localizedStatus(string(item.VerificationStatus), text)}, " / "), " /")))
+	}
+	out.WriteString("\n")
+}
+
+func technicalEvidenceMetadata(metadata map[string]any) string {
+	keys := []string{"route", "parameter", "method", "probe_class", "request_summary", "response_summary", "reproduction_notes", "skip_reason", "blocked_reason"}
+	parts := make([]string, 0, len(keys))
+	for _, key := range keys {
+		value, exists := metadata[key]
+		if !exists || value == nil {
+			continue
+		}
+		text, ok := value.(string)
+		if !ok {
+			continue
+		}
+		parts = append(parts, key+"="+text)
+	}
+	return strings.Join(parts, "; ")
+}
+
+func writeSensitiveSummary(out *strings.Builder, summaries []SensitiveEvidenceSummary, text markdownDictionary, language ReportLanguage, technical bool) {
+	localizedSection(out, text["sensitive_evidence"])
+	if len(summaries) == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["no_sensitive"])
+		return
+	}
+	if technical {
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---|---|---|\n",
+			text["evidence_ids"], text["module"], text["experiment"], text["url"], text["field"], text["category"], text["severity"], text["fingerprint"], text["urgent_recommendation"])
+		for _, summary := range summaries {
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				escapeMarkdown(summary.EvidenceID), escapeMarkdown(summary.ModuleID), escapeMarkdown(summary.Experiment), escapeMarkdown(summary.URL), escapeMarkdown(summary.Field),
+				escapeMarkdown(summary.Category), escapeMarkdown(localizedStatus(summary.Severity, text)), escapeMarkdown(summary.FingerprintSHA256), escapeMarkdown(summary.Recommendation))
+		}
+	} else {
+		fmt.Fprintf(out, "| %s | %s | %s | %s |\n|---|---|---|---|\n", text["evidence_ids"], text["category"], text["severity"], text["urgent_recommendation"])
+		for _, summary := range summaries {
+			fmt.Fprintf(out, "| %s | %s | %s | %s |\n", escapeMarkdown(summary.EvidenceID), escapeMarkdown(summary.Category), escapeMarkdown(summary.Severity), escapeMarkdown(summary.Recommendation))
+		}
+	}
+	out.WriteString("\n")
+	_ = language
+}
+
+func writeLocalizedTools(out *strings.Builder, versions map[string]string, tools []ToolSnapshot, text markdownDictionary, language ReportLanguage) {
+	toolVersions := make(map[string]ToolSnapshot, len(tools))
+	for _, tool := range tools {
+		toolVersions[tool.ToolID] = tool
+	}
+	for tool, version := range versions {
+		if _, exists := toolVersions[tool]; !exists {
+			toolVersions[tool] = ToolSnapshot{ToolID: tool, DisplayName: tool, DetectedVersion: version, Availability: text["unknown"], UsageStatus: text["unknown"]}
+		}
+	}
+	if len(toolVersions) == 0 {
+		fmt.Fprintf(out, "%s\n\n", text["not_recorded"])
+		return
+	}
+	ids := make([]string, 0, len(toolVersions))
+	for id := range toolVersions {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	fmt.Fprintf(out, "| %s | %s | %s | %s |\n|---|---|---|---|\n", text["tool"], text["version"], text["availability"], text["use"])
+	for _, id := range ids {
+		tool := toolVersions[id]
+		version := tool.DetectedVersion
+		if version == "" {
+			version = text["unknown"]
+		}
+		fmt.Fprintf(out, "| %s | %s | %s | %s |\n", escapeMarkdown(tool.ToolID), escapeMarkdown(version),
+			escapeMarkdown(localizedStatus(tool.Availability, text)), escapeMarkdown(localizedStatus(tool.UsageStatus, text)))
+	}
+	out.WriteString("\n")
+	_ = language
+}
+
+type localizedTimelineEvent struct {
+	at      time.Time
+	event   string
+	outcome string
+	details string
+}
+
+func writeLocalizedTimeline(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	events := []localizedTimelineEvent{{at: report.GeneratedAt.UTC(), event: localizedValue("report generated", language), outcome: text["completed"], details: report.ID}}
+	if report.Reproducibility.ExecutionStartedAt != nil {
+		events = append(events, localizedTimelineEvent{at: report.Reproducibility.ExecutionStartedAt.UTC(), event: localizedValue("audit started", language), outcome: localizedStatus(string(report.ExecutionStatus), text)})
+	}
+	for _, execution := range report.ModuleExecutions {
+		if !execution.StartedAt.IsZero() {
+			events = append(events, localizedTimelineEvent{at: execution.StartedAt.UTC(), event: localizedValue("module started", language), outcome: localizedStatus(string(execution.Status), text), details: execution.ModuleID})
+		}
+		if !execution.CompletedAt.IsZero() {
+			events = append(events, localizedTimelineEvent{at: execution.CompletedAt.UTC(), event: localizedValue("module finished", language), outcome: localizedStatus(string(execution.Status), text), details: execution.ModuleID})
+		}
+		for _, check := range execution.Checks {
+			if check.StartedAt != nil {
+				events = append(events, localizedTimelineEvent{at: check.StartedAt.UTC(), event: localizedValue("check started", language), outcome: localizedStatus(string(check.Status), text), details: check.ID + " — " + check.Name})
+			}
+			if check.FinishedAt != nil {
+				events = append(events, localizedTimelineEvent{at: check.FinishedAt.UTC(), event: localizedValue("check finished", language), outcome: localizedStatus(string(check.Status), text), details: check.ID + " — " + check.Name})
+			}
+		}
+	}
+	if report.Reproducibility.ExecutionCompletedAt != nil {
+		events = append(events, localizedTimelineEvent{at: report.Reproducibility.ExecutionCompletedAt.UTC(), event: localizedValue("audit finished", language), outcome: localizedStatus(string(report.ExecutionStatus), text)})
+	}
+	sort.SliceStable(events, func(i, j int) bool { return events[i].at.Before(events[j].at) })
+	fmt.Fprintf(out, "| %s | %s | %s | %s |\n|---|---|---|---|\n", text["time_utc"], text["event"], text["outcome"], text["details"])
+	for _, event := range events {
+		fmt.Fprintf(out, "| %s | %s | %s | %s |\n", event.at.Format(time.RFC3339), escapeMarkdown(event.event), escapeMarkdown(event.outcome), escapeMarkdown(event.details))
+	}
+	out.WriteString("\n")
+}
+
+func writeLocalizedReproducibility(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
+	rows := [][2]string{
+		{localizedValue("engagement ID", language), report.Reproducibility.EngagementID},
+		{localizedValue("attempt", language), ""},
+		{localizedValue("scope reference", language), report.Reproducibility.ScopeReference},
+		{localizedValue("profile reference", language), report.Reproducibility.ProfileReference},
+		{localizedValue("configuration digest", language), report.Reproducibility.ConfigurationDigest},
+	}
+	if report.Reproducibility.AttemptNumber > 0 {
+		rows[1][1] = fmt.Sprint(report.Reproducibility.AttemptNumber)
+	}
+	fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["restrictions"], text["value"])
+	for _, row := range rows {
+		if row[1] == "" {
+			continue
+		}
+		fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(row[0]), escapeMarkdown(row[1]))
+	}
+	out.WriteString("\n")
+}
+
+func localizedBool(value bool, text markdownDictionary) string {
+	if value {
+		return text["yes"]
+	}
+	return text["no"]
+}
+
+func localizedStatus(value string, text markdownDictionary) string {
+	key := strings.ToLower(strings.TrimSpace(value))
+	statusKeys := map[string]string{
+		"": "unknown", "unknown": "unknown", "full": "full", "partial": "partial", "none": "none",
+		"completed": "completed", "completed_with_findings": "completed", "completed_clean": "completed",
+		"pending": "pending_status", "running": "running", "failed": "failed_status", "failed_exit": "failed_exit", "failed_parse": "failed_parse",
+		"failed_output_limit": "failed_output_limit", "cancelled": "cancelled_status", "blocked_dependency": "blocked_dependency",
+		"skipped": "skipped_status", "timed_out": "timed_out_status", "not_supported": "unsupported_status", "available": "available", "unavailable": "unavailable", "used": "used", "not_used": "not_used",
+		"confirmed_finding": "confirmed_finding", "unverified_potential_issue": "unverified_potential_issue", "informational_observation": "informational_observation",
+		"false_positive": "false_positive", "not_applicable": "not_applicable", "insufficient_evidence": "insufficient_evidence",
+		"self-reported": "self-reported", "inferred": "inferred", "corroborated": "corroborated", "verified": "verified", "unverified": "unverified", "conflicted": "conflicted",
+		"critical": "critical", "high": "high", "medium": "medium", "low": "low", "informational": "informational", "info": "info",
+		"new": "new_status", "existing": "existing_status", "under_review": "under_review_status", "resolved": "resolved_status", "reopened": "reopened_status", "not_observed": "not_observed_status",
+	}
+	label := statusKeys[key]
+	if label == "" {
+		return value
+	}
+	if localized := text[label]; localized != "" {
+		return localized
+	}
+	return value
+}
+
+func localizedValue(value string, language ReportLanguage) string {
+	if language != ReportLanguageRussian {
+		return value
+	}
+	translations := map[string]string{
+		"excluded": "Исключена из согласованного объёма", "passive discovery": "Пассивное обнаружение", "active scanning": "Активное сканирование",
+		"authenticated audit": "Аутентифицированная проверка", "exploitation": "Эксплуатация", "credential attacks": "Атаки на учётные данные",
+		"subdomain discovery": "Обнаружение поддоменов", "POST authorization": "Разрешение POST", "POST operator consent": "Согласие оператора на POST",
+		"maximum rate": "Максимальная частота", "maximum concurrency": "Максимальная параллельность", "maximum hosts": "Максимум узлов",
+		"allowed ports": "Разрешённые порты", "allowed methods": "Разрешённые методы", "allowed categories": "Разрешённые категории", "authorized window": "Разрешённое окно",
+		"report generated": "Отчёт создан", "audit started": "Проверка начата", "audit finished": "Проверка завершена", "module started": "Модуль запущен", "module finished": "Модуль завершён", "check finished": "Проверка завершена",
+		"check started": "Проверка начата",
+		"engagement ID": "ID проверки", "attempt": "Попытка", "scope reference": "Ссылка на область", "profile reference": "Ссылка на профиль", "configuration digest": "Хэш конфигурации",
+	}
+	if translated := translations[value]; translated != "" {
+		return translated
+	}
+	return value
+}
+
+// localizedGeneratedText translates only known, exact PENTAGRA-generated
+// phrases. Unknown and composite report text is returned unchanged because it
+// may contain user or target supplied wording that has no safe translation.
+func localizedGeneratedText(value string, language ReportLanguage) string {
+	if language != ReportLanguageRussian {
+		return value
+	}
+	translations := map[string]string{
+		"Full coverage applies only to checks declared in this report and does not establish system-wide security.": "Полное покрытие относится только к проверкам, указанным в этом отчёте, и не доказывает безопасность всей системы.",
+		"Coverage is partial; absence of findings does not establish that no issues exist.":                         "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
+		"No required checks completed; absence of findings does not establish that no issues exist.":                "Обязательные проверки не завершены; отсутствие находок не доказывает отсутствие проблем.",
+		"Per-check coverage is unknown; absence of findings does not establish that no issues exist.":               "Покрытие отдельных проверок неизвестно; отсутствие находок не доказывает отсутствие проблем.",
+		"The claim is based on a statement made by the observed service and may be spoofed.":                        "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано.",
+		"The claim is inferred from one indirect evidence source.":                                                  "Утверждение выведено из одного косвенного источника свидетельств.",
+		"The claim is supported by multiple independent evidence sources.":                                          "Утверждение подтверждено несколькими независимыми источниками свидетельств.",
+		"The claim was confirmed by an explicit verification method.":                                               "Утверждение подтверждено явным методом проверки.",
+		"There is not enough evidence to assign a confidence classification.":                                       "Недостаточно свидетельств для определения уровня уверенности.",
+		"module was explicitly excluded":                                                                            "Модуль явно исключён.",
+		"active dependency is omitted by the passive preset":                                                        "Активная зависимость пропущена в пассивном профиле.",
+		"scope max_hosts leaves no budget for discovered subdomains":                                                "Ограничение scope max_hosts не оставляет бюджета для обнаруженных поддоменов.",
+		"email DNS policy checks require a domain target":                                                           "Проверки DNS-политики электронной почты требуют доменную цель.",
+		"service API checks require one explicitly selected domain or IP address":                                   "Проверки API сервисов требуют одну явно выбранную цель: домен или IP-адрес.",
+		"task is no longer included in the current authorization scope":                                             "Задача больше не входит в текущую область разрешения.",
+		"AXFR zone is outside the current authorization scope":                                                      "Зона AXFR находится за пределами текущей разрешённой области.",
+		"AXFR zone is outside the authorized scope":                                                                 "Зона AXFR находится за пределами разрешённой области.",
+		"execution prerequisite was unavailable":                                                                    "Предварительное условие выполнения недоступно.",
+		"required execution prerequisite was unavailable":                                                           "Обязательное предварительное условие выполнения недоступно.",
+		"outside authorized scope":                                                                                  "За пределами разрешённой области.",
+	}
+	if translated, ok := translations[value]; ok {
+		return translated
+	}
+	return value
+}
+
+func writeLocalizedListOrEmpty(out *strings.Builder, values []string, empty string, language ReportLanguage) {
+	if len(values) == 0 {
+		fmt.Fprintf(out, "%s\n\n", empty)
+		return
+	}
+	for _, value := range values {
+		fmt.Fprintf(out, "- %s\n", escapeMarkdown(localizedGeneratedText(value, language)))
+	}
+	out.WriteString("\n")
+}
+
+func formatEvidenceTime(value time.Time) string {
+	if value.IsZero() {
+		return "unknown"
+	}
+	return value.UTC().Format(time.RFC3339)
+}
+
+func localizedOptionalTime(value *time.Time, text markdownDictionary) string {
+	if value == nil {
+		return text["unknown"]
+	}
+	return value.UTC().Format(time.RFC3339)
+}
