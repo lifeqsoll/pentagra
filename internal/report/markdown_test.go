@@ -604,3 +604,23 @@ func sampleReport() Report {
 func testTime() time.Time {
 	return time.Date(2026, 11, 30, 10, 0, 0, 0, time.UTC)
 }
+
+func TestLocalizedExecutionStatusesAndRate(t *testing.T) {
+	input := sampleReport()
+	input.Scope.Restrictions = &ScopeRestrictions{MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1}
+	input.ModuleExecutions = []ModuleExecution{{ID: "fixture", ModuleID: "local", Status: ExecutionSkippedMissingTool, Reason: "fixture"}}
+	var b bytes.Buffer
+	if err := WriteMarkdownWithOptions(&b, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatal(err)
+	}
+	for _, phrase := range []string{"2 запр/с", "2 requests/s", "пропущено — инструмент отсутствует", "skipped — missing tool"} {
+		if !markdownReportContains(b.String(), phrase) {
+			t.Errorf("missing %q", phrase)
+		}
+	}
+	for _, status := range []ExecutionStatus{ExecutionSkippedConfiguration, ExecutionSkippedMissingTool, ExecutionSkippedUnverifiedTool, ExecutionDeniedScope, ExecutionFailedStart, ExecutionFailedTimeout} {
+		if localizedStatus(string(status), labelsFor(ReportLanguageRussian)) == string(status) {
+			t.Errorf("untranslated %s", status)
+		}
+	}
+}

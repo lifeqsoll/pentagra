@@ -3,7 +3,10 @@ package app
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"penta/internal/storage"
 
 	"github.com/spf13/cobra"
 	"penta/internal/tui"
@@ -13,7 +16,7 @@ import (
 // NewRootCommand builds the PENTAGRA command tree, invoked as `penta`.
 func NewRootCommand(version string) *cobra.Command {
 	runHome := func(cmd *cobra.Command, _ []string) error {
-		return tui.RunWithDetector(cmd.InOrStdin(), cmd.OutOrStdout(), func(ctx context.Context, targetInput, scopePath string) (tui.DetectionSession, error) {
+		return tui.RunWithHistory(cmd.InOrStdin(), cmd.OutOrStdout(), func(ctx context.Context, targetInput, scopePath string) (tui.DetectionSession, error) {
 			store := wizard.DefaultStore()
 			savedAnswers, err := store.Load()
 			if err != nil {
@@ -32,7 +35,7 @@ func NewRootCommand(version string) *cobra.Command {
 				return tui.DetectionSession{}, err
 			}
 			return tui.DetectionSession{Summary: output.String(), Questionnaire: questionnaire, SaveAnswers: store.Save}, nil
-		})
+		}, listSavedAudits)
 	}
 	root := &cobra.Command{
 		Use:           "penta",
@@ -59,4 +62,16 @@ func NewRootCommand(version string) *cobra.Command {
 	root.AddCommand(&cobra.Command{Use: "tui", Short: "Open the interactive PENTAGRA terminal interface", Args: cobra.NoArgs, RunE: runHome})
 	addCommands(root, version)
 	return root
+}
+
+func listSavedAudits(ctx context.Context) ([]storage.SavedAudit, error) {
+	db, err := openSavedDatabase(storage.OpenReadOnly)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return db.ListSavedAudits(ctx, 100)
 }

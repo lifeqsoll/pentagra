@@ -204,3 +204,9 @@ penta setup --preset core --yes
 ```
 
 Scans do not install or update tools automatically. Use `penta tools status` to inspect missing, unverified, or unsupported tools and their recorded reasons.
+
+### Saved audit history
+
+In `penta tui`, open **Resume Previous Audit** to browse the 100 most recently updated scans. Use ↑/↓ to select a row, Enter to view details, ↑/↓ to scroll, Esc to return and r to reload the list. This screen is read-only. Opening a row does not start a scan. Counts reflect recorded task checkpoints only. Coverage comes from the saved report and is unknown when unavailable.
+
+See the synthetic [client report](examples/blackbox-client-report.ru.md) and [technical report](examples/blackbox-technical-report.ru.md) in Russian.

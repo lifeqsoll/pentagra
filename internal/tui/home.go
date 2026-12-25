@@ -31,6 +31,7 @@ const (
 	screenConsent
 	screenQuestionnaire
 	screenResult
+	screenSaved
 )
 
 const maxInputBytes = 4096
@@ -50,6 +51,7 @@ type detectionComplete struct {
 
 // HomeModel is the interactive, phase-aware PENTAGRA home screen.
 type HomeModel struct {
+	saved         savedBrowser
 	items         []MenuItem
 	selected      int
 	status        string
@@ -73,7 +75,7 @@ func NewHomeModelWithDetector(detector DetectFunc) HomeModel {
 			{Label: "Auto-Detect", Phase: 2, Available: true},
 			{Label: "Select Profile Manually", Phase: 4},
 			{Label: "Full Infrastructure Audit", Phase: 6},
-			{Label: "Resume Previous Audit", Phase: 6},
+			{Label: savedLabel, Phase: 6},
 			{Label: "Open Local Dashboard", Phase: 7},
 			{Label: "Manage Tools", Phase: 3},
 			{Label: "Settings", Phase: 1, Available: true, Hint: "Use `penta config show` to inspect safe defaults."},
@@ -108,16 +110,32 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	switch msg := message.(type) {
+	case tea.WindowSizeMsg:
+		m.saved.width, m.saved.height = msg.Width, msg.Height
+		m.saved.offset = 0
+		return m, nil
+	case savedLoaded:
+		if m.screen == screenSaved && m.saved.generation == msg.generation && m.saved.cancel != nil {
+			m.saved.stop()
+			m.saved.rows, m.saved.failed = msg.rows, msg.err != nil
+		}
+		return m, nil
+	}
 	key, ok := message.(tea.KeyPressMsg)
 	if !ok {
 		return m, nil
 	}
 	keyName := key.String()
 	if keyName == "ctrl+c" {
+		m.saved.stop()
 		if m.cancelDetect != nil {
 			m.cancelDetect()
 		}
 		return m, tea.Quit
+	}
+	if m.screen == screenSaved {
+		return m.updateSaved(keyName)
 	}
 	if m.screen == screenHome {
 		switch keyName {
@@ -132,6 +150,10 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 				m.selected++
 			}
 		case "enter":
+			if m.items[m.selected].Label == savedLabel && m.saved.load != nil {
+				cmd := m.startSaved()
+				return m, cmd
+			}
 			m.openSelected()
 		}
 		return m, nil
@@ -319,6 +341,9 @@ func (m *HomeModel) removeLastInputRune() {
 }
 
 func (m HomeModel) View() tea.View {
+	if m.screen == screenSaved {
+		return tea.NewView(m.saved.view())
+	}
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("39")).Render("PENTAGRA — PENTEST AUDIT & GRAPH")
 	status := displayTerminalText(m.status)
 	targetInput := displayTerminalText(m.targetInput)
@@ -372,7 +397,20 @@ func Run(input io.Reader, output io.Writer) error {
 }
 
 func RunWithDetector(input io.Reader, output io.Writer, detector DetectFunc) error {
-	program := tea.NewProgram(NewHomeModelWithDetector(detector), tea.WithInput(input), tea.WithOutput(output))
+	return RunWithHistory(input, output, detector, nil)
+}
+
+const savedLabel = "Resume Previous Audit"
+
+func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits) error {
+	model := NewHomeModelWithDetector(detector)
+	model.saved.load = load
+	for i, item := range model.items {
+		if item.Label == savedLabel && load != nil {
+			model.items[i].Available = true
+		}
+	}
+	program := tea.NewProgram(model, tea.WithInput(input), tea.WithOutput(output))
 	_, err := program.Run()
 	return err
 }
