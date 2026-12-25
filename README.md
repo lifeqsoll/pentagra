@@ -56,6 +56,19 @@ The current repository documents the following capabilities:
 
 For module-specific behavior and limitations, see [Current Execution Coverage](docs/CAPABILITIES.md).
 
+## Static workspace for GitHub Pages
+
+The [interactive map](internal/dashboard/web/src/topology.mjs) is shared by the local dashboard and a static workspace. The static build opens on the map and includes Overview, Findings, Evidence and Timeline. It uses fictional records from `src/sample.mjs` and runs without a server session. Select a node to inspect its connections, press Escape to return, or export the visible subgraph as JSON. The map shows up to 120 nodes at a time. Search or filter to narrow larger datasets.
+
+```sh
+cd internal/dashboard/web
+npm ci
+npm test
+npm run pages
+```
+
+Open `pages/index.html` locally. For GitHub Pages, select GitHub Actions as the Pages source and run the **PENTAGRA Pages** workflow from the default branch. The workflow uploads only the generated `pages/` directory. Run `npm run build` to rebuild the local dashboard embedded in Go.
+
 ## Asset intelligence & knowledge graph
 
 PENTAGRA brings observations from different sources into a common representation of infrastructure. The existing graph and inventory provide the foundation for a more comprehensive **Asset Intelligence** and **Correlation Engine**.

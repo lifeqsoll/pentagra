@@ -14,3 +14,6 @@ coverage.out
 .superpowers/
 /docs/superpowers/
 .work/
+
+# Generated GitHub Pages site
+internal/dashboard/web/pages/
