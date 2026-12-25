@@ -34,26 +34,9 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 			if openStore == nil {
 				return errors.New("scan comparison database reader is unavailable")
 			}
-			root, err := workspaceRoot()
+			store, err := openSavedDatabase(openStore)
 			if err != nil {
-				return fmt.Errorf("resolve workspace: %w", err)
-			}
-			root, err = filepath.EvalSymlinks(root)
-			if err != nil {
-				return fmt.Errorf("resolve workspace path: %w", err)
-			}
-			databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
-			if err := verifyExistingPathWithin(root, filepath.Dir(databasePath)); err != nil {
-				return fmt.Errorf("inspect scan database location: %w", err)
-			}
-			if info, err := os.Lstat(databasePath); err != nil {
-				return fmt.Errorf("inspect scan database: %w", err)
-			} else if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-				return errors.New("scan database must be a regular non-symlink file")
-			}
-			store, err := openStore(databasePath)
-			if err != nil {
-				return fmt.Errorf("open scan database read-only: %w", err)
+				return err
 			}
 			defer store.Close()
 			base, err := store.GetScanReport(cmd.Context(), args[0])
@@ -194,4 +177,29 @@ func writeComparisonText(cmd *cobra.Command, comparison report.ScanComparison) e
 		}
 	}
 	return nil
+}
+
+func openSavedDatabase(openStore func(string) (*storage.Store, error)) (*storage.Store, error) {
+	root, err := workspaceRoot()
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace: %w", err)
+	}
+	root, err = filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace path: %w", err)
+	}
+	databasePath := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	if err := verifyExistingPathWithin(root, filepath.Dir(databasePath)); err != nil {
+		return nil, fmt.Errorf("inspect scan database location: %w", err)
+	}
+	if info, err := os.Lstat(databasePath); err != nil {
+		return nil, fmt.Errorf("inspect scan database: %w", err)
+	} else if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, errors.New("scan database must be a regular non-symlink file")
+	}
+	store, err := openStore(databasePath)
+	if err != nil {
+		return nil, fmt.Errorf("open scan database read-only: %w", err)
+	}
+	return store, nil
 }

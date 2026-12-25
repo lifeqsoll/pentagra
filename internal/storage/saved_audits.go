@@ -37,6 +37,7 @@ type SavedAuditTaskCounts struct {
 // are normalized to host/origin summaries; scope and task-result contents are
 // never returned.
 type SavedAudit struct {
+	Coverage            string               `json:"coverage"`
 	ID                  string               `json:"id"`
 	EngagementID        string               `json:"engagement_id"`
 	EngagementName      string               `json:"engagement_name"`
@@ -88,8 +89,13 @@ SELECT s.id, s.engagement_id, e.name, COALESCE(s.profile_id,''), s.status, s.tar
 	MAX(COALESCE(s.started_at,''), COALESCE(s.completed_at,''), COALESCE(a.started_at,''), COALESCE(a.completed_at,''), COALESCE(ts.latest_task_at,'')) AS updated_at,
 	COALESCE(ts.total,0), COALESCE(ts.pending,0), COALESCE(ts.running,0), COALESCE(ts.terminal,0),
 	COALESCE(ts.completed,0), COALESCE(ts.failed,0), COALESCE(ts.skipped,0),
-	COALESCE(ltr.error,''), s.summary
+	COALESCE(ltr.error,''), s.summary,
+ CASE WHEN json_valid(r.report_json) THEN
+ CASE json_extract(r.report_json,'$.coverage.state')
+ WHEN 'partial' THEN 'partial' WHEN 'full' THEN 'full' WHEN 'none' THEN 'none'
+ ELSE 'unknown' END ELSE 'unknown' END
 FROM scans s
+LEFT JOIN scan_reports r ON r.scan_id=s.id
 JOIN engagements e ON e.id=s.engagement_id
 LEFT JOIN task_stats ts ON ts.scan_id=s.id
 LEFT JOIN scan_attempts a ON a.scan_id=s.id AND a.attempt_number=(SELECT MAX(a2.attempt_number) FROM scan_attempts a2 WHERE a2.scan_id=s.id)
@@ -110,7 +116,7 @@ LIMIT ?`
 			&item.ID, &item.EngagementID, &item.EngagementName, &item.ProfileID, &item.Status, &targetsJSON,
 			&item.LatestAttemptNumber, &item.LatestAttemptStatus, &updatedAt,
 			&item.Tasks.Total, &item.Tasks.Pending, &item.Tasks.Running, &item.Tasks.Terminal,
-			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Skipped, &taskReason, &summary,
+			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Skipped, &taskReason, &summary, &item.Coverage,
 		); err != nil {
 			return nil, fmt.Errorf("read saved audit: %w", err)
 		}
