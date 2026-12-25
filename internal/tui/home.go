@@ -113,10 +113,17 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := message.(type) {
 	case tea.WindowSizeMsg:
 		m.saved.width, m.saved.height = msg.Width, msg.Height
-		m.saved.offset = 0
+		m.saved.offset, m.saved.column = 0, 0
+		return m, nil
+	case reportLoaded:
+		s := &m.saved
+		if m.screen == screenSaved && s.preview && s.cancel != nil && msg.generation == s.generation && msg.id == s.rows[s.index].ID {
+			s.stop()
+			s.document = msg.lines
+		}
 		return m, nil
 	case savedLoaded:
-		if m.screen == screenSaved && m.saved.generation == msg.generation && m.saved.cancel != nil {
+		if m.screen == screenSaved && !m.saved.preview && m.saved.generation == msg.generation && m.saved.cancel != nil {
 			m.saved.stop()
 			m.saved.rows, m.saved.failed = msg.rows, msg.err != nil
 		}
@@ -397,14 +404,15 @@ func Run(input io.Reader, output io.Writer) error {
 }
 
 func RunWithDetector(input io.Reader, output io.Writer, detector DetectFunc) error {
-	return RunWithHistory(input, output, detector, nil)
+	return RunWithHistory(input, output, detector, nil, nil)
 }
 
 const savedLabel = "Resume Previous Audit"
 
-func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits) error {
+func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits, read ReadReport) error {
 	model := NewHomeModelWithDetector(detector)
 	model.saved.load = load
+	model.saved.read = read
 	for i, item := range model.items {
 		if item.Label == savedLabel && load != nil {
 			model.items[i].Available = true

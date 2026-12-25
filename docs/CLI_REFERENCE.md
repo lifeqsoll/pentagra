@@ -207,6 +207,8 @@ Scans do not install or update tools automatically. Use `penta tools status` to 
 
 ### Saved audit history
 
-In `penta tui`, open **Resume Previous Audit** to browse the 100 most recently updated scans. Use ↑/↓ to select a row, Enter to view details, ↑/↓ to scroll, Esc to return and r to reload the list. This screen is read-only. Opening a row does not start a scan. Counts reflect recorded task checkpoints only. Coverage comes from the saved report and is unknown when unavailable.
+In `penta tui`, open **Resume Previous Audit** to browse the 100 most recently updated scans. Use ↑/↓ to select a row, Enter to view details, ↑/↓ to scroll, Esc to return and r to reload the list. This screen is read-only. Opening a row does not start a scan. Counts reflect recorded task checkpoints only. Coverage is unknown if the saved report is missing or belongs to an earlier attempt. Cancelled and failed tasks have separate counts.
+
+From the detail screen press Enter again to open the latest saved Markdown snapshot. The snapshot can predate an ongoing attempt. Press v to switch between client and technical reports and l to cycle through English, Russian and bilingual output. Use ↑/↓ or PgUp/PgDn to scroll, ←/→ to pan across wide tables, Home/End to jump and Esc to return to the selected audit.
 
 See the synthetic [client report](examples/blackbox-client-report.ru.md) and [technical report](examples/blackbox-technical-report.ru.md) in Russian.

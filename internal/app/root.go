@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"penta/internal/report"
 	"penta/internal/storage"
 
 	"github.com/spf13/cobra"
@@ -35,7 +36,7 @@ func NewRootCommand(version string) *cobra.Command {
 				return tui.DetectionSession{}, err
 			}
 			return tui.DetectionSession{Summary: output.String(), Questionnaire: questionnaire, SaveAnswers: store.Save}, nil
-		}, listSavedAudits)
+		}, listSavedAudits, readSavedReport)
 	}
 	root := &cobra.Command{
 		Use:           "penta",
@@ -74,4 +75,27 @@ func listSavedAudits(ctx context.Context) ([]storage.SavedAudit, error) {
 	}
 	defer db.Close()
 	return db.ListSavedAudits(ctx, 100)
+}
+
+func readSavedReport(ctx context.Context, id string, opts report.MarkdownOptions) (string, error) {
+	db, err := openSavedDatabase(storage.OpenReadOnly)
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	doc, err := db.GetScanReport(ctx, id)
+	if err != nil {
+		return "", err
+	}
+	if doc.ID != "" && doc.ID != id {
+		return "", errors.New("report does not match selected scan")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var out bytes.Buffer
+	if err := report.WriteMarkdownWithOptions(&out, doc, opts); err != nil {
+		return "", err
+	}
+	return out.String(), ctx.Err()
 }
