@@ -192,7 +192,7 @@ func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) 
 		ID: "execution-http", ModuleID: "http-analysis", ToolID: "fixture-http", Status: ExecutionPartial,
 		Reason: "one route was not tested",
 		Checks: []CheckResult{
-			{ID: "http-root", Name: "GET /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{"evidence-1"}, StartedAt: &checkStarted, FinishedAt: &checkFinished},
+			{ID: "http-root", Name: "GET /", ModuleID: "http-analysis", Required: true, ConfiguredBudgetMS: 2500, Status: CheckCompleted, EvidenceIDs: []string{"evidence-1"}, StartedAt: &checkStarted, FinishedAt: &checkFinished},
 			{ID: "http-private", Name: "GET /private", ModuleID: "http-analysis", Required: true, Status: CheckNotSupported, SkipReason: "authentication fixture unavailable"},
 		},
 	}}
@@ -204,7 +204,9 @@ func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) 
 	got := output.String()
 	for _, expected := range []string{
 		"| Target | Authorization |", "| Exclusion | Reason |", "| Module | Tool | Status | Version | Reason |",
-		"| Check ID | Check | Module | Status | Required | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
+		"| Check ID | Check | Module | Status | Required | Budget (ms) | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
+		"| http\\-root | GET / | http\\-analysis | completed | yes | 2500 |",
+		"| http\\-private | GET /private | http\\-analysis | not supported | yes | — |",
 		"| Finding ID | Title | Severity | Classification | Affected asset | Evidence IDs |",
 		"| Tool | Version | Availability | Use |", "| Time (UTC) | Event | Outcome | Details |",
 		"| http\\-analysis | fixture\\-http | partial | 2\\.1\\.0 | one route was not tested |",

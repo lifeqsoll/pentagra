@@ -847,7 +847,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 			"technical_details": "Технические детали", "modules": "Выполнение модулей", "module": "Модуль", "tool": "Инструмент",
 			"status": "Статус", "version": "Версия", "module_reason": "Причина", "check_outcomes": "Выполнение проверок",
 			"check_id": "ID проверки", "check": "Проверка", "evidence": "Свидетельства", "check_reason": "Причина ошибки / пропуска",
-			"start": "Начало (UTC)", "finish": "Завершение (UTC)",
+			"start": "Начало (UTC)", "finish": "Завершение (UTC)", "check_budget": "Лимит времени (мс)",
 			"no_modules": "Статусы выполнения модулей не сохранены.", "no_checks": "План отдельных проверок неизвестен.",
 			"detailed_findings": "Подробные находки", "confidence": "Уверенность", "verification": "Проверка результата",
 			"reproduction": "Воспроизведение", "rationale": "Обоснование", "evidence_references": "Технические свидетельства",
@@ -895,7 +895,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		"technical_details": "Technical Evidence", "modules": "Module Executions", "module": "Module", "tool": "Tool",
 		"status": "Status", "version": "Version", "module_reason": "Reason", "check_outcomes": "Check Outcomes",
 		"check_id": "Check ID", "check": "Check", "evidence": "Evidence IDs", "check_reason": "Reason",
-		"start": "Started (UTC)", "finish": "Finished (UTC)",
+		"start": "Started (UTC)", "finish": "Finished (UTC)", "check_budget": "Budget (ms)",
 		"no_modules": "No module execution statuses recorded.", "no_checks": "The individual check plan is unknown.",
 		"detailed_findings": "Detailed Findings", "confidence": "Confidence", "verification": "Verification status",
 		"reproduction": "Reproduction", "rationale": "Rationale", "evidence_references": "Evidence References",
@@ -1141,8 +1141,8 @@ func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecut
 		fmt.Fprintf(out, "%s\n\n", text["no_checks"])
 		return
 	}
-	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---:|---|---|---|---|\n",
-		text["check_id"], text["check"], text["module"], text["status"], text["required"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---:|---|---|---|---|\n",
+		text["check_id"], text["check"], text["module"], text["status"], text["required"], text["check_budget"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
 	for _, execution := range executions {
 		for _, check := range execution.Checks {
 			reason := localizedGeneratedText(strings.TrimSpace(check.ErrorMessage), language)
@@ -1152,15 +1152,18 @@ func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecut
 			if check.ErrorCode != "" {
 				reason = appendStatusDetail(reason, check.ErrorCode)
 			}
-			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+			budget := "—"
+			if check.ConfiguredBudgetMS > 0 {
+				budget = fmt.Sprint(check.ConfiguredBudgetMS)
+			}
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
 				escapeMarkdown(check.ID), escapeMarkdown(check.Name), escapeMarkdown(check.ModuleID),
-				escapeMarkdown(localizedStatus(string(check.Status), text)), localizedBool(check.Required, text),
+				escapeMarkdown(localizedStatus(string(check.Status), text)), localizedBool(check.Required, text), budget,
 				escapeMarkdown(localizedOptionalTime(check.StartedAt, text)), escapeMarkdown(localizedOptionalTime(check.FinishedAt, text)),
 				escapeMarkdown(strings.Join(check.EvidenceIDs, ", ")), escapeMarkdown(reason))
 		}
 	}
 	out.WriteString("\n")
-	_ = language
 }
 
 func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markdownDictionary, language ReportLanguage, technical bool) {
