@@ -231,12 +231,12 @@ func TestMarkdownSensitiveSummaryUsesFingerprintAndRedactsSecrets(t *testing.T) 
 		t.Fatalf("WriteMarkdownWithOptions(): %v", err)
 	}
 	got := output.String()
-	for _, value := range []string{"evidence-secret-1", "http-analysis", "http-form-check", "credential exposure", "high", strings.Repeat("a", 64), "Rotate the exposed credential", "route=/login", "method=POST", "probe_class=form", "401 Unauthorized"} {
+	for _, value := range []string{"evidence-secret-1", "http-analysis", "http-form-check", "credential exposure", "high", strings.Repeat("a", 64), "Rotate the exposed credential", "app.example.test", "method=POST", "probe_class=form", "401 Unauthorized"} {
 		if !markdownReportContains(got, value) {
 			t.Errorf("technical report omitted safe secret summary field %q: %s", value, got)
 		}
 	}
-	for _, secret := range []string{"private-token-value", "body-only-secret-never-rendered"} {
+	for _, secret := range []string{"/login", "private-token-value", "body-only-secret-never-rendered"} {
 		if strings.Contains(got, secret) {
 			t.Fatalf("technical report leaked a secret or raw response body %q: %s", secret, got)
 		}

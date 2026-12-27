@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -288,10 +289,7 @@ func sanitize(report Report) Report {
 		summary.EvidenceID = security.Redact(summary.EvidenceID)
 		summary.ModuleID = security.Redact(summary.ModuleID)
 		summary.Experiment = security.Redact(summary.Experiment)
-		if i := strings.IndexAny(summary.URL, "?#"); i >= 0 {
-			summary.URL = summary.URL[:i] + "?[REDACTED]"
-		}
-		summary.URL = security.Redact(summary.URL)
+		summary.URL = sensitiveEvidenceOrigin(summary.URL)
 		summary.Field = security.Redact(summary.Field)
 		summary.Category = security.Redact(summary.Category)
 		summary.Severity = security.Redact(summary.Severity)
@@ -390,9 +388,20 @@ func stringMapAsAny(input map[string]string) map[string]any {
 
 var evidenceLabel = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,80}$`)
 
+func sensitiveEvidenceOrigin(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	location, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || location.Hostname() == "" || (location.Scheme != "http" && location.Scheme != "https") {
+		return "[REDACTED]"
+	}
+	return security.Redact(location.Scheme+"://"+location.Host) + "/[REDACTED]"
+}
+
 func sensitiveEvidenceMetadata(metadata map[string]any) map[string]any {
 	safe := make(map[string]any)
-	for _, key := range []string{"method", "probe_class", "parameter", "route"} {
+	for _, key := range []string{"method", "probe_class", "parameter"} {
 		value, ok := metadata[key].(string)
 		if !ok {
 			continue
@@ -402,13 +411,6 @@ func sensitiveEvidenceMetadata(metadata map[string]any) map[string]any {
 			switch value {
 			case "GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT":
 			default:
-				continue
-			}
-		case "route":
-			if i := strings.IndexAny(value, "?#"); i >= 0 {
-				value = value[:i]
-			}
-			if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, " \t\r\n") {
 				continue
 			}
 		default:

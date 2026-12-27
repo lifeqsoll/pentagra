@@ -901,13 +901,13 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 	input := Report{
 		GeneratedAt: testTime(),
 		SensitiveEvidence: []SensitiveEvidenceSummary{{
-			EvidenceID: "ev1", ModuleID: "fixture", Experiment: "form", URL: "https://example.test/login?code=" + raw + "#" + raw,
+			EvidenceID: "ev1", ModuleID: "fixture", Experiment: "form", URL: "https://" + raw + "@example.test/login/" + raw + "?code=" + raw + "#" + raw,
 			Field: "password", Category: "credential", Severity: "high",
 			FingerprintSHA256: strings.Repeat("a", 64), Recommendation: "Rotate.",
 		}},
 		Evidence: []Evidence{
 			{ID: "ev1", Kind: "http", SourceType: EvidenceSourceSelfReported, SubjectID: "fixture", ObservationType: "form", Content: raw, ObservedValue: raw, Summary: raw, Interpretation: raw,
-				Metadata: map[string]any{"body": raw, "route": "/login?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET"}},
+				Metadata: map[string]any{"body": raw, "route": "/login/" + raw + "?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET"}},
 			{ID: "ev2", Kind: "secret_observation", Content: raw, ObservedValue: raw},
 			{ID: "ev3", Kind: "http", Content: "ordinary fixture"},
 		},
@@ -929,6 +929,9 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 		}
 	}
 	safe := CanonicalizeReport(input)
+	if safe.SensitiveEvidence[0].URL != "https://example.test/[REDACTED]" || safe.Evidence[0].Metadata["route"] != nil {
+		t.Fatal("sensitive evidence must retain the service origin and omit the request path")
+	}
 	again := CanonicalizeReport(safe)
 	if again.Evidence[0].ConfidenceClass != safe.Evidence[0].ConfidenceClass || again.SensitiveEvidence[0].URL != safe.SensitiveEvidence[0].URL {
 		t.Error("repeated export changed confidence or URL")
