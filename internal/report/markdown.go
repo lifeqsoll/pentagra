@@ -252,6 +252,8 @@ func writeScope(out *strings.Builder, scope AuditScope) {
 		fmt.Fprintf(out, "- Passive: %t; active scanning: %t; authenticated audit: %t; exploitation: %t; DoS: %t; credential attacks: %t\n",
 			restrictions.Passive, restrictions.ActiveScanning, restrictions.AuthenticatedAudit,
 			restrictions.Exploitation, restrictions.DoS, restrictions.CredentialAttacks)
+		fmt.Fprintf(out, "- Subdomain discovery: %t; POST authorization: %t; POST operator consent: %t\n",
+			restrictions.SubdomainDiscovery, restrictions.AllowPost, restrictions.PostConsent)
 		fmt.Fprintf(out, "- Maximum rate: %d requests/s; concurrency: %d; hosts: %d\n", restrictions.MaxRate, restrictions.MaxConcurrency, restrictions.MaxHosts)
 		if len(restrictions.AllowedPorts) > 0 {
 			ports := make([]string, len(restrictions.AllowedPorts))
@@ -830,7 +832,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		return markdownDictionary{
 			"client_report": "Клиентский отчёт", "technical_report": "Технический отчёт", "both_report": "Клиентский и технический отчёт",
 			"generated": "Создано", "report_id": "ID отчёта", "executive_summary": "Резюме", "scope": "Объём и разрешение",
-			"targets": "Цель", "authorization": "Разрешение", "included": "Включена в согласованный объём", "exclusions": "Исключения",
+			"targets": "Указанная цель", "exclusions": "Исключения",
 			"exclusion": "Исключение", "reason": "Причина", "restrictions": "Ограничение", "value": "Значение",
 			"methodology": "Методология", "timeline": "Хронология", "time_utc": "Время (UTC)", "event": "Событие",
 			"outcome": "Результат", "details": "Подробности", "coverage": "Покрытие", "coverage_state": "Состояние",
@@ -878,7 +880,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 	return markdownDictionary{
 		"client_report": "Client Report", "technical_report": "Technical Report", "both_report": "Client and Technical Report",
 		"generated": "Generated", "report_id": "Report ID", "executive_summary": "Executive Summary", "scope": "Scope and Authorization",
-		"targets": "Target", "authorization": "Authorization", "included": "Included in authorized scope", "exclusions": "Exclusions",
+		"targets": "Listed target", "exclusions": "Exclusions",
 		"exclusion": "Exclusion", "reason": "Reason", "restrictions": "Restriction", "value": "Value", "methodology": "Methodology",
 		"timeline": "Timeline", "time_utc": "Time (UTC)", "event": "Event", "outcome": "Outcome", "details": "Details",
 		"coverage": "Coverage", "coverage_state": "State", "total": "Total", "required": "Required", "completed_required": "Required complete",
@@ -1013,9 +1015,9 @@ func writeLocalizedScope(out *strings.Builder, scope AuditScope, text markdownDi
 		return
 	}
 	if len(scope.Targets) > 0 {
-		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["targets"], text["authorization"])
+		fmt.Fprintf(out, "| %s |\n|---|\n", text["targets"])
 		for _, target := range scope.Targets {
-			fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(target), text["included"])
+			fmt.Fprintf(out, "| %s |\n", escapeMarkdown(target))
 		}
 		out.WriteString("\n")
 	}

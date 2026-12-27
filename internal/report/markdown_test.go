@@ -203,7 +203,7 @@ func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) 
 	}
 	got := output.String()
 	for _, expected := range []string{
-		"| Target | Authorization |", "| Exclusion | Reason |", "| Module | Tool | Status | Version | Reason |",
+		"| Listed target |", "| Exclusion | Reason |", "| Module | Tool | Status | Version | Reason |",
 		"| Check ID | Check | Module | Status | Required | Budget (ms) | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
 		"| http\\-root | GET / | http\\-analysis | completed | yes | 2500 |",
 		"| http\\-private | GET /private | http\\-analysis | not supported | yes | — |",
@@ -602,7 +602,7 @@ func TestMarkdownShowsReproducibilityAndToolUseStatus(t *testing.T) {
 func TestMarkdownShowsAuthorizedScopeRestrictions(t *testing.T) {
 	input := sampleReport()
 	input.Scope.Restrictions = &ScopeRestrictions{
-		Passive: true, ActiveScanning: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
+		Passive: true, ActiveScanning: true, SubdomainDiscovery: true, AllowPost: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 8,
 		AllowedPorts: []int{80, 443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http", "tls"},
 		TimeWindows: []ScopeTimeWindow{{Start: "09:00", End: "17:00"}},
 	}
@@ -613,7 +613,7 @@ func TestMarkdownShowsAuthorizedScopeRestrictions(t *testing.T) {
 	for _, expected := range []string{
 		"Authorized restrictions:", "Maximum rate: 4 requests/s; concurrency: 2; hosts: 8",
 		"Allowed ports: 80, 443", "Allowed methods: GET, HEAD", "Allowed categories: http, tls",
-		"Authorized time window: 09:00–17:00",
+		"Authorized time window: 09:00–17:00", "Subdomain discovery: true; POST authorization: true; POST operator consent: false",
 	} {
 		if !strings.Contains(output.String(), expected) {
 			t.Errorf("Markdown scope omitted %q: %s", expected, output.String())
