@@ -67,3 +67,5 @@
 - Канонизация импортированного evidence очищает route/URL данные из metadata и текстовых полей, включая вложенные строки и protocol-relative URLs. Маршрутоподобные imported evidence IDs заменяются стабильным хеш-идентификатором, все ссылки на evidence синхронно обновляются.
 - Добавлены fixture-тесты на дедлайн/возобновление, pending-task оценку, динамические ограничения estimator, imported route leaks, вложенные metadata и сохранение ссылок без мутации входного отчёта.
 - Состояние Block 5 остаётся PARTIAL: нет полного сервисного планировщика для не-веб протоколов, TUI продолжения и локализованного события прогресса. Block 7 расширен безопасной обработкой imported evidence; весь Block 7 и Block 9 ещё не приняты полностью.
+
+Проверка этого инкремента на ветке `engineering/blackbox-reporting`, commit `2c4cd44`: `GOTOOLCHAIN=local GOPROXY=off go test ./... -count=1`, `GOTOOLCHAIN=local GOPROXY=off go vet ./...`, `GOTOOLCHAIN=local GOPROXY=off go build ./...`, `gofmt -d` и `git diff --check` — PASS. Commit запушен в `origin/engineering/blackbox-reporting`. Все проверки проводились локально; внешние цели не запрашивались.
