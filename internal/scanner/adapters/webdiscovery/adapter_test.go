@@ -476,6 +476,32 @@ func TestAdapterRejectsAnyUnapprovedResolvedAddressBeforeDial(t *testing.T) {
 	}
 }
 
+func TestAdapterRejectsResolvedAddressSetAboveHostBudgetBeforeDial(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++ }))
+	defer server.Close()
+	parsed, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(parsed.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := discoveryTask(t, "http://app.example.test:"+strconv.Itoa(port))
+	task.AuthorizedScope.Targets = scope.Targets{
+		Domains: []string{"app.example.test"},
+		IPs:     []string{"127.0.0.1", "127.0.0.2"},
+	}
+	task.MaxResolvedAddresses = 1
+	resolver := fixedResolver{addresses: []netip.Addr{netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("127.0.0.2")}}
+
+	result := (Adapter{Resolver: resolver}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || requests != 0 || !strings.Contains(result.Reason, "host budget") {
+		t.Fatalf("Run status=%s requests=%d reason=%q; address set over the host budget must be rejected before dial", result.Status, requests, result.Reason)
+	}
+}
+
 func TestAdapterStopsAtResponseByteBudgetWithoutStoringBody(t *testing.T) {
 	secret := strings.Repeat("private-response-body", 50)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
