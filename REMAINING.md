@@ -1,6 +1,6 @@
 # PENTAGRA — что осталось по Black-box Full
 
-Состояние на 27 декабря 2026 года. Номера блоков соответствуют [исходному плану](docs/superpowers/plans/2026-12-23-blackbox-full.md). Полная приёмка не пройдена.
+Состояние на 28 декабря 2026 года. Номера блоков соответствуют [исходному плану](docs/superpowers/plans/2026-12-23-blackbox-full.md). Полная приёмка не пройдена.
 
 ## Что не реализовано
 
@@ -50,3 +50,12 @@
 - Проверка касается только целостности связи отчёт—аудит и не закрывает Black-box Full блоки или общую приёмку.
 - `TestScanReportCannotBeReadOrWrittenUnderAnotherScanID` покрывает отказ несовпадающей записи, сохранение прежнего снимка, обычное чтение, freshness/export и сравнение.
 - На текущей ветке `engineering/blackbox-reporting` прошли `GOTOOLCHAIN=local GOPROXY=off go test ./... -count=1`, `go vet ./...`, `go build ./...`, `gofmt -d` для изменённых Go-файлов и `git diff --check`.
+
+## Сверка блоков 0–1 — 28 декабря 2026
+
+| Блок | Статус | Подтверждение и открытый критерий |
+| --- | --- | --- |
+| 0 — базовые контракты | VERIFIED для документного результата | План, `CAPABILITIES.md`, `CLI_REFERENCE.md` и `SECURITY_MODEL.md` фиксируют scope, разрешения, состояния, ограничения, отчётный контракт и оставшиеся возможности. Это не приёмка runtime-поведения. |
+| 1 — scope и auth-profile | PARTIAL | `internal/scope` проверяет deny-by-default для POST/subdomain, различает явные wildcard и root grants; `internal/authprofile` валидирует bearer/cookie/form env-ссылки и не читает значения секретов как данные профиля. Scope/auth-profile/CLI fixture-тесты прошли. Отдельные аутентифицированные проверки и runtime consent-flow ещё отсутствуют вместе с Block 6/Block 8. |
+
+Проверки этого инкремента: `GOTOOLCHAIN=local GOPROXY=off go test ./internal/scope ./internal/authprofile -count=1` и `GOTOOLCHAIN=local GOPROXY=off go test ./internal/app -run '^TestAuthProfile' -count=1` — PASS. Изменений кода не было; тесты использовали только synthetic profile и environment values.
