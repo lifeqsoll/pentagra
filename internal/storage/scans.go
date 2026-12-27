@@ -539,6 +539,23 @@ func (store *Store) GetScanReport(ctx context.Context, scanID string) (report.Re
 	if err := store.db.QueryRowContext(ctx, `SELECT report_json FROM scan_reports WHERE scan_id=?`, scanID).Scan(&content); err != nil {
 		return report.Report{}, err
 	}
+	return decodeSavedReport(content)
+}
+
+func (store *Store) SavedReportSnapshot(ctx context.Context, scanID string) (report.Report, int, error) {
+	var content string
+	var latest int
+	err := store.db.QueryRowContext(ctx, `SELECT report_json,
+		COALESCE((SELECT MAX(attempt_number) FROM scan_attempts WHERE scan_id=r.scan_id),1)
+		FROM scan_reports r WHERE r.scan_id=?`, scanID).Scan(&content, &latest)
+	if err != nil {
+		return report.Report{}, 0, err
+	}
+	doc, err := decodeSavedReport(content)
+	return doc, latest, err
+}
+
+func decodeSavedReport(content string) (report.Report, error) {
 	var result report.Report
 	if err := json.Unmarshal([]byte(content), &result); err != nil {
 		return report.Report{}, fmt.Errorf("decode saved scan report")

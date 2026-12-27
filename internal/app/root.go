@@ -65,37 +65,37 @@ func NewRootCommand(version string) *cobra.Command {
 	return root
 }
 
-func listSavedAudits(ctx context.Context) ([]storage.SavedAudit, error) {
+func listSavedAudits(ctx context.Context, cursor *storage.SavedAuditCursor) (storage.AuditPage, error) {
 	db, err := openSavedDatabase(storage.OpenReadOnly)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, nil
+		return storage.AuditPage{}, nil
 	}
 	if err != nil {
-		return nil, err
+		return storage.AuditPage{}, err
 	}
 	defer db.Close()
-	return db.ListSavedAudits(ctx, 100)
+	return db.SavedAuditPage(ctx, 100, cursor)
 }
 
-func readSavedReport(ctx context.Context, id string, opts report.MarkdownOptions) (string, error) {
+func readSavedReport(ctx context.Context, id string, opts report.MarkdownOptions) (tui.ReportPreview, error) {
 	db, err := openSavedDatabase(storage.OpenReadOnly)
 	if err != nil {
-		return "", err
+		return tui.ReportPreview{}, err
 	}
 	defer db.Close()
-	doc, err := db.GetScanReport(ctx, id)
+	doc, latest, err := db.SavedReportSnapshot(ctx, id)
 	if err != nil {
-		return "", err
+		return tui.ReportPreview{}, err
 	}
 	if doc.ID != "" && doc.ID != id {
-		return "", errors.New("report does not match selected scan")
+		return tui.ReportPreview{}, errors.New("report does not match selected scan")
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return tui.ReportPreview{}, err
 	}
 	var out bytes.Buffer
 	if err := report.WriteMarkdownWithOptions(&out, doc, opts); err != nil {
-		return "", err
+		return tui.ReportPreview{}, err
 	}
-	return out.String(), ctx.Err()
+	return tui.ReportPreview{Markdown: out.String(), Attempt: max(1, doc.Reproducibility.AttemptNumber), Latest: latest}, ctx.Err()
 }

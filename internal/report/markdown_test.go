@@ -644,3 +644,34 @@ func TestLocalizedExecutionStatusesAndRate(t *testing.T) {
 		}
 	}
 }
+
+func TestReportAttemptTimeline(t *testing.T) {
+	start := testTime()
+	end := start.Add(time.Second)
+	input := Report{GeneratedAt: end, ExecutionStatus: ExecutionPartial, Reproducibility: Reproducibility{
+		AttemptNumber: 2, ExecutionStartedAt: &start, ExecutionCompletedAt: &end,
+	}, ModuleExecutions: []ModuleExecution{{
+		ID: "event", ModuleID: "fixture", Status: ExecutionPartial, Reason: "partial fixture", StartedAt: start, CompletedAt: end,
+		Checks: []CheckResult{{ID: "item", Name: "example", ModuleID: "fixture", Status: CheckCompleted, StartedAt: &start, FinishedAt: &end}},
+	}}}
+	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical, ReportVariantBoth} {
+		var out bytes.Buffer
+		if err := WriteMarkdownWithOptions(&out, input, MarkdownOptions{Variant: variant, Language: ReportLanguageAll}); err != nil {
+			t.Fatal(err)
+		}
+		doc := out.String()
+		for _, want := range []string{"Attempt: 2", "Попытка: 2", "audit started | —", "module started | —", "check started | —", "Аудит начат | —", "Проверка начата | —", "Модуль запущен | —"} {
+			if !strings.Contains(doc, want) {
+				t.Errorf("%s lacks %q", variant, want)
+			}
+		}
+		previous := -1
+		for _, event := range []string{"check finished |", "module finished |", "audit finished |", "report generated |"} {
+			pos := strings.Index(doc, event)
+			if pos <= previous {
+				t.Errorf("%s misplaced %s", variant, event)
+			}
+			previous = pos
+		}
+	}
+}

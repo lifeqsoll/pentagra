@@ -17,7 +17,7 @@ func TestSavedBrowserReadsExistingWorkspace(t *testing.T) {
 	t.Setenv("PENTA_ROOT", root)
 	ctx := context.Background()
 	path := filepath.Join(root, ".local", "share", "penta", "penta.db")
-	if rows, err := listSavedAudits(ctx); err != nil || len(rows) != 0 {
+	if rows, err := listSavedAudits(ctx, nil); err != nil || len(rows.Rows) != 0 {
 		t.Fatal(rows, err)
 	}
 	if _, err := os.Stat(path); !os.IsNotExist(err) {
@@ -41,11 +41,11 @@ func TestSavedBrowserReadsExistingWorkspace(t *testing.T) {
 	if err := db.PersistScanReport(ctx, "scan-a", "eng-test", input); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := listSavedAudits(ctx)
-	if err != nil || len(rows) != 2 {
+	rows, err := listSavedAudits(ctx, nil)
+	if err != nil || len(rows.Rows) != 2 {
 		t.Fatal(rows, err)
 	}
-	for _, row := range rows {
+	for _, row := range rows.Rows {
 		if row.Coverage != map[string]string{"scan-a": "partial", "scan-b": "unknown"}[row.ID] {
 			t.Fatal(row)
 		}
@@ -72,10 +72,10 @@ func TestSavedReportPreview(t *testing.T) {
 	}
 	opts := report.MarkdownOptions{Variant: report.ReportVariantTechnical, Language: report.ReportLanguageAll}
 	doc, err := readSavedReport(ctx, "alpha", opts)
-	if err != nil || !strings.Contains(doc, "Технический отчёт") || !strings.Contains(doc, "Technical Report") || strings.Contains(doc, "superprivate") {
-		t.Fatalf("unexpected report: %v %.140s", err, doc)
+	if err != nil || doc.Attempt != 1 || doc.Latest != 1 || !strings.Contains(doc.Markdown, "Технический отчёт") || !strings.Contains(doc.Markdown, "Technical Report") || strings.Contains(doc.Markdown, "superprivate") {
+		t.Fatalf("unexpected report: %v %.140s", err, doc.Markdown)
 	}
-	if doc, err := readSavedReport(ctx, "beta", opts); err == nil || doc != "" {
+	if doc, err := readSavedReport(ctx, "beta", opts); err == nil || doc.Markdown != "" {
 		t.Fatal("missing report was displayed")
 	}
 }

@@ -44,6 +44,12 @@ Orchestrated reports snapshot the PENTAGRA build, first-class report `schema_ver
 
 Findings use a stable semantic key derived from normalized category/title, the affected asset or service, and any justified CVE/CWE; source IDs and timestamps do not define identity. JSON normalization merges repeated semantic observations while retaining evidence references and distinct CVEs. SQLite migration 7 adds an engagement-scoped finding identity registry and idempotent per-scan history snapshots with foreign-keyed evidence references. New observations update `last_seen`; a newer repeat becomes `existing`, and an evidence-backed resolved finding reappearing becomes `reopened`. A later partial scan that omits a finding does not resolve it. The Dashboard Findings view exposes sanitized history through its authenticated local API and omits evidence content.
 
+## Saved reports and sensitive evidence
+
+The read-only terminal archive loads up to 100 entries at a time. Entries with identical update times sort by scan ID. Markdown headers show the recorded attempt number when available. The timeline shows outcomes at completion. A dash at the start of an event means the result was still pending.
+
+JSON and Markdown omit raw content, observations, free-text summaries and content digests for evidence linked to a sensitive summary or marked `secret_observation`. Structured summaries keep their separate SHA-256 fingerprint. The report removes query strings and fragments from these summary URLs. Keep secrets out of paths, identifiers and descriptive labels. The exporter cannot identify arbitrary secrets in unmarked text.
+
 ## Scan path
 
 Every `penta scan` profile uses the planner and orchestrator, including single-target and local profiles. The same scope checks, module adapters, task checkpoints, report normalization, and resume behavior apply throughout. On resume, pending tasks are reauthorized against the newly supplied scope; renewed grants can re-enable tasks denied only by an expired saved scope, while targets or ports removed from scope remain denied. Older saved task IDs and target labels are reconciled when they map unambiguously to the current authorized plan. Completed-task checkpoints remain upserted by scan/task ID, and a completed or resumed scan retains its full effective plan for later comparison. `--modules`, `--exclude`, `--ports`, `--target-file`, `--preset`, `--threads`, `--rate`, and `--timeout` customize that plan. `--dry-run` validates and prints the plan without running adapters or creating a scan record.

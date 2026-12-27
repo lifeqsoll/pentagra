@@ -943,6 +943,9 @@ func writeLocalizedReport(out *strings.Builder, report Report, variant ReportVar
 	if report.ID != "" {
 		fmt.Fprintf(out, "%s: %s\n\n", text["report_id"], escapeMarkdown(report.ID))
 	}
+	if report.Reproducibility.AttemptNumber > 0 {
+		fmt.Fprintf(out, "%s: %d\n\n", localizedValue("Attempt", language), report.Reproducibility.AttemptNumber)
+	}
 	if report.Title != "" {
 		fmt.Fprintf(out, "%s: %s\n\n", text["title"], escapeMarkdown(report.Title))
 	}
@@ -1333,29 +1336,30 @@ type localizedTimelineEvent struct {
 }
 
 func writeLocalizedTimeline(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
-	events := []localizedTimelineEvent{{at: report.GeneratedAt.UTC(), event: localizedValue("report generated", language), outcome: text["completed"], details: report.ID}}
+	var events []localizedTimelineEvent
 	if report.Reproducibility.ExecutionStartedAt != nil {
-		events = append(events, localizedTimelineEvent{at: report.Reproducibility.ExecutionStartedAt.UTC(), event: localizedValue("audit started", language), outcome: localizedStatus(string(report.ExecutionStatus), text)})
+		events = append(events, localizedTimelineEvent{at: report.Reproducibility.ExecutionStartedAt.UTC(), event: localizedValue("audit started", language), outcome: "—"})
 	}
 	for _, execution := range report.ModuleExecutions {
 		if !execution.StartedAt.IsZero() {
-			events = append(events, localizedTimelineEvent{at: execution.StartedAt.UTC(), event: localizedValue("module started", language), outcome: localizedStatus(string(execution.Status), text), details: execution.ModuleID})
-		}
-		if !execution.CompletedAt.IsZero() {
-			events = append(events, localizedTimelineEvent{at: execution.CompletedAt.UTC(), event: localizedValue("module finished", language), outcome: localizedStatus(string(execution.Status), text), details: execution.ModuleID})
+			events = append(events, localizedTimelineEvent{at: execution.StartedAt.UTC(), event: localizedValue("module started", language), outcome: "—", details: execution.ModuleID})
 		}
 		for _, check := range execution.Checks {
 			if check.StartedAt != nil {
-				events = append(events, localizedTimelineEvent{at: check.StartedAt.UTC(), event: localizedValue("check started", language), outcome: localizedStatus(string(check.Status), text), details: check.ID + " — " + check.Name})
+				events = append(events, localizedTimelineEvent{at: check.StartedAt.UTC(), event: localizedValue("check started", language), outcome: "—", details: check.ID + " — " + check.Name})
 			}
 			if check.FinishedAt != nil {
 				events = append(events, localizedTimelineEvent{at: check.FinishedAt.UTC(), event: localizedValue("check finished", language), outcome: localizedStatus(string(check.Status), text), details: check.ID + " — " + check.Name})
 			}
 		}
+		if !execution.CompletedAt.IsZero() {
+			events = append(events, localizedTimelineEvent{at: execution.CompletedAt.UTC(), event: localizedValue("module finished", language), outcome: localizedStatus(string(execution.Status), text), details: execution.ModuleID})
+		}
 	}
 	if report.Reproducibility.ExecutionCompletedAt != nil {
 		events = append(events, localizedTimelineEvent{at: report.Reproducibility.ExecutionCompletedAt.UTC(), event: localizedValue("audit finished", language), outcome: localizedStatus(string(report.ExecutionStatus), text)})
 	}
+	events = append(events, localizedTimelineEvent{at: report.GeneratedAt.UTC(), event: localizedValue("report generated", language), outcome: text["completed"], details: report.ID})
 	sort.SliceStable(events, func(i, j int) bool { return events[i].at.Before(events[j].at) })
 	fmt.Fprintf(out, "| %s | %s | %s | %s |\n|---|---|---|---|\n", text["time_utc"], text["event"], text["outcome"], text["details"])
 	for _, event := range events {
@@ -1367,7 +1371,7 @@ func writeLocalizedTimeline(out *strings.Builder, report Report, text markdownDi
 func writeLocalizedReproducibility(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
 	rows := [][2]string{
 		{localizedValue("engagement ID", language), report.Reproducibility.EngagementID},
-		{localizedValue("attempt", language), ""},
+		{localizedValue("Attempt", language), ""},
 		{localizedValue("scope reference", language), report.Reproducibility.ScopeReference},
 		{localizedValue("profile reference", language), report.Reproducibility.ProfileReference},
 		{localizedValue("configuration digest", language), report.Reproducibility.ConfigurationDigest},
@@ -1432,9 +1436,9 @@ func localizedValue(value string, language ReportLanguage) string {
 		"subdomain discovery": "Обнаружение поддоменов", "POST authorization": "Разрешение POST", "POST operator consent": "Согласие оператора на POST",
 		"maximum rate": "Максимальная частота", "maximum concurrency": "Максимальная параллельность", "maximum hosts": "Максимум узлов",
 		"allowed ports": "Разрешённые порты", "allowed methods": "Разрешённые методы", "allowed categories": "Разрешённые категории", "authorized window": "Разрешённое окно",
-		"report generated": "Отчёт создан", "audit started": "Проверка начата", "audit finished": "Проверка завершена", "module started": "Модуль запущен", "module finished": "Модуль завершён", "check finished": "Проверка завершена",
+		"report generated": "Отчёт создан", "audit started": "Аудит начат", "audit finished": "Аудит завершён", "module started": "Модуль запущен", "module finished": "Модуль завершён", "check finished": "Проверка завершена",
 		"check started": "Проверка начата",
-		"engagement ID": "ID проверки", "attempt": "Попытка", "scope reference": "Ссылка на область", "profile reference": "Ссылка на профиль", "configuration digest": "Хэш конфигурации",
+		"engagement ID": "ID проверки", "Attempt": "Попытка", "scope reference": "Ссылка на область", "profile reference": "Ссылка на профиль", "configuration digest": "Хэш конфигурации",
 	}
 	if translated := translations[value]; translated != "" {
 		return translated

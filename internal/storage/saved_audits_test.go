@@ -170,8 +170,38 @@ func TestSavedAuditAttemptBoundaries(t *testing.T) {
 	if err != nil || len(rows) != 1 {
 		t.Fatal(rows, err)
 	}
+	snapshot, latest, err := db.SavedReportSnapshot(ctx, "newer")
+	if err != nil || latest != 2 || snapshot.Reproducibility.AttemptNumber != 1 {
+		t.Fatalf("wrong snapshot attempt %d/%d: %v", snapshot.Reproducibility.AttemptNumber, latest, err)
+	}
 	a := rows[0]
 	if a.Coverage != "unknown" || a.Tasks.Cancelled != 2 || a.Tasks.Failed != 0 || !a.LastUpdatedAt.Equal(now.Add(2*time.Second+1)) || a.LastReason != "cancelled [REDACTED]" {
 		t.Errorf("unexpected summary %+v", a)
+	}
+}
+
+func TestSavedAuditHistoryPages(t *testing.T) {
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	ctx := context.Background()
+	base := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	add := func(id string, at time.Time) {
+		createSavedAuditForTest(t, db, id, "eng-history", "History", "web-application", at, "example.test")
+	}
+	add("old", base)
+	add("b", base.Add(time.Nanosecond))
+	add("a", base.Add(time.Nanosecond))
+	add("new", base.Add(time.Second))
+	first, err := db.SavedAuditPage(ctx, 2, nil)
+	if err != nil || len(first.Rows) != 2 || first.Rows[0].ID != "new" || first.Rows[1].ID != "b" || first.Next == nil {
+		t.Fatalf("first page: %+v %v", first, err)
+	}
+	add("later", base.Add(time.Hour))
+	last, err := db.SavedAuditPage(ctx, 2, first.Next)
+	if err != nil || len(last.Rows) != 2 || last.Rows[0].ID != "a" || last.Rows[1].ID != "old" || last.Next != nil {
+		t.Fatalf("last page: %+v %v", last, err)
 	}
 }

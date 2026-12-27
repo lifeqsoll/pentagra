@@ -53,15 +53,30 @@ type SavedAudit struct {
 	LastReason          string               `json:"last_reason,omitempty"`
 }
 
+type SavedAuditCursor struct {
+	UpdatedAt time.Time
+	ID        string
+}
+
+type AuditPage struct {
+	Rows []SavedAudit
+	Next *SavedAuditCursor
+}
+
 // ListSavedAudits returns at most limit independent scan records, newest
 // update first. It reads existing scans, attempts, and task checkpoints only.
 // The limit must be between 1 and maxSavedAudits.
 func (store *Store) ListSavedAudits(ctx context.Context, limit int) ([]SavedAudit, error) {
+	page, err := store.SavedAuditPage(ctx, limit, nil)
+	return page.Rows, err
+}
+
+func (store *Store) SavedAuditPage(ctx context.Context, limit int, before *SavedAuditCursor) (AuditPage, error) {
 	if store == nil || store.db == nil {
-		return nil, fmt.Errorf("list saved audits: storage is not open")
+		return AuditPage{}, fmt.Errorf("list saved audits: storage is not open")
 	}
 	if limit < 1 || limit > maxSavedAudits {
-		return nil, fmt.Errorf("saved-audit limit must be between 1 and %d", maxSavedAudits)
+		return AuditPage{}, fmt.Errorf("saved-audit limit must be between 1 and %d", maxSavedAudits)
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -90,7 +105,7 @@ WITH task_stats AS (
 )
 SELECT s.id, s.engagement_id, e.name, COALESCE(s.profile_id,''), s.status, s.targets_json,
 	COALESCE(a.attempt_number,0), COALESCE(a.status,''),
-	MAX(rtrim(COALESCE(s.started_at,''),'Z'), rtrim(COALESCE(s.completed_at,''),'Z'), rtrim(COALESCE(a.started_at,''),'Z'), rtrim(COALESCE(a.completed_at,''),'Z'), COALESCE(ts.latest_task_at,'')) AS updated_at,
+	MAX(rtrim(COALESCE(s.started_at,''),'Z'), rtrim(COALESCE(s.completed_at,''),'Z'), rtrim(COALESCE(a.started_at,''),'Z'), rtrim(COALESCE(a.completed_at,''),'Z'), COALESCE(ts.latest_task_at,'')) AS audit_updated_at,
 	COALESCE(ts.total,0), COALESCE(ts.pending,0), COALESCE(ts.running,0), COALESCE(ts.terminal,0),
 	COALESCE(ts.completed,0), COALESCE(ts.failed,0), COALESCE(ts.cancelled,0), COALESCE(ts.skipped,0),
 	COALESCE(ltr.error,''), s.summary,
@@ -105,16 +120,25 @@ JOIN engagements e ON e.id=s.engagement_id
 LEFT JOIN task_stats ts ON ts.scan_id=s.id
 LEFT JOIN scan_attempts a ON a.scan_id=s.id AND a.attempt_number=(SELECT MAX(a2.attempt_number) FROM scan_attempts a2 WHERE a2.scan_id=s.id)
 LEFT JOIN latest_task_reason ltr ON ltr.scan_id=s.id
-ORDER BY updated_at DESC, s.id DESC
-LIMIT ?`
-	rows, err := store.db.QueryContext(ctx, query, limit)
+`
+	var args []any
+	if before != nil {
+		query += " WHERE (audit_updated_at, s.id) < (?, ?) "
+		args = append(args, strings.TrimSuffix(formatTime(before.UpdatedAt), "Z"), before.ID)
+	}
+	query += " ORDER BY audit_updated_at DESC, s.id DESC LIMIT ?"
+	rows, err := store.db.QueryContext(ctx, query, append(args, limit+1)...)
 	if err != nil {
-		return nil, fmt.Errorf("query saved audits: %w", err)
+		return AuditPage{}, fmt.Errorf("query saved audits: %w", err)
 	}
 	defer rows.Close()
 
 	result := make([]SavedAudit, 0, min(limit, 16))
 	for rows.Next() {
+		if len(result) == limit {
+			last := result[limit-1]
+			return AuditPage{Rows: result, Next: &SavedAuditCursor{UpdatedAt: last.LastUpdatedAt, ID: last.ID}}, nil
+		}
 		var item SavedAudit
 		var targetsJSON, updatedAt, taskReason, summary string
 		if err := rows.Scan(
@@ -123,15 +147,15 @@ LIMIT ?`
 			&item.Tasks.Total, &item.Tasks.Pending, &item.Tasks.Running, &item.Tasks.Terminal,
 			&item.Tasks.Completed, &item.Tasks.Failed, &item.Tasks.Cancelled, &item.Tasks.Skipped, &taskReason, &summary, &item.Coverage,
 		); err != nil {
-			return nil, fmt.Errorf("read saved audit: %w", err)
+			return AuditPage{}, fmt.Errorf("read saved audit: %w", err)
 		}
 		item.LastUpdatedAt, err = parseTime(updatedAt + "Z")
 		if err != nil {
-			return nil, fmt.Errorf("parse saved-audit update time: %w", err)
+			return AuditPage{}, fmt.Errorf("parse saved-audit update time: %w", err)
 		}
 		item.Targets, item.TargetCount, err = savedAuditTargets(targetsJSON)
 		if err != nil {
-			return nil, fmt.Errorf("decode saved-audit targets: %w", err)
+			return AuditPage{}, fmt.Errorf("decode saved-audit targets: %w", err)
 		}
 		item.LastReason = safeSavedAuditReason(taskReason)
 		if item.LastReason == "" {
@@ -140,9 +164,9 @@ LIMIT ?`
 		result = append(result, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate saved audits: %w", err)
+		return AuditPage{}, fmt.Errorf("iterate saved audits: %w", err)
 	}
-	return result, nil
+	return AuditPage{Rows: result}, nil
 }
 
 func savedAuditTargets(encoded string) ([]string, int, error) {
