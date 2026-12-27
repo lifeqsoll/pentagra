@@ -43,6 +43,116 @@ func TestScanStatusReflectsPartialModuleOutcomes(t *testing.T) {
 	}
 }
 
+func TestScanStatusDistinguishesBudgetPauseFromUserCancellation(t *testing.T) {
+	deadlineCtx, cancelDeadline := context.WithDeadline(context.Background(), time.Unix(1, 0))
+	defer cancelDeadline()
+	if got := scanStatus(deadlineCtx, map[string]scanner.TaskResult{
+		"http": {ModuleID: "http-analysis", Status: report.ExecutionCancelled},
+	}); got != "paused" {
+		t.Fatalf("expired run budget status = %q, want paused", got)
+	}
+
+	cancelledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if got := scanStatus(cancelledCtx, map[string]scanner.TaskResult{
+		"http": {ModuleID: "http-analysis", Status: report.ExecutionCancelled},
+	}); got != "cancelled" {
+		t.Fatalf("operator cancellation status = %q, want cancelled", got)
+	}
+}
+
+func TestResolveBlackboxRunBudgetDefaultsAndBounds(t *testing.T) {
+	tests := []struct {
+		name      string
+		profile   string
+		requested time.Duration
+		changed   bool
+		want      time.Duration
+		wantErr   bool
+	}{
+		{name: "blackbox default", profile: "blackbox-full", requested: defaultBlackboxRunBudget, want: defaultBlackboxRunBudget},
+		{name: "blackbox configured", profile: "blackbox-full", requested: 150 * time.Minute, changed: true, want: 150 * time.Minute},
+		{name: "blackbox minimum", profile: "blackbox-full", requested: 90 * time.Minute, changed: true, want: 90 * time.Minute},
+		{name: "blackbox maximum", profile: "blackbox-full", requested: maxBlackboxRunBudget, changed: true, want: maxBlackboxRunBudget},
+		{name: "below minimum", profile: "blackbox-full", requested: 89 * time.Minute, changed: true, wantErr: true},
+		{name: "above maximum", profile: "blackbox-full", requested: 181 * time.Minute, changed: true, wantErr: true},
+		{name: "other profile default unchanged", profile: "web-application", requested: defaultBlackboxRunBudget},
+		{name: "other profile cannot opt in", profile: "web-application", requested: defaultBlackboxRunBudget, changed: true, wantErr: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := resolveBlackboxRunBudget(test.profile, test.requested, test.changed)
+			if (err != nil) != test.wantErr {
+				t.Fatalf("resolveBlackboxRunBudget() error = %v, wantErr %t", err, test.wantErr)
+			}
+			if err == nil && got != test.want {
+				t.Fatalf("resolveBlackboxRunBudget() = %s, want %s", got, test.want)
+			}
+		})
+	}
+}
+
+func TestResumeEligibleTaskCountExcludesPolicyResolvedTasks(t *testing.T) {
+	plan := scanner.Plan{Tasks: []scanner.Task{
+		{ID: "completed"},
+		{ID: "cancelled"},
+		{ID: "not-started"},
+		{ID: "denied", InitialStatus: report.ExecutionDeniedScope},
+	}}
+	results := map[string]scanner.TaskResult{
+		"completed": {Status: report.ExecutionCompleted},
+		"cancelled": {Status: report.ExecutionCancelled},
+		"denied":    {Status: report.ExecutionDeniedScope},
+	}
+	if got := resumeEligibleTaskCount(plan, results); got != 2 {
+		t.Fatalf("resumeEligibleTaskCount() = %d, want cancelled plus not started", got)
+	}
+}
+
+func TestBudgetExpiredScanStatusDoesNotPauseWithoutResumableWork(t *testing.T) {
+	plan := scanner.Plan{Tasks: []scanner.Task{
+		{ID: "denied", InitialStatus: report.ExecutionDeniedScope},
+	}}
+	results := map[string]scanner.TaskResult{
+		"denied": {Status: report.ExecutionDeniedScope},
+	}
+	if got := statusAfterRunBudgetExpiry(plan, results); got != "partial" {
+		t.Fatalf("statusAfterRunBudgetExpiry() = %q, want partial for a scope-denied task", got)
+	}
+	if got := statusAfterRunBudgetExpiry(scanner.Plan{Tasks: []scanner.Task{{ID: "done"}}}, map[string]scanner.TaskResult{
+		"done": {Status: report.ExecutionCompleted},
+	}); got != "completed" {
+		t.Fatalf("statusAfterRunBudgetExpiry() = %q, want completed when all tasks finished", got)
+	}
+}
+
+func TestEstimateResumeWorkIncludesOnlyResumableQueueAndMarksUnknownVolume(t *testing.T) {
+	plan := scanner.Plan{
+		ProfileID:      "blackbox-full",
+		MaxRate:        2,
+		MaxConcurrency: 1,
+		Tasks: []scanner.Task{
+			{ID: "completed", Action: scope.ActionActive, Timeout: 5 * time.Second},
+			{ID: "cancelled", Action: scope.ActionActive, Timeout: 7 * time.Second},
+			{ID: "not-started", Action: scope.ActionActive, Timeout: 9 * time.Second},
+			{ID: "denied", Action: scope.ActionActive, InitialStatus: report.ExecutionDeniedScope, Timeout: 11 * time.Second},
+		},
+	}
+	results := map[string]scanner.TaskResult{
+		"completed": {Status: report.ExecutionCompleted},
+		"cancelled": {Status: report.ExecutionCancelled},
+		"denied":    {Status: report.ExecutionDeniedScope},
+	}
+
+	got := estimateResumeWork(plan, results)
+	if got.PlannedTasks != 2 || got.RunnableTasks != 2 || got.TaskTimeoutEnvelope != 16*time.Second {
+		t.Fatalf("continuation estimate included completed or policy-resolved work: %#v", got)
+	}
+	if !got.DynamicTasksUnknown || !got.AdapterRequestVolumeUnknown || got.Confidence != scanner.EstimateConfidenceIncomplete {
+		t.Fatalf("estimate overstated completeness for adaptive network work: %#v", got)
+	}
+}
+
 func TestBuildScanReportPreservesTypedTaskFailure(t *testing.T) {
 	failure := report.NewExecutionFailure(report.ErrorDeadlineExceeded, "http-analysis", "task timed out", true, context.DeadlineExceeded)
 	result := buildScanReport("typed-error-scan", "web", scanner.Plan{
@@ -724,6 +834,107 @@ func TestScanCommandRunsAdaptiveWebStagesAndPersistsExpandedPlan(t *testing.T) {
 		if result.Status != report.ExecutionCompleted {
 			t.Errorf("adaptive execution %s status=%s reason=%s", result.ModuleID, result.Status, result.Reason)
 		}
+	}
+}
+
+func TestBlackboxRunBudgetPausesAndPreservesWorkForResume(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+	if err := os.WriteFile(scopePath, []byte("engagement:\n  name: local run-budget fixture\n  authorized: true\ntargets:\n  domains: [app.example.test]\npolicy:\n  active_scanning: true\n  max_rate: 2\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [443]\n  allowed_methods: [HEAD, GET]\n  allowed_categories: [http]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var httpCalls, routeCalls, validationCalls int
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"http-analysis": scannerAdapterFunc(func(ctx context.Context, _ scanner.Task) scanner.ModuleResult {
+					httpCalls++
+					if httpCalls == 1 {
+						<-ctx.Done()
+						return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "synthetic fixture stopped at the overall run deadline"}
+					}
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
+				}),
+				"web-route-discovery": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+					routeCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}}}}
+				}),
+				"web-parameter-validation": scannerAdapterFunc(func(context.Context, scanner.Task) scanner.ModuleResult {
+					validationCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				}),
+			}, nil
+		},
+		OpenStore: storage.Open,
+		NewScanID: func() (string, error) { return "scan-20261228-budget-0123456789abcdef", nil },
+	}
+
+	scanCommand := newScanCommandWithDependencies(dependencies)
+	var firstOutput strings.Builder
+	scanCommand.SetOut(&firstOutput)
+	scanCommand.SetErr(&firstOutput)
+	runContext, cancelRun := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	scanCommand.SetContext(runContext)
+	scanCommand.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized"})
+	if err := scanCommand.Execute(); err != nil {
+		cancelRun()
+		t.Fatalf("budget-limited scan: %v; output=%s", err, firstOutput.String())
+	}
+	cancelRun()
+	if !strings.Contains(firstOutput.String(), "Audit paused with 1 resumable task(s) saved") ||
+		!strings.Contains(firstOutput.String(), "penta resume scan-20261228-budget-0123456789abcdef") ||
+		!strings.Contains(firstOutput.String(), "Known queued task-time envelope:") ||
+		!strings.Contains(firstOutput.String(), "not a wall-clock forecast") {
+		t.Fatalf("budget pause did not list saved work and resume command: %s", firstOutput.String())
+	}
+
+	store, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	saved, err := store.GetScan(context.Background(), "scan-20261228-budget-0123456789abcdef")
+	if err != nil || saved.Status != "paused" {
+		t.Fatalf("saved scan status = %q, err=%v; want paused", saved.Status, err)
+	}
+	firstReport, err := store.GetScanReport(context.Background(), saved.ID)
+	if err != nil {
+		t.Fatalf("load saved partial report: %v", err)
+	}
+	warningFound := false
+	for _, warning := range firstReport.Warnings {
+		warningFound = warningFound || warning == runBudgetExpiredWarning
+	}
+	if firstReport.ExecutionStatus != report.ExecutionPartial || !warningFound {
+		t.Fatalf("saved partial report = %#v", firstReport)
+	}
+	tasks, err := store.GetScanTasks(context.Background(), saved.ID)
+	if err != nil || len(tasks) != 1 || tasks[0].Status != string(report.ExecutionCancelled) {
+		t.Fatalf("saved task queue = %#v, err=%v; want one resumable cancelled task", tasks, err)
+	}
+
+	resumeCommand := newResumeCommandWithDependencies(dependencies)
+	var resumeOutput strings.Builder
+	resumeCommand.SetOut(&resumeOutput)
+	resumeCommand.SetErr(&resumeOutput)
+	resumeCommand.SetArgs([]string{saved.ID, "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resumeCommand.Execute(); err != nil {
+		t.Fatalf("resume paused audit: %v; output=%s", err, resumeOutput.String())
+	}
+	var resumed report.Report
+	if err := json.Unmarshal([]byte(resumeOutput.String()), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v", err)
+	}
+	if resumed.ID != saved.ID || resumed.ExecutionStatus != report.ExecutionCompleted {
+		t.Fatalf("resumed report = %#v, want completed report for selected scan %q", resumed, saved.ID)
+	}
+	if httpCalls != 2 || routeCalls != 1 || validationCalls != 1 {
+		t.Fatalf("resume call counts = http:%d route:%d validation:%d", httpCalls, routeCalls, validationCalls)
+	}
+	resumedScan, err := store.GetScan(context.Background(), saved.ID)
+	if err != nil || resumedScan.Status != "completed" {
+		t.Fatalf("resumed scan status = %q, err=%v; want completed", resumedScan.Status, err)
 	}
 }
 

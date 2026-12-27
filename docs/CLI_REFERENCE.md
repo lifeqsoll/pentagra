@@ -88,6 +88,17 @@ penta scan --profile blackbox-full --target https://AUTHORIZED_WEB_HOST \
   --ports 443 --scope SCOPE.yaml --ack-authorized --json
 ```
 
+`blackbox-full` has an overall run budget of 90 minutes by default. Set `--run-budget` from 90m through 180m to change it. If the budget expires, PENTAGRA saves completed results and pending task checkpoints, marks the report partial, and prints a resume command in text mode. It also reports the remaining eligible task count and the sum of their configured task timeouts. Adapter request counts and future adaptive work remain unknown, so this is a task-budget envelope, not a wall-clock forecast. Resume the same scan ID with the current scope and authorization acknowledgement; each resume run receives a fresh 90-minute budget by default, or a new value from 90m through 180m.
+
+```sh
+penta scan --profile blackbox-full --target https://AUTHORIZED_WEB_HOST \
+  --ports 443 --scope SCOPE.yaml --ack-authorized --run-budget 150m
+
+penta resume SCAN_ID --scope SCOPE.yaml --ack-authorized --run-budget 120m
+```
+
+`--run-budget` is only available for `blackbox-full`. A paused audit is not resumed automatically; use the saved scan ID and reauthorize the current scope before continuing.
+
 ```sh
 penta scan --profile rest-api --target https://AUTHORIZED_API_HOST \
   --modules web-route-discovery --ports 443 --scope SCOPE.yaml \

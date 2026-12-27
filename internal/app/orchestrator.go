@@ -48,6 +48,100 @@ import (
 
 const maxScanTargetFile = 1 << 20
 
+const (
+	defaultBlackboxRunBudget = 90 * time.Minute
+	maxBlackboxRunBudget     = 180 * time.Minute
+	runBudgetExpiredWarning  = "Overall run budget expired; incomplete tasks were preserved for resume."
+)
+
+func resolveBlackboxRunBudget(profileID string, requested time.Duration, changed bool) (time.Duration, error) {
+	if profileID != "blackbox-full" {
+		if changed {
+			return 0, errors.New("--run-budget is currently available only for the blackbox-full profile")
+		}
+		return 0, nil
+	}
+	if requested < defaultBlackboxRunBudget || requested > maxBlackboxRunBudget {
+		return 0, fmt.Errorf("--run-budget must be between %s and %s", defaultBlackboxRunBudget, maxBlackboxRunBudget)
+	}
+	return requested, nil
+}
+
+func scanRunContext(parent context.Context, budget time.Duration) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	if budget <= 0 {
+		return parent, func() {}
+	}
+	return context.WithTimeout(parent, budget)
+}
+
+func durationMilliseconds(duration time.Duration) int64 {
+	if duration <= 0 {
+		return 0
+	}
+	return duration.Milliseconds()
+}
+
+func incompleteTaskCount(plan scanner.Plan, results map[string]scanner.TaskResult) int {
+	incomplete := 0
+	for _, task := range plan.Tasks {
+		result, ok := results[task.ID]
+		if !ok || result.Status != report.ExecutionCompleted {
+			incomplete++
+		}
+	}
+	return incomplete
+}
+
+func resumeEligibleTaskCount(plan scanner.Plan, results map[string]scanner.TaskResult) int {
+	eligible := 0
+	for _, task := range plan.Tasks {
+		if task.InitialStatus != "" {
+			continue
+		}
+		result, ok := results[task.ID]
+		if !ok || result.Status != report.ExecutionCompleted {
+			eligible++
+		}
+	}
+	return eligible
+}
+
+func estimateResumeWork(plan scanner.Plan, results map[string]scanner.TaskResult) scanner.PlanWorkEstimate {
+	queued := plan
+	queued.Tasks = make([]scanner.Task, 0, resumeEligibleTaskCount(plan, results))
+	for _, task := range plan.Tasks {
+		if task.InitialStatus != "" {
+			continue
+		}
+		result, ok := results[task.ID]
+		if !ok || result.Status != report.ExecutionCompleted {
+			queued.Tasks = append(queued.Tasks, task)
+		}
+	}
+	return scanner.EstimatePlanWork(queued, scanner.SchedulerLimits{})
+}
+
+func statusAfterRunBudgetExpiry(plan scanner.Plan, results map[string]scanner.TaskResult) string {
+	if incompleteTaskCount(plan, results) == 0 {
+		return "completed"
+	}
+	if resumeEligibleTaskCount(plan, results) > 0 {
+		return "paused"
+	}
+	return "partial"
+}
+
+func markRunBudgetExpired(finalReport *report.Report, resumableTasks int) {
+	if finalReport == nil || resumableTasks <= 0 {
+		return
+	}
+	finalReport.ExecutionStatus = report.ExecutionPartial
+	finalReport.Warnings = appendUniqueStrings(finalReport.Warnings, runBudgetExpiredWarning)
+}
+
 type scanDependencies struct {
 	Adapters                func(workspace string) (map[string]scanner.Adapter, error)
 	OpenStore               func(path string) (*storage.Store, error)
@@ -68,6 +162,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
+	runBudget := defaultBlackboxRunBudget
 	var dryRun, localMode, ackAuthorized, postConsent, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "scan",
@@ -77,6 +172,10 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 			if strings.TrimSpace(profileID) == "" {
 				return errors.New("scan requires --profile")
 			}
+			selectedRunBudget, err := resolveBlackboxRunBudget(profileID, runBudget, cmd.Flags().Changed("run-budget"))
+			if err != nil {
+				return err
+			}
 			if profileID == "postgresql" {
 				configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, !dryRun, os.Getenv)
 				if err != nil {
@@ -84,7 +183,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 				}
 				dependencies = configured
 			}
-			return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath, dkimSelectors, axfrZone)
+			return runOrchestratedScan(cmd, dependencies, profileID, localMode, targetInputs, targetFile, modulesToRun, excludedModules, portInputs, preset, threads, rate, timeout, selectedRunBudget, dryRun, scopeFile, ackAuthorized, jsonOutput, outputPath, dkimSelectors, axfrZone)
 		},
 	}
 	command.Flags().StringVarP(&profileID, "profile", "p", "", "Profile from the built-in catalog")
@@ -97,6 +196,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	command.Flags().IntVar(&threads, "threads", 0, "Maximum task concurrency; cannot exceed the scope limit")
 	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed the scope limit")
 	command.Flags().DurationVar(&timeout, "timeout", 0, "Maximum task timeout; cannot exceed the module limit")
+	command.Flags().DurationVar(&runBudget, "run-budget", defaultBlackboxRunBudget, "Overall blackbox-full run budget (90m to 180m); resumes use a fresh budget")
 	command.Flags().StringArrayVar(&portInputs, "ports", nil, "TCP ports or ranges, for example 80,443,8000-8010")
 	command.Flags().BoolVar(&dryRun, "dry-run", false, "Validate and print the plan without running adapters or creating a scan record")
 	command.Flags().BoolVar(&localMode, "local", false, "Run a local read-only profile against the local host")
@@ -112,7 +212,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	return command
 }
 
-func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string, dkimSelectors []string, axfrZone string) error {
+func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, profileID string, localMode bool, targetInputs []string, targetFile string, include, exclude, portInputs []string, preset string, threads, rate int, timeout, runBudget time.Duration, dryRun bool, scopeFile string, ackAuthorized, jsonOutput bool, outputPath string, dkimSelectors []string, axfrZone string) error {
 	if profileID == "" {
 		return errors.New("orchestrated scan requires --profile")
 	}
@@ -245,21 +345,34 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 		return fmt.Errorf("create scan %s record: %w", scanID, err)
 	}
 	results := make(map[string]scanner.TaskResult)
+	runCtx, cancelRun := scanRunContext(cmd.Context(), runBudget)
+	defer cancelRun()
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
-	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
-	plan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(cmd.Context(), finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	checkpointPersistence, persistErr := scheduleAndPersist(runCtx, finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	plan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(runCtx, finalizationBudget, store, scanID, engagementID, plan.ExecutionAttempt, plan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
 	checkpointPersistence += adaptivePersistence
 	persistErr = errors.Join(persistErr, adaptiveErr)
 	finalizationStarted := time.Now()
-	status := scanStatus(cmd.Context(), results)
+	status := scanStatus(runCtx, results)
+	incompleteTasks := incompleteTaskCount(plan, results)
+	resumableTasks := resumeEligibleTaskCount(plan, results)
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		status = statusAfterRunBudgetExpiry(plan, results)
+	}
 	finalReport := buildScanReport(scanID, profileID, plan, results, dependencies.AppVersion)
-	summary := scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results)}
+	var continuationEstimate *scanner.PlanWorkEstimate
+	if status == "paused" {
+		markRunBudgetExpired(&finalReport, resumableTasks)
+		estimate := estimateResumeWork(plan, results)
+		continuationEstimate = &estimate
+	}
+	summary := scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results), IncompleteTaskCount: incompleteTasks, ResumeEligibleTaskCount: resumableTasks, RunBudgetMS: durationMilliseconds(runBudget), ContinuationEstimate: continuationEstimate}
 	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, engagementID, status, summary, checkpointPersistence, finalizationStarted, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("scan %s: persist progress: %w", scanID, persistErr)
 	}
-	return writeScanResult(cmd, finalReport, outputPath, jsonOutput)
+	return writeScanResultWithResumeNotice(cmd, finalReport, outputPath, jsonOutput, status, resumableTasks, continuationEstimate)
 }
 
 func supportsLocalPlannerProfile(profileID string) bool {
@@ -280,6 +393,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
+	runBudget := defaultBlackboxRunBudget
 	var ackAuthorized, postConsent, jsonOutput bool
 	command := &cobra.Command{
 		Use:   "resume SCAN_ID",
@@ -298,12 +412,15 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 			if cmd.Flags().Changed("threads") && threads == 0 || cmd.Flags().Changed("rate") && rate == 0 || cmd.Flags().Changed("timeout") && timeout == 0 {
 				return errors.New("resume --threads, --rate, and --timeout must be positive when specified")
 			}
+			if cmd.Flags().Changed("run-budget") && (runBudget < defaultBlackboxRunBudget || runBudget > maxBlackboxRunBudget) {
+				return fmt.Errorf("resume --run-budget must be between %s and %s", defaultBlackboxRunBudget, maxBlackboxRunBudget)
+			}
 			configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, true, os.Getenv)
 			if err != nil {
 				return err
 			}
 			dependencies = configured
-			return resumeScan(cmd, dependencies, args[0], scopeFile, threads, rate, timeout, jsonOutput, outputPath)
+			return resumeScan(cmd, dependencies, args[0], scopeFile, threads, rate, timeout, runBudget, cmd.Flags().Changed("run-budget"), jsonOutput, outputPath)
 		},
 	}
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the current YAML authorization scope file")
@@ -312,6 +429,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	command.Flags().IntVar(&threads, "threads", 0, "Maximum concurrency; cannot exceed either scope limit")
 	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed either scope limit")
 	command.Flags().DurationVar(&timeout, "timeout", 0, "Task timeout; cannot exceed the saved limit")
+	command.Flags().DurationVar(&runBudget, "run-budget", defaultBlackboxRunBudget, "Overall blackbox-full resume budget (90m to 180m)")
 	command.Flags().StringVar(&pgUser, "pg-user", pgUser, "Explicit PostgreSQL role for passwordless startup metadata and the read-only audit")
 	command.Flags().StringVar(&pgDatabase, "pg-database", pgDatabase, "Explicit PostgreSQL database for startup metadata and the read-only audit")
 	command.Flags().StringVar(&pgPasswordEnv, "pg-password-env", pgPasswordEnv, "Environment variable containing the PostgreSQL password; its value is never persisted")
@@ -320,7 +438,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	return command
 }
 
-func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scopeFile string, threads, rate int, timeout time.Duration, jsonOutput bool, outputPath string) error {
+func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scopeFile string, threads, rate int, timeout, requestedRunBudget time.Duration, runBudgetChanged, jsonOutput bool, outputPath string) error {
 	currentScope, currentScopeYAML, err := readScopeDocument(scopeFile)
 	if err != nil {
 		return err
@@ -341,6 +459,10 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	saved, err := store.GetScan(cmd.Context(), scanID)
 	if err != nil {
 		return fmt.Errorf("load scan %q: %w", scanID, err)
+	}
+	runBudget, err := resolveBlackboxRunBudget(saved.ProfileID, requestedRunBudget, runBudgetChanged)
+	if err != nil {
+		return err
 	}
 	var savedScope scope.Scope
 	if savedScope, err = scope.Parse(strings.NewReader(saved.ScopeYAML)); err != nil {
@@ -594,22 +716,35 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	}
 	finalizationBudget := newScanFinalizationBudget(cmd.Context())
 	defer finalizationBudget.Close()
-	checkpointPersistence, persistErr := scheduleAndPersist(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
-	fullPlan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(cmd.Context(), finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, fullPlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	runCtx, cancelRun := scanRunContext(cmd.Context(), runBudget)
+	defer cancelRun()
+	checkpointPersistence, persistErr := scheduleAndPersist(runCtx, finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, basePlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
+	fullPlan, adaptivePersistence, adaptiveErr := runAdaptiveWebStages(runCtx, finalizationBudget, store, scanID, saved.EngagementID, attemptNumber, fullPlan, adapters, scanner.SchedulerLimits{Concurrency: threads, Rate: rate}, results, dependencies.AppVersion)
 	checkpointPersistence += adaptivePersistence
 	persistErr = errors.Join(persistErr, adaptiveErr)
 	finalizationStarted := time.Now()
-	status := scanStatus(cmd.Context(), results)
+	status := scanStatus(runCtx, results)
+	incompleteTasks := incompleteTaskCount(fullPlan, results)
+	resumableTasks := resumeEligibleTaskCount(fullPlan, results)
+	if errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+		status = statusAfterRunBudgetExpiry(fullPlan, results)
+	}
 	if status == "completed" && len(basePlan.Tasks) == 0 {
 		status = "completed"
 	}
 	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
-	summary := scanSummary{Status: status, TaskCount: len(fullPlan.Tasks), ResultCount: len(results)}
+	var continuationEstimate *scanner.PlanWorkEstimate
+	if status == "paused" {
+		markRunBudgetExpired(&finalReport, resumableTasks)
+		estimate := estimateResumeWork(fullPlan, results)
+		continuationEstimate = &estimate
+	}
+	summary := scanSummary{Status: status, TaskCount: len(fullPlan.Tasks), ResultCount: len(results), IncompleteTaskCount: incompleteTasks, ResumeEligibleTaskCount: resumableTasks, RunBudgetMS: durationMilliseconds(runBudget), ContinuationEstimate: continuationEstimate}
 	persistErr = errors.Join(persistErr, finalizeScanReport(finalizationBudget, store, scanID, saved.EngagementID, status, summary, checkpointPersistence, finalizationStarted, finalReport))
 	if persistErr != nil {
 		return fmt.Errorf("resume %s: persist progress: %w", scanID, persistErr)
 	}
-	return writeScanResult(cmd, finalReport, outputPath, jsonOutput)
+	return writeScanResultWithResumeNotice(cmd, finalReport, outputPath, jsonOutput, status, resumableTasks, continuationEstimate)
 }
 
 func failStartedResume(store *storage.Store, scanID string, cause error) error {
@@ -624,11 +759,15 @@ func failStartedResume(store *storage.Store, scanID string, cause error) error {
 }
 
 type scanSummary struct {
-	Status                 string `json:"status"`
-	TaskCount              int    `json:"task_count"`
-	ResultCount            int    `json:"result_count"`
-	PersistenceDurationNS  *int64 `json:"persistence_duration_ns,omitempty"`
-	FinalizationDurationNS *int64 `json:"finalization_duration_ns,omitempty"`
+	Status                  string                    `json:"status"`
+	TaskCount               int                       `json:"task_count"`
+	ResultCount             int                       `json:"result_count"`
+	IncompleteTaskCount     int                       `json:"incomplete_task_count,omitempty"`
+	ResumeEligibleTaskCount int                       `json:"resume_eligible_task_count,omitempty"`
+	RunBudgetMS             int64                     `json:"run_budget_ms,omitempty"`
+	ContinuationEstimate    *scanner.PlanWorkEstimate `json:"continuation_estimate,omitempty"`
+	PersistenceDurationNS   *int64                    `json:"persistence_duration_ns,omitempty"`
+	FinalizationDurationNS  *int64                    `json:"finalization_duration_ns,omitempty"`
 }
 
 func openScanStore(dependencies scanDependencies, root string) (*storage.Store, error) {
@@ -1743,6 +1882,31 @@ func mergeStrings(existing, incoming []string) []string {
 	return merged
 }
 
+func writeScanResultWithResumeNotice(cmd *cobra.Command, scanReport report.Report, outputPath string, jsonOutput bool, status string, resumableTasks int, estimate *scanner.PlanWorkEstimate) error {
+	if err := writeScanResult(cmd, scanReport, outputPath, jsonOutput); err != nil {
+		return err
+	}
+	if status != "paused" || jsonOutput || resumableTasks <= 0 {
+		return nil
+	}
+	_, err := fmt.Fprintf(cmd.OutOrStdout(), "Audit paused with %d resumable task(s) saved. Resume this audit with: penta resume %s --scope SCOPE.yaml --ack-authorized (optional --run-budget 90m to 180m)\n", resumableTasks, security.EscapeTerminalControls(scanReport.ID))
+	if err != nil {
+		return err
+	}
+	if estimate == nil {
+		return nil
+	}
+	_, err = fmt.Fprintf(cmd.OutOrStdout(), "%s\n", continuationEstimateNotice(*estimate))
+	return err
+}
+
+func continuationEstimateNotice(estimate scanner.PlanWorkEstimate) string {
+	if estimate.UnbudgetedTasks > 0 {
+		return fmt.Sprintf("Known queued task-time envelope: %s across configured task timeouts; %d task(s) have no positive task budget. Adapter request volume and future blackbox-full work are unknown; this is not a wall-clock forecast.", estimate.TaskTimeoutEnvelope, estimate.UnbudgetedTasks)
+	}
+	return fmt.Sprintf("Known queued task-time envelope: %s across configured task timeouts. Adapter request volume and future blackbox-full work are unknown; this is not a wall-clock forecast.", estimate.TaskTimeoutEnvelope)
+}
+
 func writeScanResult(cmd *cobra.Command, scanReport report.Report, outputPath string, jsonOutput bool) error {
 	if outputPath != "" {
 		written, err := writeAuditReport(outputPath, scanReport)
@@ -2037,7 +2201,10 @@ func moduleToolID(moduleID string) string {
 }
 
 func scanStatus(ctx context.Context, results map[string]scanner.TaskResult) string {
-	if ctx.Err() != nil {
+	if ctx != nil && ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			return "paused"
+		}
 		return "cancelled"
 	}
 	partial := false

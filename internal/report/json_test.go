@@ -919,13 +919,15 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 	if strings.Contains(output.String(), raw) {
 		t.Error("opaque secret in JSON")
 	}
-	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical} {
-		output.Reset()
-		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: variant, Language: ReportLanguageAll}); err != nil {
-			t.Fatal(err)
-		}
-		if strings.Contains(output.String(), raw) {
-			t.Errorf("opaque secret in %s Markdown", variant)
+	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical, ReportVariantBoth} {
+		for _, language := range []ReportLanguage{ReportLanguageEnglish, ReportLanguageRussian, ReportLanguageAll} {
+			output.Reset()
+			if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: variant, Language: language}); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(output.String(), raw) {
+				t.Errorf("opaque secret in %s/%s Markdown", variant, language)
+			}
 		}
 	}
 	safe := CanonicalizeReport(input)
@@ -953,5 +955,160 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 	}
 	if input.Evidence[0].Content != raw || input.Evidence[0].Metadata["body"] != raw {
 		t.Error("mutated input")
+	}
+}
+
+func TestImportedEvidenceDoesNotExportRawRoutes(t *testing.T) {
+	const route = "/admin/private-fixture-route-7f3a9c"
+	const absoluteRoute = "https://app.example.test/admin/private-fixture-route-7f3a9c?token=private-import-token"
+	const protocolRelativeRoute = "//app.example.test/admin/private-fixture-route-7f3a9c?tenant=private-tenant"
+	input := MarkImported(Report{
+		GeneratedAt: testTime(),
+		Evidence: []Evidence{{
+			ID: "imported-route-evidence", Kind: "http", SourceTool: "fixture-importer",
+			Summary:   "Observed route " + route + " at " + absoluteRoute + " and " + protocolRelativeRoute,
+			Content:   "Imported response referenced " + route + ", " + absoluteRoute + ", and " + protocolRelativeRoute,
+			SubjectID: route, ObservedValue: route, Interpretation: "Imported route " + route,
+			UpstreamConfidence:  "route:" + route,
+			ConfidenceRationale: "Fixture saw " + absoluteRoute,
+			Metadata: map[string]any{
+				"route": route, "method": "GET", "probe_class": "route_discovery",
+				"response_summary": "200 OK",
+			},
+		}},
+	})
+
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	for _, sensitive := range []string{route, "app.example.test/admin", "private-import-token", "private-tenant"} {
+		if strings.Contains(output.String(), sensitive) {
+			t.Fatalf("JSON report exposed imported route detail %q: %s", sensitive, output.String())
+		}
+	}
+	if !strings.Contains(output.String(), "https://app.example.test [ROUTE REDACTED]") {
+		t.Fatalf("safe imported origin was not retained with its route removed: %s", output.String())
+	}
+
+	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical, ReportVariantBoth} {
+		for _, language := range []ReportLanguage{ReportLanguageEnglish, ReportLanguageRussian, ReportLanguageAll} {
+			output.Reset()
+			if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: variant, Language: language}); err != nil {
+				t.Fatalf("WriteMarkdownWithOptions(%s, %s): %v", variant, language, err)
+			}
+			for _, sensitive := range []string{route, "app.example.test/admin", "private-import-token"} {
+				if strings.Contains(output.String(), sensitive) {
+					t.Errorf("%s/%s Markdown exposed imported route detail %q", variant, language, sensitive)
+				}
+			}
+		}
+	}
+}
+
+func TestImportedEvidenceDoesNotExportNestedRawRoutes(t *testing.T) {
+	const route = "/admin/private-nested-fixture-route-c48e1d"
+	input := MarkImported(Report{
+		GeneratedAt: testTime(),
+		Evidence: []Evidence{{
+			ID: "imported-nested-route-evidence", Kind: "http", SourceTool: "fixture-importer",
+			Metadata: map[string]any{
+				"discovery":     map[string]any{"route": route, "method": "GET"},
+				"history":       []any{map[string]any{"path": route, "status": 200}},
+				"typed_history": []map[string]any{{"url_path": route, "status": "200"}},
+				"typed_fields":  []map[string]string{{"request_url": route, "method": "GET"}},
+				"route_url":     route,
+				"target_url":    route,
+				"observed_path": route,
+				"route_count":   3,
+				"request_count": 4,
+				"description":   "Observed imported endpoint " + route,
+				"notes":         []string{"Route evidence: " + route},
+				"colon_note":    "route:" + route,
+			},
+		}},
+	})
+
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	if strings.Contains(output.String(), route) {
+		t.Fatalf("JSON report exposed nested imported route %q: %s", route, output.String())
+	}
+	if !strings.Contains(output.String(), `"route_count": 3`) || !strings.Contains(output.String(), `"request_count": 4`) {
+		t.Fatalf("route/request counts were removed with location data: %s", output.String())
+	}
+	discovery := input.Evidence[0].Metadata["discovery"].(map[string]any)
+	if discovery["route"] != route {
+		t.Fatal("report serialization mutated caller-owned nested metadata")
+	}
+	if typedHistory := input.Evidence[0].Metadata["typed_history"].([]map[string]any); typedHistory[0]["url_path"] != route {
+		t.Fatal("report serialization mutated caller-owned typed history")
+	}
+	if typedFields := input.Evidence[0].Metadata["typed_fields"].([]map[string]string); typedFields[0]["request_url"] != route {
+		t.Fatal("report serialization mutated caller-owned typed fields")
+	}
+	if input.Evidence[0].Metadata["description"] != "Observed imported endpoint "+route {
+		t.Fatal("report serialization mutated caller-owned metadata text")
+	}
+	if notes := input.Evidence[0].Metadata["notes"].([]string); notes[0] != "Route evidence: "+route {
+		t.Fatal("report serialization mutated caller-owned metadata strings")
+	}
+}
+
+func TestImportedEvidenceRouteIDIsRemappedWithoutBreakingReferences(t *testing.T) {
+	const routeID = "/admin/private-evidence-id-2b50af"
+	input := sampleReport()
+	input.Evidence[0].ID = routeID
+	input.Assets[0].EvidenceIDs = []string{routeID}
+	input.Findings[0].EvidenceID = routeID
+	input.Findings[0].EvidenceIDs = []string{routeID}
+	input.Relations = []Relation{{
+		ID: "relation-1", FromID: "asset-1", ToID: "finding-1", Type: RelationFoundBy,
+		Source: "fixture", EvidenceIDs: []string{routeID}, ConfidenceClass: ConfidenceUnknown, VerificationStatus: VerificationUnknown,
+	}}
+	input.ModuleExecutions = []ModuleExecution{{
+		ID: "execution-1", ModuleID: "http-analysis", Status: ExecutionCompleted,
+		Checks: []CheckResult{{ID: "http-root", Name: "GET /", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{routeID}}},
+	}}
+	input.SensitiveEvidence = []SensitiveEvidenceSummary{{
+		EvidenceID: routeID, ModuleID: "http-analysis", Experiment: "fixture-check", URL: "https://app.example.test/", Field: "query",
+		Category: "credential exposure", Severity: "low", FingerprintSHA256: strings.Repeat("b", 64), Recommendation: "Review the fixture finding.",
+	}}
+	input = MarkImported(input)
+
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatalf("WriteJSON(): %v", err)
+	}
+	if strings.Contains(output.String(), routeID) {
+		t.Fatalf("JSON report exposed imported route in evidence ID: %s", output.String())
+	}
+	var decoded Report
+	if err := json.Unmarshal(output.Bytes(), &decoded); err != nil {
+		t.Fatalf("decode sanitized JSON report: %v", err)
+	}
+	if len(decoded.Evidence) != 1 || decoded.Evidence[0].ID == "" || decoded.Evidence[0].ID == routeID {
+		t.Fatalf("imported evidence ID was not safely remapped: %#v", decoded.Evidence)
+	}
+	if decoded.Assets[0].EvidenceIDs[0] != decoded.Evidence[0].ID ||
+		decoded.Findings[0].EvidenceID != decoded.Evidence[0].ID || decoded.Findings[0].EvidenceIDs[0] != decoded.Evidence[0].ID {
+		t.Fatalf("evidence references were not kept consistent after ID remapping: %#v", decoded)
+	}
+	if decoded.Relations[0].EvidenceIDs[0] != decoded.Evidence[0].ID ||
+		decoded.ModuleExecutions[0].Checks[0].EvidenceIDs[0] != decoded.Evidence[0].ID ||
+		decoded.SensitiveEvidence[0].EvidenceID != decoded.Evidence[0].ID {
+		t.Fatalf("non-finding evidence references were not kept consistent after ID remapping: %#v", decoded)
+	}
+	if input.Evidence[0].ID != routeID || input.Assets[0].EvidenceIDs[0] != routeID || input.Findings[0].EvidenceID != routeID {
+		t.Fatal("canonical report export mutated the caller-owned imported report")
+	}
+	var repeated bytes.Buffer
+	if err := WriteJSON(&repeated, input); err != nil {
+		t.Fatalf("repeat WriteJSON(): %v", err)
+	}
+	if !bytes.Equal(output.Bytes(), repeated.Bytes()) {
+		t.Fatal("imported evidence ID remapping was not stable across exports")
 	}
 }

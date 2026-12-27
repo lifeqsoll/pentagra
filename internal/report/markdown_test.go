@@ -664,6 +664,18 @@ func TestLocalizedExecutionStatusesAndRate(t *testing.T) {
 	}
 }
 
+func TestRunBudgetPauseWarningIsLocalized(t *testing.T) {
+	input := sampleReport()
+	input.Warnings = []string{"Overall run budget expired; incomplete tasks were preserved for resume."}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantClient, Language: ReportLanguageRussian}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(): %v", err)
+	}
+	if strings.Contains(output.String(), input.Warnings[0]) || !strings.Contains(output.String(), "Общий лимит времени истёк; незавершённые задачи сохранены для продолжения аудита") {
+		t.Fatalf("run-budget warning was not rendered in Russian: %s", output.String())
+	}
+}
+
 func TestTechnicalReportSeparatesExecutionStatusFromCoverage(t *testing.T) {
 	input := sampleReport()
 	input.ExecutionStatus = ExecutionCancelled

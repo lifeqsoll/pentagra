@@ -1494,6 +1494,7 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 	translations := map[string]string{
 		CoverageLimitation(CoverageFull): labelsFor(ReportLanguageRussian)["full_notice"],
 		"Coverage is partial; absence of findings does not establish that no issues exist.":           "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
+		"Overall run budget expired; incomplete tasks were preserved for resume.":                     "Общий лимит времени истёк; незавершённые задачи сохранены для продолжения аудита.",
 		"No required checks completed; absence of findings does not establish that no issues exist.":  "Обязательные проверки не завершены; отсутствие находок не доказывает отсутствие проблем.",
 		"Per-check coverage is unknown; absence of findings does not establish that no issues exist.": "Покрытие отдельных проверок неизвестно; отсутствие находок не доказывает отсутствие проблем.",
 		"The claim is based on a statement made by the observed service and may be spoofed.":          "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано.",

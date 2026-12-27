@@ -246,6 +246,12 @@ func sanitize(report Report) Report {
 	for _, summary := range report.SensitiveEvidence {
 		sensitiveIDs[summary.EvidenceID] = true
 	}
+	reservedEvidenceIDs := make(map[string]struct{}, len(report.Evidence))
+	for _, evidence := range report.Evidence {
+		reservedEvidenceIDs[security.Redact(evidence.ID)] = struct{}{}
+	}
+	generatedEvidenceIDs := make(map[string]struct{})
+	importedEvidenceIDRemap := make(map[string]string)
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
 		evidence := &report.Evidence[i]
@@ -259,6 +265,13 @@ func sanitize(report Report) Report {
 		}
 		normalizeAssessment(&evidence.ConfidenceClass, &evidence.ConfidenceRationale, &evidence.VerificationStatus)
 		evidence.ID = security.Redact(evidence.ID)
+		if evidence.Imported {
+			if sanitizedID := omitImportedRouteText(evidence.ID); sanitizedID != evidence.ID {
+				newID := safeImportedEvidenceID(evidence.ID, reservedEvidenceIDs, generatedEvidenceIDs)
+				importedEvidenceIDRemap[evidence.ID] = newID
+				evidence.ID = newID
+			}
+		}
 		evidence.Kind = security.Redact(evidence.Kind)
 		evidence.SourceTool = security.Redact(evidence.SourceTool)
 		evidence.CollectorID = security.Redact(evidence.CollectorID)
@@ -273,6 +286,15 @@ func sanitize(report Report) Report {
 		evidence.VerificationStatus = VerificationStatus(security.Redact(string(evidence.VerificationStatus)))
 		evidence.Summary = security.Redact(evidence.Summary)
 		evidence.Content = security.Redact(evidence.Content)
+		if evidence.Imported {
+			evidence.SubjectID = omitImportedRouteText(evidence.SubjectID)
+			evidence.ObservedValue = omitImportedRouteText(evidence.ObservedValue)
+			evidence.Interpretation = omitImportedRouteText(evidence.Interpretation)
+			evidence.UpstreamConfidence = omitImportedRouteText(evidence.UpstreamConfidence)
+			evidence.ConfidenceRationale = omitImportedRouteText(evidence.ConfidenceRationale)
+			evidence.Summary = omitImportedRouteText(evidence.Summary)
+			evidence.Content = omitImportedRouteText(evidence.Content)
+		}
 		evidence.Redaction = EvidenceRedaction{Applied: true, Policy: EvidenceRedactionPolicyV1}
 		if evidence.Content == "" {
 			evidence.SHA256 = ""
@@ -281,6 +303,9 @@ func sanitize(report Report) Report {
 			evidence.SHA256 = hex.EncodeToString(digest[:])
 		}
 		evidence.Metadata = security.RedactMap(evidence.Metadata)
+		if evidence.Imported {
+			evidence.Metadata = omitImportedRouteMetadata(evidence.Metadata)
+		}
 	}
 	report.SensitiveEvidence = append([]SensitiveEvidenceSummary(nil), report.SensitiveEvidence...)
 	for i := range report.SensitiveEvidence {
@@ -307,6 +332,7 @@ func sanitize(report Report) Report {
 		report.RetestResults[i].Status = security.Redact(report.RetestResults[i].Status)
 		report.RetestResults[i].Notes = security.Redact(report.RetestResults[i].Notes)
 	}
+	remapImportedEvidenceReferences(&report, importedEvidenceIDRemap)
 	canonicalFindings, findingIDRemap := canonicalizeFindings(report.Findings)
 	report.Findings = canonicalFindings
 	report.Relations = canonicalizeRelations(report.Relations, findingIDRemap)
@@ -317,6 +343,170 @@ func sanitize(report Report) Report {
 	}
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	return report
+}
+
+func omitImportedRouteMetadata(metadata map[string]any) map[string]any {
+	if metadata == nil {
+		return nil
+	}
+	result := make(map[string]any, len(metadata))
+	for key := range metadata {
+		if importedRouteMetadataKey(key) {
+			continue
+		}
+		result[key] = omitImportedRouteMetadataValue(metadata[key])
+	}
+	if len(result) == 0 {
+		return nil
+	}
+	return result
+}
+
+func importedRouteMetadataKey(key string) bool {
+	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "", ".", "", " ", "").Replace(key))
+	if normalized == "" {
+		return false
+	}
+	for _, aggregateSuffix := range []string{"count", "total", "limit", "budget", "depth", "index", "number", "size"} {
+		if strings.HasSuffix(normalized, aggregateSuffix) {
+			return false
+		}
+	}
+	if normalized == "request" || normalized == "requests" || normalized == "reproductionnotes" {
+		return true
+	}
+	for _, locationToken := range []string{"route", "path", "url", "uri", "endpoint", "location", "href", "link"} {
+		if strings.Contains(normalized, locationToken) {
+			return true
+		}
+	}
+	return false
+}
+
+var (
+	importedHTTPURLPattern   = regexp.MustCompile(`(?i)(?:https?://|//)[^\s<>"']+`)
+	importedRoutePathPattern = regexp.MustCompile(`(^|[\s(:\[{=])(/(?:[A-Za-z0-9._~%!$&'()*+,;=:@-]+/?)+(?:[?#][^\s<>"']*)?)`)
+)
+
+func omitImportedRouteText(value string) string {
+	value = importedHTTPURLPattern.ReplaceAllStringFunc(value, func(raw string) string {
+		location, err := url.Parse(raw)
+		if err != nil || location.Hostname() == "" || (location.Scheme != "" && location.Scheme != "http" && location.Scheme != "https") {
+			return "[URL REDACTED]"
+		}
+		origin := security.Redact("//" + location.Host)
+		if location.Scheme != "" {
+			origin = security.Redact(location.Scheme + "://" + location.Host)
+		}
+		if location.Path == "" && location.RawQuery == "" && location.Fragment == "" {
+			return origin
+		}
+		return origin + " [ROUTE REDACTED]"
+	})
+	return importedRoutePathPattern.ReplaceAllString(value, "$1[ROUTE REDACTED]")
+}
+
+func safeImportedEvidenceID(value string, reserved, generated map[string]struct{}) string {
+	digest := sha256.Sum256([]byte(value))
+	base := "imported-evidence-" + hex.EncodeToString(digest[:])
+	for suffix := 0; ; suffix++ {
+		candidate := base
+		if suffix > 0 {
+			candidate = fmt.Sprintf("%s-%d", base, suffix)
+		}
+		_, reservedCollision := reserved[candidate]
+		_, generatedCollision := generated[candidate]
+		if !reservedCollision && !generatedCollision {
+			generated[candidate] = struct{}{}
+			return candidate
+		}
+	}
+}
+
+func remapImportedEvidenceReferences(input *Report, remap map[string]string) {
+	if input == nil || len(remap) == 0 {
+		return
+	}
+	remapReference := func(value string) string {
+		if replacement := remap[value]; replacement != "" {
+			return replacement
+		}
+		return value
+	}
+	remapReferences := func(values []string) {
+		for index := range values {
+			values[index] = remapReference(values[index])
+		}
+	}
+	for index := range input.Assets {
+		remapReferences(input.Assets[index].EvidenceIDs)
+		for serviceIndex := range input.Assets[index].Services {
+			remapReferences(input.Assets[index].Services[serviceIndex].EvidenceIDs)
+		}
+	}
+	for index := range input.Findings {
+		input.Findings[index].EvidenceID = remapReference(input.Findings[index].EvidenceID)
+		remapReferences(input.Findings[index].EvidenceIDs)
+		remapReferences(input.Findings[index].LifecycleEvidenceIDs)
+	}
+	for index := range input.Relations {
+		remapReferences(input.Relations[index].EvidenceIDs)
+	}
+	for index := range input.ModuleExecutions {
+		for checkIndex := range input.ModuleExecutions[index].Checks {
+			remapReferences(input.ModuleExecutions[index].Checks[checkIndex].EvidenceIDs)
+		}
+	}
+	for index := range input.SensitiveEvidence {
+		input.SensitiveEvidence[index].EvidenceID = remapReference(input.SensitiveEvidence[index].EvidenceID)
+	}
+}
+
+func omitImportedRouteMetadataValue(value any) any {
+	switch typed := value.(type) {
+	case string:
+		return omitImportedRouteText(typed)
+	case map[string]any:
+		return omitImportedRouteMetadata(typed)
+	case map[string]string:
+		result := make(map[string]string, len(typed))
+		for key, item := range typed {
+			if !importedRouteMetadataKey(key) {
+				result[key] = omitImportedRouteText(item)
+			}
+		}
+		if len(result) == 0 {
+			return nil
+		}
+		return result
+	case []string:
+		result := make([]string, len(typed))
+		for index, item := range typed {
+			result[index] = omitImportedRouteText(item)
+		}
+		return result
+	case []any:
+		result := make([]any, len(typed))
+		for index, item := range typed {
+			result[index] = omitImportedRouteMetadataValue(item)
+		}
+		return result
+	case []map[string]any:
+		result := make([]map[string]any, len(typed))
+		for index, item := range typed {
+			result[index] = omitImportedRouteMetadata(item)
+		}
+		return result
+	case []map[string]string:
+		result := make([]map[string]string, len(typed))
+		for index, item := range typed {
+			cleaned, _ := omitImportedRouteMetadataValue(item).(map[string]string)
+			result[index] = cleaned
+		}
+		return result
+	default:
+		return value
+	}
 }
 
 func sanitizeScopeRestrictions(input *ScopeRestrictions) *ScopeRestrictions {
