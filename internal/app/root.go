@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"penta/internal/report"
 	"penta/internal/storage"
@@ -36,7 +37,9 @@ func NewRootCommand(version string) *cobra.Command {
 				return tui.DetectionSession{}, err
 			}
 			return tui.DetectionSession{Summary: output.String(), Questionnaire: questionnaire, SaveAnswers: store.Save}, nil
-		}, listSavedAudits, readSavedReport)
+		}, listSavedAudits, readSavedReport, func(ctx context.Context, scanID, scopePath string, opts report.MarkdownOptions) (tui.ReportPreview, error) {
+			return resumeSavedAudit(ctx, scanID, scopePath, opts, version)
+		})
 	}
 	root := &cobra.Command{
 		Use:           "penta",
@@ -63,6 +66,17 @@ func NewRootCommand(version string) *cobra.Command {
 	root.AddCommand(&cobra.Command{Use: "tui", Short: "Open the interactive PENTAGRA terminal interface", Args: cobra.NoArgs, RunE: runHome})
 	addCommands(root, version)
 	return root
+}
+
+func resumeSavedAudit(ctx context.Context, scanID, scopePath string, opts report.MarkdownOptions, version string) (tui.ReportPreview, error) {
+	command := newResumeCommandWithDependencies(scanDependencies{AppVersion: version})
+	command.SetArgs([]string{scanID, "--scope", scopePath, "--ack-authorized", "--json"})
+	command.SetOut(io.Discard)
+	command.SetErr(io.Discard)
+	if err := command.ExecuteContext(ctx); err != nil {
+		return tui.ReportPreview{}, err
+	}
+	return readSavedReport(ctx, scanID, opts)
 }
 
 func listSavedAudits(ctx context.Context, cursor *storage.SavedAuditCursor) (storage.AuditPage, error) {

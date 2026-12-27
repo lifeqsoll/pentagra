@@ -2,9 +2,14 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"penta/internal/report"
 )
 
 func TestRootCommandShowsHelp(t *testing.T) {
@@ -22,6 +27,19 @@ func TestRootCommandShowsHelp(t *testing.T) {
 	}
 	if !strings.Contains(output.String(), "version") {
 		t.Fatalf("help output does not list version: %q", output.String())
+	}
+}
+
+func TestResumeSavedAuditRequiresReadableCurrentScopeBeforeOpeningDatabase(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	_, err := resumeSavedAudit(context.Background(), "fixture-scan", filepath.Join(root, "missing-scope.yaml"), report.MarkdownOptions{}, "test-version")
+	if err == nil {
+		t.Fatal("resume should reject a missing current scope")
+	}
+	database := filepath.Join(root, ".local", "share", "penta", "penta.db")
+	if _, statErr := os.Stat(database); !os.IsNotExist(statErr) {
+		t.Fatalf("invalid scope should be rejected before opening or creating the scan database: stat error %v", statErr)
 	}
 }
 

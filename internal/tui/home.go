@@ -128,6 +128,29 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 			m.saved.rows, m.saved.next, m.saved.failed = msg.page.Rows, msg.page.Next, msg.err != nil
 		}
 		return m, nil
+	case savedResumeFinished:
+		s := &m.saved
+		if m.screen == screenSaved && s.resumeStep == 3 && s.generation == msg.generation && len(s.rows) > 0 && s.index >= 0 && s.index < len(s.rows) && s.rows[s.index].ID == msg.id {
+			s.stop()
+			s.resumeStep = 0
+			s.resumeScope, s.resumeConsent = "", ""
+			if msg.err != nil {
+				s.notice = s.text("Could not resume selected audit: ", "Не удалось возобновить проверку: ") + displayTerminalText(msg.err.Error())
+				return m, nil
+			}
+			s.preview = true
+			s.column, s.offset = 0, 0
+			s.notice = savedResumeMessage(s, msg.result)
+			lines := strings.Split(strings.TrimRight(msg.result.Markdown, "\n"), "\n")
+			for index := range lines {
+				lines[index] = displayTerminalText(lines[index])
+			}
+			if msg.result.Markdown == "" {
+				lines = []string{s.text("Resume completed, but no report could be loaded.", "Возобновление завершилось, но отчёт не удалось загрузить.")}
+			}
+			s.document = lines
+		}
+		return m, nil
 	}
 	key, ok := message.(tea.KeyPressMsg)
 	if !ok {
@@ -142,6 +165,10 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Quit
 	}
 	if m.screen == screenSaved {
+		if m.saved.resumeStep > 0 && key.Text != "" && keyName != "enter" && keyName != "backspace" && keyName != "delete" && keyName != "esc" {
+			m.saved.appendResumeInput(key.Text)
+			return m, nil
+		}
 		return m.updateSaved(keyName)
 	}
 	if m.screen == screenHome {
@@ -409,10 +436,13 @@ func RunWithDetector(input io.Reader, output io.Writer, detector DetectFunc) err
 
 const savedLabel = "Saved Audits"
 
-func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits, read ReadReport) error {
+func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits, read ReadReport, resume ...ResumeAudit) error {
 	model := NewHomeModelWithDetector(detector)
 	model.saved.load = load
 	model.saved.read = read
+	if len(resume) > 0 {
+		model.saved.resume = resume[0]
+	}
 	for i, item := range model.items {
 		if item.Label == savedLabel && load != nil {
 			model.items[i].Available = true

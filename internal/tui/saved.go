@@ -13,9 +13,16 @@ import (
 )
 
 type ListAudits func(context.Context, *storage.SavedAuditCursor) (storage.AuditPage, error)
+type ResumeAudit func(context.Context, string, string, report.MarkdownOptions) (ReportPreview, error)
 type savedLoaded struct {
 	generation uint64
 	page       storage.AuditPage
+	err        error
+}
+type savedResumeFinished struct {
+	generation uint64
+	id         string
+	result     ReportPreview
 	err        error
 }
 type savedBrowser struct {
@@ -24,6 +31,7 @@ type savedBrowser struct {
 	next     *storage.SavedAuditCursor
 	column   int
 	read     ReadReport
+	resume   ResumeAudit
 	preview  bool
 	document []string
 	opts     report.MarkdownOptions
@@ -34,6 +42,8 @@ type savedBrowser struct {
 	rows                         []storage.SavedAudit
 	index, width, height, offset int
 	detail, failed               bool
+	resumeStep                   int
+	resumeScope, resumeConsent   string
 }
 
 func (s *savedBrowser) stop() {
@@ -54,6 +64,7 @@ func (m *HomeModel) loadSavedPage() tea.Cmd {
 	s.cancel = cancel
 	s.generation++
 	s.index, s.offset, s.detail, s.failed, s.rows = 0, 0, false, false, nil
+	s.notice, s.resumeStep, s.resumeScope, s.resumeConsent = "", 0, "", ""
 	s.next = nil
 	var cursor *storage.SavedAuditCursor
 	if len(s.pages) > 0 {
@@ -85,6 +96,9 @@ func (m HomeModel) updateSaved(key string) (tea.Model, tea.Cmd) {
 			}
 		}
 		return m, cmd
+	}
+	if s.resumeStep != 0 {
+		return m.updateSavedResume(key)
 	}
 	switch key {
 	case "esc", "q":
@@ -136,17 +150,27 @@ func (m HomeModel) updateSaved(key string) (tea.Model, tea.Cmd) {
 		case "pgdown":
 			*pos = min(last, *pos+step)
 		}
-	case "r":
-		if !s.detail {
-			cmd := m.startSaved()
-			return m, cmd
-		}
 	case "enter":
 		if s.detail && s.read != nil {
 			cmd := s.startReport()
 			return m, cmd
 		}
 		s.detail = len(s.rows) > 0 && !s.failed
+	case "r":
+		if !s.detail {
+			cmd := m.startSaved()
+			return m, cmd
+		}
+		if len(s.rows) > 0 {
+			if s.resume == nil {
+				s.notice = s.text("Resume is unavailable in this TUI session.", "Возобновление недоступно в этом сеансе TUI.")
+			} else if !savedAuditCanResume(s.rows[s.index]) {
+				s.notice = s.text("This audit has no pending work to resume.", "В этой проверке нет незавершённых задач для возобновления.")
+			} else {
+				s.notice = ""
+				s.resumeScope, s.resumeConsent, s.resumeStep = "", "", 1
+			}
+		}
 	case "down":
 		if s.detail {
 			s.offset = min(s.offset+1, len(s.details())-1)
@@ -274,7 +298,7 @@ func (s savedBrowser) view() string {
 	if language == "" {
 		language = report.ReportLanguageEnglish
 	}
-	title := fmt.Sprintf(s.text("Saved audits · page %d · %s · read only", "Архив проверок · стр. %d · %s · только чтение"), len(s.pages)+1, language)
+	title := fmt.Sprintf(s.text("Saved audits · page %d · %s", "Архив проверок · стр. %d · %s"), len(s.pages)+1, language)
 	lines := []string{title}
 	footer := s.text("↑/↓ Select · Enter Details · l Language · r Reload · Esc Back", "↑/↓ Выбор · Enter Подробнее · l Язык · r Обновить · Esc Назад")
 	if len(s.pages) > 0 || s.next != nil {
@@ -282,9 +306,36 @@ func (s savedBrowser) view() string {
 	}
 	switch {
 	case s.cancel != nil:
-		lines = append(lines, s.text("Loading…", "Загрузка…"))
+		if s.resumeStep == 3 {
+			lines = append(lines, s.text("Resuming selected audit…", "Возобновление выбранной проверки…"))
+		} else {
+			lines = append(lines, s.text("Loading…", "Загрузка…"))
+		}
 	case s.preview:
 		return s.reportView(w, h)
+	case s.resumeStep == 1:
+		lines = append(lines,
+			s.text("RESUME SELECTED AUDIT", "ВОЗОБНОВИТЬ ВЫБРАННУЮ ПРОВЕРКУ"),
+			s.text("Scan: ", "Проверка: ")+displayTerminalText(s.rows[s.index].ID),
+			s.text("Current scope file: ", "Текущий файл scope: ")+displayTerminalText(s.resumeScope)+"▏",
+			s.text("No work starts before the next authorization step.", "Работа не начнётся до следующего шага подтверждения."),
+			s.text("Enter: continue · Esc: cancel", "Enter: продолжить · Esc: отмена"))
+		if s.notice != "" {
+			lines = append(lines, s.notice)
+		}
+		footer = s.text("Enter Continue · Esc Cancel", "Enter Продолжить · Esc Отмена")
+	case s.resumeStep == 2:
+		lines = append(lines,
+			s.text("CONFIRM AUDIT RESUME", "ПОДТВЕРДИТЕ ВОЗОБНОВЛЕНИЕ ПРОВЕРКИ"),
+			s.text("Scan: ", "Проверка: ")+displayTerminalText(s.rows[s.index].ID),
+			s.text("Current scope file: ", "Текущий файл scope: ")+displayTerminalText(s.resumeScope),
+			s.text("POST checks remain disabled for this resume.", "POST-проверки при этом возобновлении останутся выключены."),
+			s.text("Type YES to confirm current authorization: ", "Введите YES для подтверждения текущего разрешения: ")+displayTerminalText(s.resumeConsent)+"▏",
+			s.text("Enter: confirm · Esc: cancel", "Enter: подтвердить · Esc: отмена"))
+		if s.notice != "" {
+			lines = append(lines, s.notice)
+		}
+		footer = s.text("Enter Confirm · Esc Cancel", "Enter Подтвердить · Esc Отмена")
 	case s.failed:
 		lines = append(lines, s.text("Could not read saved audits.", "Не удалось открыть архив."))
 	case len(s.rows) == 0:
@@ -292,7 +343,13 @@ func (s savedBrowser) view() string {
 	case s.detail:
 		details := s.details()
 		lines = append(lines, details[min(s.offset, len(details)-1):]...)
+		if s.notice != "" {
+			lines = append(lines, s.notice)
+		}
 		footer = s.text("↑/↓ Scroll · l Language · Esc Back", "↑/↓ Прокрутка · l Язык · Esc Назад")
+		if s.resume != nil {
+			footer = s.text("↑/↓ Scroll · r Resume · l Language · Esc Back", "↑/↓ Прокрутка · r Возобновить · l Язык · Esc Назад")
+		}
 		if s.read != nil {
 			footer = s.text("Enter Report · ", "Enter Отчёт · ") + footer
 		}

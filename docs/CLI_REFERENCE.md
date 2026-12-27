@@ -214,7 +214,7 @@ Scans do not install or update tools automatically. Use `penta tools status` to 
 
 ### Saved audit history
 
-Open **Saved Audits** in `penta tui` to read local history. Each page holds up to 100 entries, sorted by most recent update. The archive opens the existing database in read-only mode. Opening an entry never starts or resumes work.
+Open **Saved Audits** in `penta tui` to read local history. Each page holds up to 100 entries, sorted by most recent update. Browsing the archive and report preview are read-only. From an audit's detail view, press `r` to resume that scan ID. Enter the path to the current scope file, review the selected scan and scope path, then type `YES`. Resume uses the existing CLI reauthorization path. Pending POST checks remain disabled because the TUI does not pass `--allow-post`. The TUI run has a 90-minute context budget and preserves the normal scan checkpoints if cancelled.
 
 | Key | In the archive | In a report |
 | --- | --- | --- |
@@ -223,11 +223,13 @@ Open **Saved Audits** in `penta tui` to read local history. Each page holds up t
 | PgUp / PgDn | Move by one screen | Scroll by one screen |
 | Home / End | Jump within the loaded page or details | Jump to the first or last line |
 | Enter | Open details, then open the saved report | |
+| r | Reload the entry list, or resume the selected audit from its detail view | |
 | l | Cycle through English, Russian and bilingual output | Change the report language |
 | v | | Cycle through client, technical and combined reports |
-| r | Reload the newest page from the list | |
 | Esc | Return to the previous screen | Return to the selected entry |
 
 Bilingual mode uses English controls. Task counts cover recorded checkpoints only. Failed and cancelled tasks appear separately. Coverage stays unknown when a report is missing or belongs to a different attempt. **Archive 1/2** means the saved report comes from attempt 1 and the latest attempt is 2. The preview reads both numbers together when it opens. Reopen the report to check for updates.
+
+Resume requires pending, running, failed, cancelled, or otherwise incomplete work. A completed audit without outstanding tasks cannot be resumed. This action only resumes the selected scan. Starting an independent audit and adding a linked pass are not available from the archive yet.
 
 See the synthetic [client report](examples/blackbox-client-report.ru.md) and [technical report](examples/blackbox-technical-report.ru.md) in Russian.

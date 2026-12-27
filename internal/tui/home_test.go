@@ -108,7 +108,7 @@ func TestDetectTUIRequiresAuthorizationConfirmation(t *testing.T) {
 }
 
 func press(model HomeModel, key string) (HomeModel, tea.Cmd) {
-	message := tea.KeyPressMsg(tea.Key{Code: map[string]rune{"enter": tea.KeyEnter, "down": tea.KeyDown, "up": tea.KeyUp}[key]})
+	message := tea.KeyPressMsg(tea.Key{Code: map[string]rune{"enter": tea.KeyEnter, "down": tea.KeyDown, "up": tea.KeyUp, "esc": tea.KeyEsc}[key]})
 	updated, command := model.Update(message)
 	return updated.(HomeModel), command
 }
