@@ -113,27 +113,22 @@ func (server *Server) handleCompareReports(response http.ResponseWriter, request
 		writeError(response, http.StatusBadRequest, "Comparison format must be json or markdown")
 		return
 	}
-	baseReport, baseScan, err := server.savedReportAndScan(request, baseID)
+	base, current, err := server.store.SavedComparisonInputs(request.Context(), baseID, currentID)
 	if err != nil {
 		server.writeReportReadError(response, err)
 		return
 	}
-	currentReport, currentScan, err := server.savedReportAndScan(request, currentID)
-	if err != nil {
-		server.writeReportReadError(response, err)
-		return
-	}
-	baseContext, err := dashboardScanContext(baseScan)
+	baseContext, err := dashboardScanContext(base.Scan)
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "Saved base scan context is invalid")
 		return
 	}
-	currentContext, err := dashboardScanContext(currentScan)
+	currentContext, err := dashboardScanContext(current.Scan)
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "Saved current scan context is invalid")
 		return
 	}
-	comparison, err := report.CompareReportsWithContext(baseID, currentID, baseReport, currentReport, baseContext, currentContext)
+	comparison, err := report.CompareReportsWithContext(baseID, currentID, base.Report, current.Report, baseContext, currentContext)
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "Saved reports could not be compared")
 		return
@@ -150,18 +145,6 @@ func (server *Server) handleCompareReports(response http.ResponseWriter, request
 	response.Header().Set("Content-Type", "text/markdown; charset=utf-8")
 	response.WriteHeader(http.StatusOK)
 	_, _ = response.Write(output.Bytes())
-}
-
-func (server *Server) savedReportAndScan(request *http.Request, id string) (report.Report, storage.ScanRecord, error) {
-	saved, err := server.store.GetScanReportWithFreshness(request.Context(), id)
-	if err != nil {
-		return report.Report{}, storage.ScanRecord{}, err
-	}
-	scan, err := server.store.GetScan(request.Context(), id)
-	if err != nil {
-		return report.Report{}, storage.ScanRecord{}, err
-	}
-	return saved, scan, nil
 }
 
 func (server *Server) writeReportReadError(response http.ResponseWriter, err error) {

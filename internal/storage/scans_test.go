@@ -72,6 +72,70 @@ func TestCreateScanRollsBackParentRowsAfterAttemptInsertFailure(t *testing.T) {
 	}
 }
 
+func TestSavedComparisonInputsUseOneDatabaseSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "penta.db")
+	writer, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	ctx := context.Background()
+	now := time.Now().UTC()
+	for _, id := range []string{"base", "current"} {
+		scan := ScanRecord{ID: id, EngagementID: "eng-" + id, EngagementName: "fixture", ProfileID: "fixture", Preset: "generation-0", Status: "completed", ScopeYAML: "engagement:\n  authorized: true\n", StartedAt: now}
+		if err := writer.CreateScan(ctx, scan); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.PersistScanReport(ctx, id, scan.EngagementID, report.Report{ID: id, Title: scan.Preset, GeneratedAt: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	updated := make(chan error, 1)
+	go func() {
+		for i := 1; i <= 40; i++ {
+			value := fmt.Sprintf("generation-%d", i)
+			err := func() error {
+				tx, err := writer.db.BeginTx(ctx, nil)
+				if err != nil {
+					return err
+				}
+				defer tx.Rollback()
+				if _, err := tx.ExecContext(ctx, `UPDATE scans SET preset=?`, value); err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE scan_reports SET report_json=json_set(report_json,'$.title',?)`, value); err != nil {
+					return err
+				}
+				return tx.Commit()
+			}()
+			if err != nil {
+				updated <- err
+				return
+			}
+		}
+		updated <- nil
+	}()
+	for i := 0; i < 40; i++ {
+		base, current, err := reader.SavedComparisonInputs(ctx, "base", "current")
+		if err != nil {
+			t.Error(err)
+			break
+		}
+		if base.Scan.Preset != base.Report.Title || current.Scan.Preset != current.Report.Title || base.Report.Title != current.Report.Title {
+			t.Errorf("comparison mixed revisions: %q/%q and %q/%q", base.Scan.Preset, base.Report.Title, current.Scan.Preset, current.Report.Title)
+			break
+		}
+	}
+	if err := <-updated; err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPersistScanReportOmitsUnknownEvidenceTimestampFromJSONAndSQLite(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
 	if err != nil {

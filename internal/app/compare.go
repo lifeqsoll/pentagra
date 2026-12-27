@@ -39,31 +39,19 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 				return err
 			}
 			defer store.Close()
-			base, err := store.GetScanReportWithFreshness(cmd.Context(), args[0])
+			base, current, err := store.SavedComparisonInputs(cmd.Context(), args[0], args[1])
 			if err != nil {
-				return fmt.Errorf("read base scan %q: %w", args[0], err)
+				return fmt.Errorf("read saved reports for comparison: %w", err)
 			}
-			baseScan, err := store.GetScan(cmd.Context(), args[0])
-			if err != nil {
-				return fmt.Errorf("read base scan metadata %q: %w", args[0], err)
-			}
-			current, err := store.GetScanReportWithFreshness(cmd.Context(), args[1])
-			if err != nil {
-				return fmt.Errorf("read current scan %q: %w", args[1], err)
-			}
-			currentScan, err := store.GetScan(cmd.Context(), args[1])
-			if err != nil {
-				return fmt.Errorf("read current scan metadata %q: %w", args[1], err)
-			}
-			baseContext, err := savedScanContext(baseScan)
+			baseContext, err := savedScanContext(base.Scan)
 			if err != nil {
 				return fmt.Errorf("read base scan plan context: %w", err)
 			}
-			currentContext, err := savedScanContext(currentScan)
+			currentContext, err := savedScanContext(current.Scan)
 			if err != nil {
 				return fmt.Errorf("read current scan plan context: %w", err)
 			}
-			comparison, err := report.CompareReportsWithContext(args[0], args[1], base, current, baseContext, currentContext)
+			comparison, err := report.CompareReportsWithContext(args[0], args[1], base.Report, current.Report, baseContext, currentContext)
 			if err != nil {
 				return fmt.Errorf("compare saved scan reports: %w", err)
 			}

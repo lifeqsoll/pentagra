@@ -307,11 +307,19 @@ func (store *Store) UpdateScanPlan(ctx context.Context, scanID string, planJSON 
 }
 
 func (store *Store) GetScan(ctx context.Context, id string) (ScanRecord, error) {
+	return getScan(ctx, store.db, id)
+}
+
+type scanQueryer interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func getScan(ctx context.Context, queryer scanQueryer, id string) (ScanRecord, error) {
 	var record ScanRecord
 	var status, startedAt string
 	var completedAt sql.NullString
 	var targetsJSON, modulesJSON string
-	err := store.db.QueryRowContext(ctx, `SELECT s.id, s.engagement_id, e.name, s.profile_id, s.preset, s.status, sc.scope_yaml, s.targets_json, s.modules_json, s.plan_json, s.started_at, s.completed_at FROM scans s JOIN engagements e ON e.id=s.engagement_id JOIN scopes sc ON sc.id=s.scope_id WHERE s.id=?`, id).
+	err := queryer.QueryRowContext(ctx, `SELECT s.id, s.engagement_id, e.name, s.profile_id, s.preset, s.status, sc.scope_yaml, s.targets_json, s.modules_json, s.plan_json, s.started_at, s.completed_at FROM scans s JOIN engagements e ON e.id=s.engagement_id JOIN scopes sc ON sc.id=s.scope_id WHERE s.id=?`, id).
 		Scan(&record.ID, &record.EngagementID, &record.EngagementName, &record.ProfileID, &record.Preset, &status, &record.ScopeYAML, &targetsJSON, &modulesJSON, &record.PlanJSON, &startedAt, &completedAt)
 	if err != nil {
 		return ScanRecord{}, err
@@ -543,9 +551,13 @@ func (store *Store) GetScanReport(ctx context.Context, scanID string) (report.Re
 }
 
 func (store *Store) SavedReportSnapshot(ctx context.Context, scanID string) (report.Report, int, error) {
+	return savedReportSnapshot(ctx, store.db, scanID)
+}
+
+func savedReportSnapshot(ctx context.Context, queryer scanQueryer, scanID string) (report.Report, int, error) {
 	var content string
 	var latest int
-	err := store.db.QueryRowContext(ctx, `SELECT report_json,
+	err := queryer.QueryRowContext(ctx, `SELECT report_json,
 		COALESCE((SELECT MAX(attempt_number) FROM scan_attempts WHERE scan_id=r.scan_id),1)
 		FROM scan_reports r WHERE r.scan_id=?`, scanID).Scan(&content, &latest)
 	if err != nil {
@@ -558,7 +570,11 @@ func (store *Store) SavedReportSnapshot(ctx context.Context, scanID string) (rep
 // GetScanReportWithFreshness reads the saved snapshot and annotates it when
 // the same database read finds a newer attempt.
 func (store *Store) GetScanReportWithFreshness(ctx context.Context, scanID string) (report.Report, error) {
-	doc, latest, err := store.SavedReportSnapshot(ctx, scanID)
+	return scanReportWithFreshness(ctx, store.db, scanID)
+}
+
+func scanReportWithFreshness(ctx context.Context, queryer scanQueryer, scanID string) (report.Report, error) {
+	doc, latest, err := savedReportSnapshot(ctx, queryer, scanID)
 	if err != nil {
 		return report.Report{}, err
 	}
@@ -567,6 +583,38 @@ func (store *Store) GetScanReportWithFreshness(ctx context.Context, scanID strin
 		doc.Reproducibility.LatestAttemptNumber = latest
 	}
 	return doc, nil
+}
+
+type SavedComparisonInput struct {
+	Report report.Report
+	Scan   ScanRecord
+}
+
+// SavedComparisonInputs reads both sides and their scan metadata from one
+// SQLite snapshot, including the attempt numbers used to judge freshness.
+func (store *Store) SavedComparisonInputs(ctx context.Context, baseID, currentID string) (base, current SavedComparisonInput, err error) {
+	tx, err := store.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return base, current, err
+	}
+	defer tx.Rollback()
+	for _, item := range []struct {
+		id    string
+		input *SavedComparisonInput
+	}{{baseID, &base}, {currentID, &current}} {
+		item.input.Report, err = scanReportWithFreshness(ctx, tx, item.id)
+		if err != nil {
+			return SavedComparisonInput{}, SavedComparisonInput{}, fmt.Errorf("read saved report %q: %w", item.id, err)
+		}
+		item.input.Scan, err = getScan(ctx, tx, item.id)
+		if err != nil {
+			return SavedComparisonInput{}, SavedComparisonInput{}, fmt.Errorf("read saved scan %q: %w", item.id, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return SavedComparisonInput{}, SavedComparisonInput{}, err
+	}
+	return base, current, nil
 }
 
 func decodeSavedReport(content string) (report.Report, error) {
