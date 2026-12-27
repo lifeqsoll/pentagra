@@ -195,6 +195,9 @@ func TestDashboardReportsViewListsViewsExportsAndComparesSavedReports(t *testing
 	if jsonExport.Code != http.StatusOK || json.Unmarshal(jsonExport.Body.Bytes(), &exported) != nil || exported.Title != "Current report" || !strings.Contains(jsonExport.Body.String(), `"title": "Current report"`) || strings.Contains(jsonExport.Body.String(), "synthetic-report-secret") {
 		t.Fatalf("JSON report export failed or was unsafe: status=%d body=%s", jsonExport.Code, jsonExport.Body.String())
 	}
+	if exported.Reproducibility.LatestAttemptNumber != 0 {
+		t.Fatal("current report unexpectedly marked as an older snapshot")
+	}
 	invalidFormat := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?format=html", dashboardTestHost, origin, nil, cookie, "")
 	if invalidFormat.Code != http.StatusBadRequest {
 		t.Fatalf("unsupported export format returned %d, want 400", invalidFormat.Code)
@@ -211,6 +214,20 @@ func TestDashboardReportsViewListsViewsExportsAndComparesSavedReports(t *testing
 	comparisonMarkdown := apiRequest(server, http.MethodGet, "/api/reports/compare?base=scan-report-base&current=scan-report-current&format=markdown", dashboardTestHost, origin, nil, cookie, "")
 	if comparisonMarkdown.Code != http.StatusOK || !strings.Contains(comparisonMarkdown.Body.String(), "updated loopback service") || !strings.Contains(comparisonMarkdown.Header().Get("Content-Type"), "text/markdown") {
 		t.Fatalf("Markdown comparison failed: status=%d body=%s", comparisonMarkdown.Code, comparisonMarkdown.Body.String())
+	}
+	attempt, err := store.BeginScanAttempt(ctx, "scan-report-current", "", "", report.ReportSchemaVersion)
+	if err != nil || attempt != 2 {
+		t.Fatalf("begin second attempt: attempt=%d err=%v", attempt, err)
+	}
+	for _, item := range []struct{ query, marker string }{
+		{"format=json", `"latest_attempt_number": 2`},
+		{"format=markdown", "Latest recorded attempt: 2"},
+		{"format=markdown&variant=technical&language=all", "Последняя записанная попытка: 2"},
+	} {
+		out := apiRequest(server, http.MethodGet, "/api/reports/scan-report-current/export?"+item.query, dashboardTestHost, origin, nil, cookie, "")
+		if out.Code != http.StatusOK || !strings.Contains(out.Body.String(), item.marker) {
+			t.Errorf("older export %s did not indicate a newer attempt: status=%d", item.query, out.Code)
+		}
 	}
 }
 

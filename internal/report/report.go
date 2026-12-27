@@ -64,6 +64,7 @@ type ToolSnapshot struct {
 type Reproducibility struct {
 	EngagementID         string            `json:"engagement_id,omitempty"`
 	AttemptNumber        int               `json:"attempt_number,omitempty"`
+	LatestAttemptNumber  int               `json:"latest_attempt_number,omitempty"`
 	ScopeReference       string            `json:"scope_reference,omitempty"`
 	ProfileReference     string            `json:"profile_reference,omitempty"`
 	ModuleVersions       map[string]string `json:"module_versions,omitempty"`
@@ -410,6 +411,9 @@ func (r Report) validate() error {
 	}
 	if r.Reproducibility.AttemptNumber < 0 {
 		return fmt.Errorf("reproducibility.attempt_number cannot be negative")
+	}
+	if latest := r.Reproducibility.LatestAttemptNumber; latest != 0 && latest <= max(1, r.Reproducibility.AttemptNumber) {
+		return fmt.Errorf("reproducibility.latest_attempt_number must identify a newer attempt")
 	}
 	if err := validateScopeRestrictions(r.Scope.Restrictions); err != nil {
 		return err

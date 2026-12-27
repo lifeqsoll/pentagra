@@ -55,7 +55,7 @@ func (server *Server) handleReportExport(response http.ResponseWriter, request *
 		writeError(response, http.StatusBadRequest, "Report language must be ru, en, or all")
 		return
 	}
-	saved, err := server.store.GetScanReport(request.Context(), request.PathValue("id"))
+	saved, latestAttempt, err := server.store.SavedReportSnapshot(request.Context(), request.PathValue("id"))
 	if errors.Is(err, sql.ErrNoRows) {
 		writeError(response, http.StatusNotFound, "Saved report was not found")
 		return
@@ -63,6 +63,10 @@ func (server *Server) handleReportExport(response http.ResponseWriter, request *
 	if err != nil {
 		writeError(response, http.StatusInternalServerError, "Saved report is unavailable")
 		return
+	}
+	saved.Reproducibility.LatestAttemptNumber = 0
+	if latestAttempt > max(1, saved.Reproducibility.AttemptNumber) {
+		saved.Reproducibility.LatestAttemptNumber = latestAttempt
 	}
 	var output bytes.Buffer
 	contentType := "application/json; charset=utf-8"

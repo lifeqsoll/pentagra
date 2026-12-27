@@ -89,6 +89,10 @@ func writeEngagementInformation(out *strings.Builder, report Report) {
 	if report.Reproducibility.AttemptNumber > 0 {
 		writeMetadataValue(out, "Execution attempt", fmt.Sprint(report.Reproducibility.AttemptNumber))
 	}
+	if attempt := report.Reproducibility.LatestAttemptNumber; attempt > 0 {
+		writeMetadataValue(out, "Latest recorded attempt", fmt.Sprint(attempt))
+		out.WriteString("This snapshot predates the latest recorded attempt.\n\n")
+	}
 	writeMetadataValue(out, "Scope reference", report.Reproducibility.ScopeReference)
 	writeMetadataValue(out, "Profile reference", report.Reproducibility.ProfileReference)
 	writeMetadataValue(out, "Configuration digest", report.Reproducibility.ConfigurationDigest)
@@ -831,6 +835,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 	if language == ReportLanguageRussian {
 		return markdownDictionary{
 			"client_report": "Клиентский отчёт", "technical_report": "Технический отчёт", "both_report": "Клиентский и технический отчёт",
+			"latest_attempt": "Последняя записанная попытка", "earlier_snapshot": "Этот отчёт был сохранён до последней записанной попытки.",
 			"generated": "Создано", "report_id": "ID отчёта", "executive_summary": "Резюме", "scope": "Объём и разрешение",
 			"targets": "Указанная цель", "exclusions": "Исключения",
 			"exclusion": "Исключение", "reason": "Причина", "restrictions": "Ограничение", "value": "Значение",
@@ -879,6 +884,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 	}
 	return markdownDictionary{
 		"client_report": "Client Report", "technical_report": "Technical Report", "both_report": "Client and Technical Report",
+		"latest_attempt": "Latest recorded attempt", "earlier_snapshot": "This snapshot predates the latest recorded attempt.",
 		"generated": "Generated", "report_id": "Report ID", "executive_summary": "Executive Summary", "scope": "Scope and Authorization",
 		"targets": "Listed target", "exclusions": "Exclusions",
 		"exclusion": "Exclusion", "reason": "Reason", "restrictions": "Restriction", "value": "Value", "methodology": "Methodology",
@@ -939,6 +945,9 @@ func writeLocalizedReport(out *strings.Builder, report Report, variant ReportVar
 	}
 	if report.Reproducibility.AttemptNumber > 0 {
 		fmt.Fprintf(out, "%s: %d\n\n", localizedValue("Attempt", language), report.Reproducibility.AttemptNumber)
+	}
+	if attempt := report.Reproducibility.LatestAttemptNumber; attempt > 0 {
+		fmt.Fprintf(out, "%s: %d\n\n%s\n\n", text["latest_attempt"], attempt, text["earlier_snapshot"])
 	}
 	if report.Title != "" {
 		fmt.Fprintf(out, "%s: %s\n\n", text["title"], escapeMarkdown(report.Title))
