@@ -555,6 +555,20 @@ func (store *Store) SavedReportSnapshot(ctx context.Context, scanID string) (rep
 	return doc, latest, err
 }
 
+// GetScanReportWithFreshness reads the saved snapshot and annotates it when
+// the same database read finds a newer attempt.
+func (store *Store) GetScanReportWithFreshness(ctx context.Context, scanID string) (report.Report, error) {
+	doc, latest, err := store.SavedReportSnapshot(ctx, scanID)
+	if err != nil {
+		return report.Report{}, err
+	}
+	doc.Reproducibility.LatestAttemptNumber = 0
+	if latest > max(1, doc.Reproducibility.AttemptNumber) {
+		doc.Reproducibility.LatestAttemptNumber = latest
+	}
+	return doc, nil
+}
+
 func decodeSavedReport(content string) (report.Report, error) {
 	var result report.Report
 	if err := json.Unmarshal([]byte(content), &result); err != nil {

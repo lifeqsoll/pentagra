@@ -229,6 +229,10 @@ func TestDashboardReportsViewListsViewsExportsAndComparesSavedReports(t *testing
 			t.Errorf("older export %s did not indicate a newer attempt: status=%d", item.query, out.Code)
 		}
 	}
+	olderComparison := apiRequest(server, http.MethodGet, "/api/reports/compare?base=scan-report-base&current=scan-report-current&format=json", dashboardTestHost, origin, nil, cookie, "")
+	if olderComparison.Code != http.StatusOK || !strings.Contains(olderComparison.Body.String(), "current report predates attempt 2") {
+		t.Fatalf("comparison omitted the snapshot freshness warning: status=%d", olderComparison.Code)
+	}
 }
 
 func TestDashboardGraphAPIReadsConsistentSnapshotDuringReportReplacement(t *testing.T) {

@@ -39,7 +39,7 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 				return err
 			}
 			defer store.Close()
-			base, err := store.GetScanReport(cmd.Context(), args[0])
+			base, err := store.GetScanReportWithFreshness(cmd.Context(), args[0])
 			if err != nil {
 				return fmt.Errorf("read base scan %q: %w", args[0], err)
 			}
@@ -47,7 +47,7 @@ func newCompareCommandWithStoreOpener(openStore func(string) (*storage.Store, er
 			if err != nil {
 				return fmt.Errorf("read base scan metadata %q: %w", args[0], err)
 			}
-			current, err := store.GetScanReport(cmd.Context(), args[1])
+			current, err := store.GetScanReportWithFreshness(cmd.Context(), args[1])
 			if err != nil {
 				return fmt.Errorf("read current scan %q: %w", args[1], err)
 			}

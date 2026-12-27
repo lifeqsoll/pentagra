@@ -103,7 +103,15 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 	samePlan := equivalentScanContext(baseContext, currentContext)
 	baseCoverage := coverageState(safeBase)
 	currentCoverage := coverageState(safeCurrent)
-	comparablePlan := sameScope && samePlan
+	comparableAbsence := sameScope && samePlan
+	if latest := safeBase.Reproducibility.LatestAttemptNumber; latest > 0 {
+		comparableAbsence = false
+		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("The base report predates attempt %d; additions and removals cannot be established from these snapshots.", latest))
+	}
+	if latest := safeCurrent.Reproducibility.LatestAttemptNumber; latest > 0 {
+		comparableAbsence = false
+		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("The current report predates attempt %d; additions and removals cannot be established from these snapshots.", latest))
+	}
 	if !sameScope {
 		comparison.Warnings = append(comparison.Warnings, "Scope differs between scans; additions and removals may not be directly comparable.")
 	}
@@ -131,7 +139,7 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		switch {
 		case !existedBefore:
 			change := changeFor(nil, &after)
-			if comparablePlan && baseCoverage == CoverageFull {
+			if comparableAbsence && baseCoverage == CoverageFull {
 				comparison.Added = append(comparison.Added, change)
 			} else {
 				comparison.Indeterminate = append(comparison.Indeterminate, change)
@@ -139,7 +147,7 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		case !existsAfter:
 			change := changeFor(&before, nil)
 			switch {
-			case !comparablePlan || baseCoverage != CoverageFull:
+			case !comparableAbsence || baseCoverage != CoverageFull:
 				comparison.Indeterminate = append(comparison.Indeterminate, change)
 			case currentCoverage != CoverageFull:
 				comparison.NotObserved = append(comparison.NotObserved, change)

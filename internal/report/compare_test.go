@@ -169,6 +169,29 @@ func TestCompareReportsDoesNotCallMissingPartialResultsRemoved(t *testing.T) {
 	}
 }
 
+func TestCompareReportsDoesNotInferAbsenceFromOlderSnapshots(t *testing.T) {
+	for _, side := range []string{"base", "current"} {
+		t.Run(side, func(t *testing.T) {
+			base := compareCoverageReport("older-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}})
+			current := compareCoverageReport("older-current", CoverageFull, []Asset{{ID: "host-new", Type: "host", Name: "new"}})
+			if side == "base" {
+				base.Reproducibility.LatestAttemptNumber = 2
+			} else {
+				current.Reproducibility.LatestAttemptNumber = 2
+			}
+			comparison, err := CompareReports(base.ID, current.ID, base, current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+			assertComparisonChange(t, comparison.Indeterminate, "asset", "host-new")
+			if len(comparison.Added)+len(comparison.Removed) != 0 || !strings.Contains(strings.Join(comparison.Warnings, " "), "predates attempt 2") {
+				t.Fatalf("older %s snapshot produced confident additions or removals: %#v", side, comparison)
+			}
+		})
+	}
+}
+
 func TestCompareReportsTreatsLegacyUnknownCoverageAsIndeterminate(t *testing.T) {
 	base := Report{
 		ID: "legacy-base", GeneratedAt: time.Date(2026, 12, 3, 10, 0, 0, 0, time.UTC),
