@@ -142,7 +142,7 @@ func AggregateCoverage(executions []ModuleExecution) *CoverageSummary {
 func CoverageLimitation(state CoverageState) string {
 	switch state {
 	case CoverageFull:
-		return "Full coverage applies only to checks declared in this report and does not establish system-wide security."
+		return "Full coverage applies to the required checks, or to all declared checks when none are required. Optional checks may remain incomplete. This does not establish system-wide security."
 	case CoveragePartial:
 		return "Coverage is partial; absence of findings does not establish that no issues exist."
 	case CoverageNone:

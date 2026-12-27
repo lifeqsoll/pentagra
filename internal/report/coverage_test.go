@@ -36,6 +36,23 @@ func TestSummarizeCoverageUsesCompletedRequiredChecks(t *testing.T) {
 	}
 }
 
+func TestCanonicalReportReplacesStaleGeneratedCoverageLimitation(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), Limitations: []string{
+		"An upstream service was outside scope.", CoverageLimitation(CoveragePartial), CoverageLimitation(CoverageFull), CoverageLimitation(CoverageFull),
+	}, ModuleExecutions: []ModuleExecution{{Checks: []CheckResult{
+		{ID: "required", Required: true, Status: CheckCompleted},
+		{ID: "optional", Status: CheckNotSupported},
+	}}}}
+	got := CanonicalizeReport(input)
+	if got.Coverage.State != CoverageFull || got.Coverage.NotSupportedChecks != 1 || len(got.Limitations) != 2 ||
+		got.Limitations[0] != input.Limitations[0] || got.Limitations[1] != CoverageLimitation(CoverageFull) {
+		t.Fatalf("canonical report retained stale or duplicate coverage text: %#v, %#v", got.Coverage, got.Limitations)
+	}
+	if !strings.Contains(got.Limitations[1], "Optional checks may remain incomplete") {
+		t.Fatalf("full coverage wording does not distinguish optional checks: %q", got.Limitations[1])
+	}
+}
+
 func TestCanonicalWritersExposeUnknownCoverageWhenNoChecksAreDeclared(t *testing.T) {
 	for _, test := range []struct {
 		name       string

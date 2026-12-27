@@ -50,18 +50,17 @@ func sanitize(report Report) Report {
 	report.SchemaVersion = ReportSchemaVersion
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	report.Coverage = AggregateCoverage(report.ModuleExecutions)
-	report.Limitations = redactStrings(report.Limitations)
-	coverageLimitation := CoverageLimitation(report.Coverage.State)
-	coverageLimitationPresent := false
-	for _, limitation := range report.Limitations {
-		if limitation == coverageLimitation {
-			coverageLimitationPresent = true
-			break
+	limitations := redactStrings(report.Limitations)
+	report.Limitations = limitations[:0]
+	for _, limitation := range limitations {
+		switch limitation {
+		case CoverageLimitation(CoverageFull), CoverageLimitation(CoveragePartial), CoverageLimitation(CoverageNone), CoverageLimitation(CoverageUnknown),
+			"Full coverage applies only to checks declared in this report and does not establish system-wide security.":
+			continue
 		}
+		report.Limitations = append(report.Limitations, limitation)
 	}
-	if !coverageLimitationPresent {
-		report.Limitations = append(report.Limitations, coverageLimitation)
-	}
+	report.Limitations = append(report.Limitations, CoverageLimitation(report.Coverage.State))
 	report.ID = security.Redact(report.ID)
 	report.Title = security.Redact(report.Title)
 	report.Summary = security.Redact(report.Summary)
