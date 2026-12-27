@@ -178,6 +178,43 @@ func TestPersistScanReportOmitsUnknownEvidenceTimestampFromJSONAndSQLite(t *test
 	}
 }
 
+func TestScanReportCannotBeReadOrWrittenUnderAnotherScanID(t *testing.T) {
+	ctx := context.Background()
+	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC()
+	scan := ScanRecord{ID: "scan-fixture", EngagementID: "eng-fixture", EngagementName: "fixture", ProfileID: "fixture", Status: "completed", ScopeYAML: "engagement:\n  authorized: true\n", StartedAt: now}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	legacy := report.Report{GeneratedAt: now, Title: "Legacy snapshot"}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, legacy); err != nil {
+		t.Fatal(err)
+	}
+	wrong := report.Report{ID: "other-scan", GeneratedAt: now, Title: "Other engagement"}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, wrong); err == nil {
+		t.Error("accepted a report from another scan")
+	}
+	if saved, err := store.GetScanReport(ctx, scan.ID); err != nil || saved.Title != legacy.Title {
+		t.Errorf("rejected replacement did not preserve the legacy report: title=%q err=%v", saved.Title, err)
+	}
+	if _, err := store.db.ExecContext(ctx, `UPDATE scan_reports SET report_json=json_set(report_json,'$.id',?) WHERE scan_id=?`, wrong.ID, scan.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetScanReport(ctx, scan.ID); err == nil {
+		t.Error("returned a saved report with a different scan ID")
+	}
+	if _, err := store.GetScanReportWithFreshness(ctx, scan.ID); err == nil {
+		t.Error("returned an export snapshot with a different scan ID")
+	}
+	if _, _, err := store.SavedComparisonInputs(ctx, scan.ID, scan.ID); err == nil {
+		t.Error("returned comparison inputs with a different scan ID")
+	}
+}
+
 func TestGetScanReportNormalizesLegacyUnknownCoverageAndLimitations(t *testing.T) {
 	store, err := Open(filepath.Join(t.TempDir(), "penta.db"))
 	if err != nil {
@@ -442,7 +479,7 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 	}
 
 	reportValue := report.Report{
-		ID: "run-1", Title: "local fixture", GeneratedAt: started, Scope: report.AuditScope{Targets: []string{"example.test"}},
+		ID: scan.ID, Title: "local fixture", GeneratedAt: started, Scope: report.AuditScope{Targets: []string{"example.test"}},
 		Assets:    []report.Asset{{ID: "host-1", Type: "host", Name: "example.test", Address: "192.0.2.4", Confidence: 1, EvidenceIDs: []string{"evidence-1"}, Services: []report.Service{{ID: "service-1", Port: 443, Protocol: "tcp", Confidence: 1, EvidenceIDs: []string{"evidence-1"}}}}},
 		Evidence:  []report.Evidence{{ID: "evidence-1", Kind: "test", Content: "sanitized evidence", CollectedAt: started}},
 		Findings:  []report.Finding{{ID: "finding-1", Title: "test finding", Description: "fixture evidence supports the test finding", Severity: "low", Asset: "host-1", Service: "service-1", EvidenceID: "evidence-1", Confidence: 0.9}},
@@ -523,7 +560,7 @@ func TestScanTaskAndReportUpsertsAreIdempotentWithinScan(t *testing.T) {
 	if err != nil || storedScan.ScopeYAML != scan.ScopeYAML || string(storedScan.PlanJSON) != string(scan.PlanJSON) {
 		t.Fatalf("GetScan() scope/plan not preserved: %#v, %v", storedScan, err)
 	}
-	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, report.Report{ID: "run-1", Title: "latest empty snapshot", GeneratedAt: started.Add(time.Minute)}); err != nil {
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, report.Report{ID: scan.ID, Title: "latest empty snapshot", GeneratedAt: started.Add(time.Minute)}); err != nil {
 		t.Fatalf("PersistScanReport(empty snapshot): %v", err)
 	}
 	for _, query := range []struct {

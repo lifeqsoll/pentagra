@@ -41,7 +41,7 @@ func TestDashboardReadsPersistedGraphAndRedactsEvidence(t *testing.T) {
 		t.Fatalf("CreateScan(): %v", err)
 	}
 	reportValue := report.Report{
-		ID: "dashboard-run", Title: "Dashboard fixture", GeneratedAt: started,
+		ID: scan.ID, Title: "Dashboard fixture", GeneratedAt: started,
 		Scope: report.AuditScope{Targets: []string{"example.test"}},
 		Assets: []report.Asset{
 			{ID: "domain-1", Type: "domain", Name: "example.test", Confidence: 1, EvidenceIDs: []string{"evidence-1"}},

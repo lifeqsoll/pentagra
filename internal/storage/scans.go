@@ -547,7 +547,7 @@ func (store *Store) GetScanReport(ctx context.Context, scanID string) (report.Re
 	if err := store.db.QueryRowContext(ctx, `SELECT report_json FROM scan_reports WHERE scan_id=?`, scanID).Scan(&content); err != nil {
 		return report.Report{}, err
 	}
-	return decodeSavedReport(content)
+	return decodeSavedReport(content, scanID)
 }
 
 func (store *Store) SavedReportSnapshot(ctx context.Context, scanID string) (report.Report, int, error) {
@@ -563,7 +563,7 @@ func savedReportSnapshot(ctx context.Context, queryer scanQueryer, scanID string
 	if err != nil {
 		return report.Report{}, 0, err
 	}
-	doc, err := decodeSavedReport(content)
+	doc, err := decodeSavedReport(content, scanID)
 	return doc, latest, err
 }
 
@@ -617,10 +617,13 @@ func (store *Store) SavedComparisonInputs(ctx context.Context, baseID, currentID
 	return base, current, nil
 }
 
-func decodeSavedReport(content string) (report.Report, error) {
+func decodeSavedReport(content, scanID string) (report.Report, error) {
 	var result report.Report
 	if err := json.Unmarshal([]byte(content), &result); err != nil {
 		return report.Report{}, fmt.Errorf("decode saved scan report")
+	}
+	if result.ID != "" && result.ID != scanID {
+		return report.Report{}, fmt.Errorf("saved report ID does not match its scan")
 	}
 	return report.CanonicalizeReport(result), nil
 }
@@ -628,6 +631,9 @@ func decodeSavedReport(content string) (report.Report, error) {
 func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID string, input report.Report) error {
 	if !stableIDPattern.MatchString(scanID) || !stableIDPattern.MatchString(engagementID) {
 		return fmt.Errorf("scan and engagement IDs must be stable identifiers")
+	}
+	if input.ID != "" && input.ID != scanID {
+		return fmt.Errorf("report ID does not match its scan")
 	}
 	var encoded bytes.Buffer
 	if err := report.WriteJSON(&encoded, input); err != nil {
