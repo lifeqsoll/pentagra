@@ -16,7 +16,7 @@ func TestHomeModelRendersMenu(t *testing.T) {
 		"Auto-Detect",
 		"Select Profile Manually",
 		"Full Infrastructure Audit",
-		"Resume Previous Audit",
+		"Saved Audits",
 		"Open Local Dashboard",
 		"Manage Tools",
 		"Settings",

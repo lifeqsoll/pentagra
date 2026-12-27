@@ -230,11 +230,11 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 	}
 	defer tx.Rollback()
 	where, args := graphWhere(query)
-	nodeRows, err := tx.QueryContext(ctx, `WITH visible AS (
-		SELECT id FROM graph_nodes n `+where+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
+	nodeRows, err := tx.QueryContext(ctx, dashboardNodes+`, visible AS (
+		SELECT id FROM dashboard_nodes n `+where+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
 	) SELECT n.id, COALESCE(n.scan_id,''), n.type, n.label, n.confidence, n.metadata, COALESCE(n.first_seen,''), COALESCE(n.last_seen,''),
 		COALESCE(f.severity,''), COALESCE(f.status,''), f.cvss, COALESCE(f.source_tool,'')
-		FROM graph_nodes n LEFT JOIN findings f ON f.id=n.id WHERE n.id IN (SELECT id FROM visible) ORDER BY lower(n.type), lower(n.label), n.id`, append(append([]any(nil), args...), query.Limit+1, query.Offset)...)
+		FROM dashboard_nodes n LEFT JOIN findings f ON f.id=n.id WHERE n.id IN (SELECT id FROM visible) ORDER BY lower(n.type), lower(n.label), n.id`, append(append([]any(nil), args...), query.Limit+1, query.Offset)...)
 	if err != nil {
 		return DashboardGraph{}, fmt.Errorf("query dashboard graph nodes: %w", err)
 	}
@@ -282,12 +282,15 @@ func (store *Store) GetDashboardGraph(ctx context.Context, query GraphQuery) (Da
 		}
 		return result, nil
 	}
-	edgeWhere, edgeArgs := graphWhere(query)
+	visibleJSON, err := json.Marshal(visibleIDs)
+	if err != nil {
+		return DashboardGraph{}, fmt.Errorf("encode visible dashboard nodes: %w", err)
+	}
 	edgeRows, err := tx.QueryContext(ctx, `WITH visible AS (
-		SELECT id FROM graph_nodes n `+edgeWhere+` ORDER BY lower(n.type), lower(n.label), n.id LIMIT ? OFFSET ?
+		SELECT key AS id FROM json_each(?)
 	) SELECT e.id, e.source_id, e.target_id, e.type, COALESCE(e.evidence_id,''), e.confidence, e.metadata
 		FROM graph_edges e WHERE e.source_id IN (SELECT id FROM visible) AND e.target_id IN (SELECT id FROM visible)
-		ORDER BY e.id LIMIT ?`, append(append(append([]any(nil), edgeArgs...), query.Limit, query.Offset), maxGraphEdges)...)
+		ORDER BY e.id LIMIT ?`, string(visibleJSON), maxGraphEdges)
 	if err != nil {
 		return DashboardGraph{}, fmt.Errorf("query dashboard graph edges: %w", err)
 	}
@@ -502,14 +505,14 @@ func (store *Store) ListDashboardTimeline(ctx context.Context, limit int) ([]Das
 	if limit < 1 || limit > 1000 {
 		return nil, errors.New("timeline limit must be between 1 and 1000")
 	}
-	query := `SELECT id, event_at, event_type, entity_type, entity_id, label, scan_id, details FROM (
+	query := dashboardNodes + ` SELECT id, event_at, event_type, entity_type, entity_id, label, scan_id, details FROM (
 		SELECT id, started_at AS event_at, 'scan' AS event_type, 'scan' AS entity_type, id AS entity_id, profile_id AS label, id AS scan_id, status AS details FROM scans
 		UNION ALL
-		SELECT id || ':first', first_seen AS event_at, 'asset' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'First observed' AS details FROM graph_nodes WHERE first_seen IS NOT NULL AND (lower(type)<>'finding' OR json_extract(metadata, '$.canonical_id') IS NULL)
+		SELECT id || ':first', first_seen AS event_at, 'asset' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'First observed' AS details FROM dashboard_nodes WHERE first_seen IS NOT NULL AND (lower(type)<>'finding' OR json_extract(metadata, '$.canonical_id') IS NULL)
 		UNION ALL
 		SELECT h.id, h.observed_at AS event_at, 'finding' AS event_type, 'finding' AS entity_type, h.identity_id AS entity_id, COALESCE(json_extract(h.snapshot_json, '$.title'), h.identity_id) AS label, h.scan_id, 'Status: ' || h.status AS details FROM finding_history h
 		UNION ALL
-		SELECT id || ':last', last_seen AS event_at, 'changed' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'Last observed' AS details FROM graph_nodes WHERE last_seen IS NOT NULL AND last_seen<>first_seen
+		SELECT id || ':last', last_seen AS event_at, 'changed' AS event_type, type AS entity_type, id AS entity_id, label, COALESCE(scan_id,'') AS scan_id, 'Last observed' AS details FROM dashboard_nodes WHERE last_seen IS NOT NULL AND last_seen<>first_seen
 		UNION ALL
 		SELECT id || ':edge', first_seen AS event_at, 'relationship' AS event_type, type AS entity_type, id AS entity_id, source_id || ' → ' || target_id AS label, COALESCE((SELECT scan_id FROM graph_nodes WHERE id=source_id), '') AS scan_id, 'Relationship recorded' AS details FROM graph_edges WHERE first_seen IS NOT NULL
 	) ORDER BY event_at DESC, id DESC LIMIT ?`
@@ -549,8 +552,10 @@ func (store *Store) GetDashboardEvidence(ctx context.Context, id string) (Dashbo
 	var hostID, serviceID, source, content, hash sql.NullString
 	var created string
 	var metadata string
-	err := store.db.QueryRowContext(ctx, `SELECT e.id, e.scan_id, e.host_id, e.service_id, e.kind, e.source_tool, e.content, e.sha256, e.created_at, COALESCE(n.metadata,'{}')
-		FROM evidence e LEFT JOIN graph_nodes n ON n.id=e.id AND n.type='evidence' WHERE e.id=?`, id).
+	err := store.db.QueryRowContext(ctx, dashboardDetailIDs+` SELECT e.id, e.scan_id, e.host_id, e.service_id, e.kind, e.source_tool,
+		CASE WHEN s.id IS NULL THEN e.content END, CASE WHEN s.id IS NULL THEN e.sha256 END, e.created_at,
+		CASE WHEN s.id IS NULL THEN COALESCE(n.metadata,'{}') ELSE '{}' END
+		FROM evidence e LEFT JOIN graph_nodes n ON n.id=e.id AND n.type='evidence' LEFT JOIN sensitive_ids s ON s.id=e.id WHERE e.id=?1`, id).
 		Scan(&item.ID, &item.ScanID, &hostID, &serviceID, &item.Kind, &source, &content, &hash, &created, &metadata)
 	if err != nil {
 		return DashboardEvidence{}, err

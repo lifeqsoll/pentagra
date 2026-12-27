@@ -116,6 +116,8 @@ penta notes
 
 The graph and notes commands open the corresponding views of the local dashboard. Running `penta` without a subcommand opens the terminal workflow.
 
+Choose **Saved Audits** in `penta tui` to browse the [read-only archive](docs/CLI_REFERENCE.md#saved-audit-history). Open a saved report in English, Russian or both languages. The preview flags reports from earlier attempts.
+
 ### Explore the workspace
 
 ```sh

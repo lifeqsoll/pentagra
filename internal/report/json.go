@@ -6,7 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -239,9 +242,21 @@ func sanitize(report Report) Report {
 		coverage := SummarizeCoverage(execution.Checks)
 		execution.Coverage = &coverage
 	}
+	sensitiveIDs := make(map[string]bool, len(report.SensitiveEvidence))
+	for _, summary := range report.SensitiveEvidence {
+		sensitiveIDs[summary.EvidenceID] = true
+	}
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
 		evidence := &report.Evidence[i]
+		if sensitiveIDs[evidence.ID] || strings.EqualFold(strings.TrimSpace(evidence.Kind), "secret_observation") {
+			evidence.Content = ""
+			evidence.ObservedValue = ""
+			evidence.Summary = ""
+			evidence.Interpretation = ""
+			evidence.UpstreamConfidence = ""
+			evidence.Metadata = sensitiveEvidenceMetadata(evidence.Metadata)
+		}
 		normalizeAssessment(&evidence.ConfidenceClass, &evidence.ConfidenceRationale, &evidence.VerificationStatus)
 		evidence.ID = security.Redact(evidence.ID)
 		evidence.Kind = security.Redact(evidence.Kind)
@@ -273,6 +288,9 @@ func sanitize(report Report) Report {
 		summary.EvidenceID = security.Redact(summary.EvidenceID)
 		summary.ModuleID = security.Redact(summary.ModuleID)
 		summary.Experiment = security.Redact(summary.Experiment)
+		if i := strings.IndexAny(summary.URL, "?#"); i >= 0 {
+			summary.URL = summary.URL[:i] + "?[REDACTED]"
+		}
 		summary.URL = security.Redact(summary.URL)
 		summary.Field = security.Redact(summary.Field)
 		summary.Category = security.Redact(summary.Category)
@@ -368,4 +386,46 @@ func stringMapAsAny(input map[string]string) map[string]any {
 		result[key] = value
 	}
 	return result
+}
+
+var evidenceLabel = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,80}$`)
+
+func sensitiveEvidenceMetadata(metadata map[string]any) map[string]any {
+	safe := make(map[string]any)
+	for _, key := range []string{"method", "probe_class", "parameter", "route"} {
+		value, ok := metadata[key].(string)
+		if !ok {
+			continue
+		}
+		switch key {
+		case "method":
+			switch value {
+			case "GET", "HEAD", "POST", "OPTIONS", "PUT", "PATCH", "DELETE", "TRACE", "CONNECT":
+			default:
+				continue
+			}
+		case "route":
+			if i := strings.IndexAny(value, "?#"); i >= 0 {
+				value = value[:i]
+			}
+			if !strings.HasPrefix(value, "/") || strings.HasPrefix(value, "//") || strings.ContainsAny(value, " \t\r\n") {
+				continue
+			}
+		default:
+			if !evidenceLabel.MatchString(value) {
+				continue
+			}
+		}
+		safe[key] = value
+	}
+	if response, ok := metadata["response_summary"].(string); ok {
+		code, _, _ := strings.Cut(response, " ")
+		if n, err := strconv.Atoi(code); err == nil && len(code) == 3 && http.StatusText(n) != "" {
+			safe["response_summary"] = code + " " + http.StatusText(n)
+		}
+	}
+	if len(safe) == 0 {
+		return nil
+	}
+	return safe
 }

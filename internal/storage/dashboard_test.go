@@ -1251,3 +1251,82 @@ func TestDashboardNoteExportRejectsRawNoteBytesAboveArchiveLimit(t *testing.T) {
 		t.Fatalf("ListDashboardNotesForExport() error = %v, want raw note byte preflight limit", err)
 	}
 }
+
+func TestDashboardMasksLegacySensitiveEvidence(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "legacy.db")
+	store, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC()
+	scan := ScanRecord{ID: "legacy-scan", EngagementID: "legacy-eng", EngagementName: "fixture", ProfileID: "web-application", Preset: "standard", Status: "completed", ScopeYAML: "engagement:\n  authorized: true\n", Targets: []string{"example.test"}, StartedAt: now}
+	if err := store.CreateScan(ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	input := report.Report{ID: scan.ID, GeneratedAt: now, Evidence: []report.Evidence{
+		{ID: "linked", Kind: "http"}, {ID: "unlinked", Kind: "secret_observation"}, {ID: "public", Kind: "http", Content: "public content", Summary: "visible"},
+	}, SensitiveEvidence: []report.SensitiveEvidenceSummary{{
+		EvidenceID: "linked", ModuleID: "fixture", Experiment: "form", Field: "password", Category: "credential", Severity: "high", FingerprintSHA256: strings.Repeat("b", 64), Recommendation: "Rotate.",
+	}}}
+	if err := store.PersistScanReport(ctx, scan.ID, scan.EngagementID, input); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	const raw = "opaqueLegacyValue"
+	for _, key := range []string{"linked", "unlinked"} {
+		id := scanScopedID(scan.ID, "evidence:"+key)
+		if _, err := store.db.ExecContext(ctx, "UPDATE evidence SET content=?, sha256='old-digest' WHERE id=?", raw, id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.db.ExecContext(ctx, "UPDATE graph_nodes SET label=?, metadata=json_object('summary',?) WHERE id=?", raw, raw, id); err != nil {
+			t.Fatal(err)
+		}
+		item, err := reader.GetDashboardEvidence(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if item.Content != "" || item.SHA256 != "" || strings.Contains(fmt.Sprint(item.Metadata), raw) {
+			t.Errorf("legacy %s detail exposed sensitive data", key)
+		}
+	}
+	var retained int
+	if err := store.db.QueryRowContext(ctx, "SELECT count(*) FROM evidence WHERE content=?", raw).Scan(&retained); err != nil || retained != 2 {
+		t.Fatalf("read changed legacy rows: count=%d err=%v", retained, err)
+	}
+	ordinary, err := reader.GetDashboardEvidence(ctx, scanScopedID(scan.ID, "evidence:public"))
+	if err != nil || ordinary.Content != "public content" {
+		t.Fatalf("ordinary evidence lost: %v", err)
+	}
+	graph, err := reader.GetDashboardGraph(ctx, GraphQuery{Limit: 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(graph.Nodes) != 3 || strings.Contains(fmt.Sprint(graph.Nodes), raw) {
+		t.Error("graph lost nodes or exposed sensitive data")
+	}
+	matches, err := reader.GetDashboardGraph(ctx, GraphQuery{Search: raw, Limit: 10})
+	if err != nil || len(matches.Nodes) != 0 {
+		t.Errorf("search matched hidden labels: %v", err)
+	}
+	events, err := reader.ListDashboardTimeline(ctx, 100)
+	if err != nil || strings.Contains(fmt.Sprint(events), raw) {
+		t.Errorf("timeline exposed sensitive labels: %v", err)
+	}
+	if _, err := store.db.ExecContext(ctx, "UPDATE scan_reports SET report_json='broken' WHERE scan_id=?", scan.ID); err != nil {
+		t.Fatal(err)
+	}
+	item, err := reader.GetDashboardEvidence(ctx, scanScopedID(scan.ID, "evidence:linked"))
+	if err != nil || item.Content != "" {
+		t.Errorf("invalid report should hide evidence without breaking detail: %v", err)
+	}
+	graph, err = reader.GetDashboardGraph(ctx, GraphQuery{Limit: 10})
+	if err != nil || len(graph.Nodes) != 3 || strings.Contains(fmt.Sprint(graph.Nodes), raw) {
+		t.Errorf("invalid report should hide evidence without breaking graph: %v", err)
+	}
+}

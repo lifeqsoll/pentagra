@@ -895,3 +895,60 @@ func TestJSONAcceptsPartialAndConfigurationSkippedExecutionStatuses(t *testing.T
 		}
 	}
 }
+
+func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
+	const raw = "opaqueFixtureValue"
+	input := Report{
+		GeneratedAt: testTime(),
+		SensitiveEvidence: []SensitiveEvidenceSummary{{
+			EvidenceID: "ev1", ModuleID: "fixture", Experiment: "form", URL: "https://example.test/login?code=" + raw + "#" + raw,
+			Field: "password", Category: "credential", Severity: "high",
+			FingerprintSHA256: strings.Repeat("a", 64), Recommendation: "Rotate.",
+		}},
+		Evidence: []Evidence{
+			{ID: "ev1", Kind: "http", SourceType: EvidenceSourceSelfReported, SubjectID: "fixture", ObservationType: "form", Content: raw, ObservedValue: raw, Summary: raw, Interpretation: raw,
+				Metadata: map[string]any{"body": raw, "route": "/login?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET"}},
+			{ID: "ev2", Kind: "secret_observation", Content: raw, ObservedValue: raw},
+			{ID: "ev3", Kind: "http", Content: "ordinary fixture"},
+		},
+	}
+	var output bytes.Buffer
+	if err := WriteJSON(&output, input); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), raw) {
+		t.Error("opaque secret in JSON")
+	}
+	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical} {
+		output.Reset()
+		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: variant, Language: ReportLanguageAll}); err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(output.String(), raw) {
+			t.Errorf("opaque secret in %s Markdown", variant)
+		}
+	}
+	safe := CanonicalizeReport(input)
+	again := CanonicalizeReport(safe)
+	if again.Evidence[0].ConfidenceClass != safe.Evidence[0].ConfidenceClass || again.SensitiveEvidence[0].URL != safe.SensitiveEvidence[0].URL {
+		t.Error("repeated export changed confidence or URL")
+	}
+	output.Reset()
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(output.String(), raw) {
+		t.Error("opaque secret in default Markdown")
+	}
+	for _, e := range safe.Evidence[:2] {
+		if e.Content != "" || e.SHA256 != "" {
+			t.Errorf("retained payload or digest for %s", e.ID)
+		}
+	}
+	if safe.Evidence[0].Metadata["method"] != "GET" || safe.Evidence[2].Content != "ordinary fixture" {
+		t.Error("lost safe context")
+	}
+	if input.Evidence[0].Content != raw || input.Evidence[0].Metadata["body"] != raw {
+		t.Error("mutated input")
+	}
+}

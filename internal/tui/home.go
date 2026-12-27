@@ -119,13 +119,13 @@ func (m HomeModel) Update(message tea.Msg) (tea.Model, tea.Cmd) {
 		s := &m.saved
 		if m.screen == screenSaved && s.preview && s.cancel != nil && msg.generation == s.generation && msg.id == s.rows[s.index].ID {
 			s.stop()
-			s.document = msg.lines
+			s.document, s.notice = msg.lines, msg.notice
 		}
 		return m, nil
 	case savedLoaded:
 		if m.screen == screenSaved && !m.saved.preview && m.saved.generation == msg.generation && m.saved.cancel != nil {
 			m.saved.stop()
-			m.saved.rows, m.saved.failed = msg.rows, msg.err != nil
+			m.saved.rows, m.saved.next, m.saved.failed = msg.page.Rows, msg.page.Next, msg.err != nil
 		}
 		return m, nil
 	}
@@ -407,7 +407,7 @@ func RunWithDetector(input io.Reader, output io.Writer, detector DetectFunc) err
 	return RunWithHistory(input, output, detector, nil, nil)
 }
 
-const savedLabel = "Resume Previous Audit"
+const savedLabel = "Saved Audits"
 
 func RunWithHistory(input io.Reader, output io.Writer, detector DetectFunc, load ListAudits, read ReadReport) error {
 	model := NewHomeModelWithDetector(detector)

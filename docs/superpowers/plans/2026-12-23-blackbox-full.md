@@ -344,3 +344,10 @@ Use exactly one subagent at a time. Assign each subagent one bounded block or re
 ## Implementation ledger
 
 Append one dated entry per completed block with changed files, commit, checks run, results, unresolved findings, and next block. Preserve the user's current branch and existing changes. Commit and push significant complete blocks after their relevant checks pass; do not push private journal files.
+
+### 2026-12-27 — Blocks 7–9, local report archive and privacy checkpoint
+
+- Block 7. The shared export path in `internal/report` suppresses payloads from marked sensitive evidence. Localized Markdown shows recorded attempt numbers and puts outcomes on completion events. Updated both Russian examples under `docs/examples`.
+- Block 8, read-only portion. `internal/storage`, `internal/app` and `internal/tui` now support a paged archive, English and Russian controls, combined report previews and an earlier-attempt indicator. The Dashboard masks legacy sensitive evidence at read time. Existing database files and prior exports retain their original contents.
+- Block 9, local checks and documentation. Updated README, CLI_REFERENCE, CAPABILITIES and DASHBOARD. Offline `go test ./... -count=1` passed in 36 packages. Focused race tests passed in storage, report, tui and app. `go build ./...`, `go vet ./...`, formatting and `git diff --check` passed.
+- Full acceptance remains open. The archive has no execution actions. The active engine, authenticated checks, additional active validation, execution wizard, continuation and linked runs remain outside this checkpoint. No external assessment or release was performed.
