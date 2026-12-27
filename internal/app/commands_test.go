@@ -711,6 +711,41 @@ func TestReportCommandSupportsLocalizedClientVariant(t *testing.T) {
 	}
 }
 
+func TestReportCommandExportsBilingualTechnicalCoverageWithoutSensitiveValues(t *testing.T) {
+	const secret = "OpaqueFixtureSecret987"
+	input := filepath.Join(t.TempDir(), "report.json")
+	contents := `{
+		"id":"scan-report-fixture","generated_at":"2026-11-30T10:00:00Z",
+		"scope":{"targets":["app.example.test"],"exclusions":["admin.example.test"]},
+		"module_executions":[{"id":"exec-report-fixture","module_id":"http-analysis","status":"partial","reason":"One check was skipped","checks":[
+			{"id":"check-complete","name":"Metadata","module_id":"http-analysis","required":true,"status":"completed","configured_budget_ms":1250,"evidence_ids":["evidence-fixture"]},
+			{"id":"check-skipped","name":"Additional coverage","module_id":"http-analysis","required":true,"status":"skipped","skip_reason":"Test account unavailable"}
+		]}],
+		"evidence":[{"id":"evidence-fixture","kind":"secret_observation","content":"` + secret + `","metadata":{"route":"/fixture/` + secret + `"}}],
+		"sensitive_evidence":[{"evidence_id":"evidence-fixture","module_id":"http-analysis","experiment":"response-metadata","url":"https://app.example.test/fixture/` + secret + `","field":"test-field","category":"credential","severity":"high","fingerprint_sha256":"` + strings.Repeat("a", 64) + `","recommendation":"Rotate the test credential"}]
+	}`
+	if err := os.WriteFile(input, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	output, err := runCommand(t, "report", "--input", input, "--format", "markdown", "--variant", "technical", "--language", "all")
+	if err != nil {
+		t.Fatalf("technical report export: %v", err)
+	}
+	if strings.Contains(output, secret) || strings.Contains(output, "/fixture/") {
+		t.Fatal("technical report included the marked secret or its location path")
+	}
+	for _, fragment := range []string{"# Technical Report", "# Технический отчёт", "Coverage is partial", "Покрытие неполное", "Budget (ms)", "Лимит времени (мс)"} {
+		if !strings.Contains(output, fragment) {
+			t.Errorf("technical report omitted %q", fragment)
+		}
+	}
+	for _, fragment := range []string{`admin\.example\.test`, `check\-skipped`, "Test account unavailable", "| 1250 |", strings.Repeat("a", 64)} {
+		if strings.Count(output, fragment) < 2 {
+			t.Errorf("technical report did not preserve %q in both languages", fragment)
+		}
+	}
+}
+
 func TestReportCommandSanitizesImportedEvidenceBeforeExport(t *testing.T) {
 	input := filepath.Join(t.TempDir(), "untrusted-report.json")
 	contents := `{"generated_at":"2026-11-30T10:00:00Z","evidence":[{"id":"imported-evidence","kind":"http","source_tool":"fixture","collector_id":"fixture-importer","subject_id":"asset-1","source_type":"self_reported","observation_type":"server_header","observed_value":"Server: nginx; Set-Cookie: sid=fixture-import-session","interpretation":"The service claims nginx","confidence_class":"verified","verification_status":"verified","summary":"Authorization: Bearer fixture-import-token","content":"password=fixture-import-password","metadata":{"session_id":"fixture-import-session-id"}}]}`
