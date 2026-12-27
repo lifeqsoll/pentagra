@@ -664,6 +664,26 @@ func TestLocalizedExecutionStatusesAndRate(t *testing.T) {
 	}
 }
 
+func TestTechnicalReportSeparatesExecutionStatusFromCoverage(t *testing.T) {
+	input := sampleReport()
+	input.ExecutionStatus = ExecutionCancelled
+	input.ModuleExecutions = []ModuleExecution{{ID: "module", ModuleID: "fixture", Status: ExecutionCompleted,
+		Checks: []CheckResult{{ID: "check", Name: "Fixture check", ModuleID: "fixture", Required: true, Status: CheckCompleted}},
+	}}
+	var out bytes.Buffer
+	if err := WriteMarkdownWithOptions(&out, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"| Execution status | cancelled |", "| Состояние выполнения | отменено |",
+		"| full | 1 | 1 | 1 |", "| полное | 1 | 1 | 1 |", "## Methodology", "## Методология",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("technical report omitted %q", want)
+		}
+	}
+}
+
 func TestReportAttemptTimeline(t *testing.T) {
 	start := testTime()
 	end := start.Add(time.Second)

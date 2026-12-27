@@ -984,6 +984,8 @@ func writeClientReport(out *strings.Builder, report Report, text markdownDiction
 func writeTechnicalReport(out *strings.Builder, report Report, text markdownDictionary, language ReportLanguage) {
 	localizedSection(out, text["scope"])
 	writeLocalizedScope(out, report.Scope, text, language)
+	localizedSection(out, text["methodology"])
+	writeListOrEmpty(out, report.Methodology, text["not_recorded"])
 	localizedSection(out, text["modules"])
 	writeLocalizedModules(out, report, text, language)
 	localizedSection(out, text["coverage"])
@@ -1389,6 +1391,7 @@ func writeLocalizedReproducibility(out *strings.Builder, report Report, text mar
 		{localizedValue("scope reference", language), report.Reproducibility.ScopeReference},
 		{localizedValue("profile reference", language), report.Reproducibility.ProfileReference},
 		{localizedValue("configuration digest", language), report.Reproducibility.ConfigurationDigest},
+		{text["execution_status"], localizedStatus(string(report.ExecutionStatus), text)},
 	}
 	if report.Reproducibility.AttemptNumber > 0 {
 		rows[1][1] = fmt.Sprint(report.Reproducibility.AttemptNumber)
