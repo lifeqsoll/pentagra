@@ -217,6 +217,23 @@ func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) 
 	}
 }
 
+func TestTechnicalMarkdownPreservesFindingIdentifiersInBothLanguages(t *testing.T) {
+	input := sampleReport()
+	score := 5.3
+	input.Findings[0].CVE = "CVE-2000-0001"
+	input.Findings[0].CWE = "CWE-16"
+	input.Findings[0].CVSS = &score
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatal(err)
+	}
+	for _, label := range []string{"Identifiers and score", "Идентификаторы и оценка"} {
+		if !strings.Contains(output.String(), "**"+label+":** "+escapeMarkdown("CVE=CVE-2000-0001, CWE=CWE-16, CVSS=5.3")) {
+			t.Errorf("missing recorded finding identifiers and score for %q", label)
+		}
+	}
+}
+
 func TestMarkdownSensitiveSummaryUsesFingerprintAndRedactsSecrets(t *testing.T) {
 	input := Report{GeneratedAt: testTime(), SensitiveEvidence: []SensitiveEvidenceSummary{{
 		EvidenceID: "evidence-secret-1", ModuleID: "http-analysis", Experiment: "http-form-check", URL: "https://app.example.test/login?token=private-token-value",

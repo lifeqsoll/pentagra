@@ -346,18 +346,8 @@ func writeFindings(out *strings.Builder, findings []Finding, hasAssessmentLimita
 		} else {
 			fmt.Fprintf(out, "Affected location: %s\n\n", escapeMarkdown(strings.Join(location, ", ")))
 		}
-		if finding.CVE != "" || finding.CWE != "" || finding.CVSS != nil {
-			parts := make([]string, 0, 3)
-			if finding.CVE != "" {
-				parts = append(parts, "CVE="+finding.CVE)
-			}
-			if finding.CWE != "" {
-				parts = append(parts, "CWE="+finding.CWE)
-			}
-			if finding.CVSS != nil {
-				parts = append(parts, fmt.Sprintf("CVSS=%.1f", *finding.CVSS))
-			}
-			fmt.Fprintf(out, "Validated identifiers and score: %s\n\n", escapeMarkdown(strings.Join(parts, ", ")))
+		if identifiers := findingIdentifiers(finding); identifiers != "" {
+			fmt.Fprintf(out, "Validated identifiers and score: %s\n\n", escapeMarkdown(identifiers))
 		}
 		if finding.SourceTool != "" {
 			fmt.Fprintf(out, "Source: %s\n\n", escapeMarkdown(finding.SourceTool))
@@ -852,7 +842,8 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 			"findings":    "Находки и рекомендации", "finding_id": "ID находки", "title": "Название", "severity": "Критичность",
 			"classification": "Классификация", "asset": "Затронутый ресурс", "evidence_ids": "ID свидетельств", "lifecycle": "Статус",
 			"description": "Описание", "impact": "Влияние", "remediation": "Исправление", "no_findings": "Находки не зарегистрированы.",
-			"recommendations": "Рекомендации", "limitations": "Ограничения", "warnings": "Предупреждения", "conclusion": "Вывод", "absence_notice": "Отсутствие находок не доказывает безопасность проверенной среды.",
+			"identifiers_score": "Идентификаторы и оценка",
+			"recommendations":   "Рекомендации", "limitations": "Ограничения", "warnings": "Предупреждения", "conclusion": "Вывод", "absence_notice": "Отсутствие находок не доказывает безопасность проверенной среды.",
 			"technical_details": "Технические детали", "modules": "Выполнение модулей", "module": "Модуль", "tool": "Инструмент",
 			"status": "Статус", "version": "Версия", "module_reason": "Причина", "check_outcomes": "Выполнение проверок",
 			"check_id": "ID проверки", "check": "Проверка", "evidence": "Свидетельства", "check_reason": "Причина ошибки / пропуска",
@@ -899,7 +890,8 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		"findings":       "Findings and Recommendations", "finding_id": "Finding ID", "title": "Title", "severity": "Severity",
 		"classification": "Classification", "asset": "Affected asset", "evidence_ids": "Evidence IDs", "lifecycle": "Status",
 		"description": "Description", "impact": "Impact", "remediation": "Remediation", "no_findings": "No findings recorded.",
-		"recommendations": "Recommendations", "limitations": "Limitations", "warnings": "Warnings", "conclusion": "Conclusion", "absence_notice": "Absence of findings does not prove that the assessed environment is secure.",
+		"identifiers_score": "Identifiers and score",
+		"recommendations":   "Recommendations", "limitations": "Limitations", "warnings": "Warnings", "conclusion": "Conclusion", "absence_notice": "Absence of findings does not prove that the assessed environment is secure.",
 		"technical_details": "Technical Evidence", "modules": "Module Executions", "module": "Module", "tool": "Tool",
 		"status": "Status", "version": "Version", "module_reason": "Reason", "check_outcomes": "Check Outcomes",
 		"check_id": "Check ID", "check": "Check", "evidence": "Evidence IDs", "check_reason": "Reason",
@@ -1203,6 +1195,9 @@ func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markd
 			fmt.Fprintf(out, "**%s:** %s\n\n", text["remediation"], escapeMarkdown(finding.Remediation))
 		}
 		if technical {
+			if identifiers := findingIdentifiers(finding); identifiers != "" {
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["identifiers_score"], escapeMarkdown(identifiers))
+			}
 			if finding.ConfidenceClass != "" || finding.ConfidenceRationale != "" {
 				fmt.Fprintf(out, "**%s:** %s", text["confidence"], escapeMarkdown(localizedStatus(confidenceDisplay(finding.ConfidenceClass), text)))
 				if finding.ConfidenceRationale != "" {
@@ -1225,6 +1220,20 @@ func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markd
 		}
 		_ = language
 	}
+}
+
+func findingIdentifiers(finding Finding) string {
+	var parts []string
+	if finding.CVE != "" {
+		parts = append(parts, "CVE="+finding.CVE)
+	}
+	if finding.CWE != "" {
+		parts = append(parts, "CWE="+finding.CWE)
+	}
+	if finding.CVSS != nil {
+		parts = append(parts, fmt.Sprintf("CVSS=%.1f", *finding.CVSS))
+	}
+	return strings.Join(parts, ", ")
 }
 
 func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text markdownDictionary) {
