@@ -419,9 +419,16 @@ func TestNetworkTaskRequiresExplicitSchemeAndPort(t *testing.T) {
 				Rate: 10, Concurrency: 1, HostsRequested: 1, Timeout: time.Second,
 				AuthorizedScope: authorizedScope(targets[0].Host, targets[0].EffectivePort(), "search", "SEARCH_API_GET"),
 			}
-			result := (Adapter{}).Run(context.Background(), task)
+			resolver := &countingResolver{addresses: []netip.Addr{netip.MustParseAddr("192.0.2.44")}}
+			result := (Adapter{Resolver: resolver}).Run(context.Background(), task)
 			if result.Status != report.ExecutionDeniedScope && result.Status != report.ExecutionFailedStart {
-				t.Fatalf("target without explicit service port/scheme status = %q", result.Status)
+				t.Fatalf("target without an explicit allowed service endpoint status = %q", result.Status)
+			}
+			if targets[0].Scheme == "" && resolver.calls.Load() != 0 {
+				t.Fatalf("scheme-less target reached DNS resolver %d times", resolver.calls.Load())
+			}
+			if result.Status == report.ExecutionDeniedScope && resolver.calls.Load() > 0 && len(result.Evidence) != 0 {
+				t.Fatalf("out-of-scope fixture address produced evidence: %#v", result.Evidence)
 			}
 		})
 	}

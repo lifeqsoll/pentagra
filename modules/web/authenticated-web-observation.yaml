@@ -1,0 +1,25 @@
+id: authenticated-web-observation
+version: 0.1.0
+description: Bounded same-origin GET route observation using an explicitly selected test actor; does not submit forms or infer BOLA/BFLA from response status alone.
+status: implemented
+opt_in: true
+dependencies: []
+applicable_profiles: [blackbox-full]
+required_tools: []
+permissions: [network:authenticated, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 5m
+rate_limit: 4
+input_schema:
+  type: object
+  required: [target, port, actor_id]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+    actor_id: {type: string}
+output_schema:
+  type: object
+  properties:
+    routes: {type: array}
+    response_metadata: {type: array}

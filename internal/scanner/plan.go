@@ -458,7 +458,7 @@ func estimatedHostCount(endpoint target.Target) (int, error) {
 func actionForModule(module modules.Module) (scope.Action, bool) {
 	for _, permission := range module.Permissions {
 		switch strings.ToLower(strings.TrimSpace(permission)) {
-		case "database:read-only":
+		case "database:read-only", "network:authenticated":
 			return scope.ActionAuthenticated, true
 		case "filesystem:read", "local:inventory":
 			return scope.ActionConfigRead, true
@@ -498,7 +498,7 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "tls", "TLS_HANDSHAKE"
 	case "http-analysis", "panel-fingerprint":
 		return "http", "HEAD"
-	case "web-route-discovery", "web-parameter-validation":
+	case "web-route-discovery", "web-parameter-validation", "authenticated-web-observation":
 		return "http", "GET"
 	case "web-template-audit":
 		return "vulnerability", "NUCLEI_HTTP_SAFE"

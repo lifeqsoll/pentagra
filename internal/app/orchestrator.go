@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.yaml.in/yaml/v3"
 	"penta/internal/audit"
+	"penta/internal/authprofile"
 	"penta/internal/modules"
 	"penta/internal/report"
 	"penta/internal/scanner"
@@ -147,14 +148,85 @@ type scanDependencies struct {
 	OpenStore               func(path string) (*storage.Store, error)
 	NewScanID               func() (string, error)
 	AppVersion              string
+	AuthProfile             *authprofile.Profile
+	CredentialLookup        func(string) (string, bool)
 	PostgresStartupUser     string
 	PostgresStartupDatabase string
 	PostgresCredentials     *audit.PostgresCredentials
 }
 
+func bindAuthProfile(plan *scanner.Plan, profile *authprofile.Profile) error {
+	if plan == nil {
+		return errors.New("auth-profile binding requires a scan plan")
+	}
+	plan.AuthProfileID = ""
+	plan.AuthProfileFingerprint = ""
+	plan.AuthActors = nil
+	if profile == nil {
+		return nil
+	}
+	if plan.ProfileID != "blackbox-full" {
+		return errors.New("auth-profile is currently supported only by the blackbox-full profile")
+	}
+	fingerprint, err := profile.Fingerprint()
+	if err != nil {
+		return errors.New("auth-profile configuration is invalid")
+	}
+	plan.AuthProfileID = profile.ID
+	plan.AuthProfileFingerprint = fingerprint
+	plan.AuthActors = make([]scanner.AuthActor, 0, len(profile.Actors))
+	for _, actor := range profile.Actors {
+		plan.AuthActors = append(plan.AuthActors, scanner.AuthActor{ID: actor.ID, Role: actor.Role, Type: actor.Auth.Type})
+	}
+	sort.Slice(plan.AuthActors, func(i, j int) bool { return plan.AuthActors[i].ID < plan.AuthActors[j].ID })
+	return nil
+}
+
+func validateResumeAuthProfile(stored scanner.Plan, profile *authprofile.Profile) error {
+	if stored.AuthProfileID == "" {
+		if profile != nil {
+			return errors.New("saved scan has no auth-profile; start a separate audit to add test actors")
+		}
+		return nil
+	}
+	if profile == nil || profile.ID != stored.AuthProfileID {
+		return errors.New("resume requires the same auth-profile ID that was used by the saved scan")
+	}
+	current := scanner.Plan{ProfileID: stored.ProfileID}
+	if err := bindAuthProfile(&current, profile); err != nil {
+		return err
+	}
+	if stored.AuthProfileFingerprint == "" || current.AuthProfileFingerprint != stored.AuthProfileFingerprint {
+		return errors.New("resume auth-profile origin, actor configuration, or credential reference changed")
+	}
+	if len(current.AuthActors) != len(stored.AuthActors) {
+		return errors.New("resume auth-profile actor aliases, roles, or authentication types changed")
+	}
+	for index := range current.AuthActors {
+		if current.AuthActors[index] != stored.AuthActors[index] {
+			return errors.New("resume auth-profile actor aliases, roles, or authentication types changed")
+		}
+	}
+	return nil
+}
+
+func loadAuthProfileForRun(path string) (*authprofile.Profile, func(string) (string, bool), error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, nil
+	}
+	profile, err := authprofile.Load(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := profile.ValidateSecretReferences(os.LookupEnv); err != nil {
+		return nil, nil, err
+	}
+	return &profile, os.LookupEnv, nil
+}
+
 func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
 	var targetInputs []string
-	var targetFile, profileID, scopeFile, outputPath string
+	var targetFile, profileID, scopeFile, outputPath, authProfileFile string
 	var modulesToRun, excludedModules, portInputs []string
 	var dkimSelectors []string
 	var axfrZone string
@@ -171,6 +243,18 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if strings.TrimSpace(profileID) == "" {
 				return errors.New("scan requires --profile")
+			}
+			dependencies.AuthProfile = nil
+			dependencies.CredentialLookup = nil
+			if strings.TrimSpace(authProfileFile) != "" {
+				if profileID != "blackbox-full" {
+					return errors.New("--auth-profile is currently supported only by the blackbox-full profile")
+				}
+				profile, lookup, err := loadAuthProfileForRun(authProfileFile)
+				if err != nil {
+					return err
+				}
+				dependencies.AuthProfile, dependencies.CredentialLookup = profile, lookup
 			}
 			selectedRunBudget, err := resolveBlackboxRunBudget(profileID, runBudget, cmd.Flags().Changed("run-budget"))
 			if err != nil {
@@ -190,6 +274,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	command.Flags().StringArrayVarP(&targetInputs, "target", "t", nil, "Target: domain, IP address, CIDR, or URL; repeat to add targets")
 	command.Flags().StringVar(&targetFile, "target-file", "", "Read one target per line from a file")
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the YAML authorization scope file")
+	command.Flags().StringVar(&authProfileFile, "auth-profile", "", "Private test-account profile for authenticated read-only checks")
 	command.Flags().StringArrayVar(&modulesToRun, "modules", nil, "Module to include; repeat to add modules")
 	command.Flags().StringArrayVar(&excludedModules, "exclude", nil, "Module to exclude; repeat to add modules")
 	command.Flags().StringVar(&preset, "preset", "", "Execution preset: passive, standard, or deep")
@@ -285,6 +370,9 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	plan, err := scanner.BuildPlanWithPortsAndConsent(profileID, include, exclude, preset, parsedTargets, currentScope, registry, portSelection, postConsent)
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
+	}
+	if err := bindAuthProfile(&plan, dependencies.AuthProfile); err != nil {
+		return err
 	}
 	applyProfileCoverageNotes(&plan)
 	plan.EngagementName = security.Redact(currentScope.Engagement.Name)
@@ -389,7 +477,7 @@ func newResumeCommand() *cobra.Command {
 }
 
 func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
-	var scopeFile, outputPath string
+	var scopeFile, outputPath, authProfileFile string
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
@@ -415,6 +503,15 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 			if cmd.Flags().Changed("run-budget") && (runBudget < defaultBlackboxRunBudget || runBudget > maxBlackboxRunBudget) {
 				return fmt.Errorf("resume --run-budget must be between %s and %s", defaultBlackboxRunBudget, maxBlackboxRunBudget)
 			}
+			dependencies.AuthProfile = nil
+			dependencies.CredentialLookup = nil
+			if strings.TrimSpace(authProfileFile) != "" {
+				profile, lookup, err := loadAuthProfileForRun(authProfileFile)
+				if err != nil {
+					return err
+				}
+				dependencies.AuthProfile, dependencies.CredentialLookup = profile, lookup
+			}
 			configured, err := configurePostgresRuntime(dependencies, pgUser, pgDatabase, pgPasswordEnv, true, os.Getenv)
 			if err != nil {
 				return err
@@ -424,6 +521,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 		},
 	}
 	command.Flags().StringVarP(&scopeFile, "scope", "s", "", "Path to the current YAML authorization scope file")
+	command.Flags().StringVar(&authProfileFile, "auth-profile", "", "Same private test-account profile used by the saved scan")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm current authorization for the saved targets")
 	command.Flags().BoolVar(&postConsent, "allow-post", false, "Confirm separately authorized non-destructive POST checks for this resume run")
 	command.Flags().IntVar(&threads, "threads", 0, "Maximum concurrency; cannot exceed either scope limit")
@@ -477,6 +575,9 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		!sameStrings(saved.Modules, uniqueStrings(storedPlan.IncludeModules)) {
 		return errors.New("saved scan metadata does not match its validated plan")
 	}
+	if err := validateResumeAuthProfile(storedPlan, dependencies.AuthProfile); err != nil {
+		return err
+	}
 	if storedPlan.EngagementName != "" && storedPlan.EngagementName != saved.EngagementName {
 		return errors.New("saved scan engagement metadata does not match its scan record")
 	}
@@ -498,6 +599,9 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	basePlan, err := scanner.BuildPlanWithPorts(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, savedScope, registry, requestedPorts)
 	if err != nil {
 		return fmt.Errorf("revalidate saved scan plan: %w", err)
+	}
+	if err := bindAuthProfile(&basePlan, dependencies.AuthProfile); err != nil {
+		return err
 	}
 	basePlan.EngagementName = saved.EngagementName
 	basePlan.EngagementID = saved.EngagementID
@@ -802,7 +906,11 @@ func openScanStore(dependencies scanDependencies, root string) (*storage.Store, 
 
 func buildScanAdapters(dependencies scanDependencies, root string) (map[string]scanner.Adapter, error) {
 	if dependencies.Adapters != nil {
-		return dependencies.Adapters(root)
+		adapters, err := dependencies.Adapters(root)
+		if err != nil {
+			return nil, err
+		}
+		return registerAuthenticatedWebAdapter(adapters, dependencies), nil
 	}
 	manager, err := defaultToolManagerFactory("")
 	if err != nil {
@@ -810,7 +918,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 	}
 	runner := &scanner.ProcessRunner{Tools: manager, Workspace: root}
 	localCollector := audit.LinuxCollector{Commands: localadapter.ManagedCommandRunner{Runner: runner}}
-	return map[string]scanner.Adapter{
+	adapters := map[string]scanner.Adapter{
 		"dns-inventory":               dns.DNSXAdapter{Runner: runner},
 		"dnssec-audit":                dnsauditadapter.DNSSECAdapter{},
 		"dns-zone-transfer":           dnsauditadapter.AXFRAdapter{},
@@ -826,7 +934,7 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"passive-subdomain-discovery": dns.SubfinderAdapter{Runner: runner},
 		"tls-audit":                   tlsadapter.Adapter{},
 		"http-analysis":               httpadapter.Adapter{Runner: runner},
-		"web-route-discovery":         webdiscoveryadapter.Adapter{},
+		"web-route-discovery":         webdiscoveryadapter.Adapter{AuthProfile: dependencies.AuthProfile, CredentialLookup: credentialLookup(dependencies)},
 		"web-parameter-validation":    webvalidationadapter.Adapter{},
 		"panel-fingerprint":           proxyvpnadapter.PanelAdapter{},
 		"web-template-audit":          nuclei.Adapter{Runner: runner, Workspace: root, TemplateRoot: filepath.Join(root, "templates", "nuclei-safe")},
@@ -843,7 +951,43 @@ func buildScanAdapters(dependencies scanDependencies, root string) (map[string]s
 		"search-api-audit":     serviceapiadapter.Adapter{},
 		"docker-api-audit":     serviceapiadapter.Adapter{},
 		"kubernetes-api-audit": serviceapiadapter.Adapter{},
-	}, nil
+	}
+	return registerAuthenticatedWebAdapter(adapters, dependencies), nil
+}
+
+func credentialLookup(dependencies scanDependencies) func(string) (string, bool) {
+	if dependencies.CredentialLookup != nil {
+		return dependencies.CredentialLookup
+	}
+	return os.LookupEnv
+}
+
+func registerAuthenticatedWebAdapter(adapters map[string]scanner.Adapter, dependencies scanDependencies) map[string]scanner.Adapter {
+	if adapters == nil {
+		adapters = make(map[string]scanner.Adapter)
+	}
+	if adapters["authenticated-web-observation"] != nil {
+		return adapters
+	}
+	adapter := webdiscoveryadapter.Adapter{AuthProfile: dependencies.AuthProfile, CredentialLookup: credentialLookup(dependencies)}
+	switch routeAdapter := adapters["web-route-discovery"].(type) {
+	case webdiscoveryadapter.Adapter:
+		adapter.Resolver = routeAdapter.Resolver
+		adapter.MaxPages = routeAdapter.MaxPages
+		adapter.MaxDepth = routeAdapter.MaxDepth
+		adapter.MaxResponseBytes = routeAdapter.MaxResponseBytes
+		adapter.ResponseHeaderWait = routeAdapter.ResponseHeaderWait
+	case *webdiscoveryadapter.Adapter:
+		if routeAdapter != nil {
+			adapter.Resolver = routeAdapter.Resolver
+			adapter.MaxPages = routeAdapter.MaxPages
+			adapter.MaxDepth = routeAdapter.MaxDepth
+			adapter.MaxResponseBytes = routeAdapter.MaxResponseBytes
+			adapter.ResponseHeaderWait = routeAdapter.ResponseHeaderWait
+		}
+	}
+	adapters["authenticated-web-observation"] = adapter
+	return adapters
 }
 
 func buildAdaptiveWebRouteTasks(plan scanner.Plan, results map[string]scanner.TaskResult) []scanner.Task {
@@ -1169,6 +1313,7 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 		{name: "web-route-discovery", build: func(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
 			return buildAdaptiveWebRouteStage(plan, results)
 		}},
+		{name: "authenticated-web-observation", build: buildAdaptiveAuthenticatedTasks},
 		{name: "web-parameter-validation", build: buildAdaptiveWebValidationTasks},
 	} {
 		newTasks, warnings := stage.build(plan, results)
@@ -1210,6 +1355,69 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 		}
 	}
 	return plan, persistenceDuration, nil
+}
+
+func buildAdaptiveAuthenticatedTasks(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+	if plan.ProfileID != "blackbox-full" || plan.AuthProfileID == "" || len(plan.AuthActors) == 0 {
+		return nil, nil
+	}
+	const maxAuthenticatedObservationTasks = 256
+	routeTasks := make([]scanner.Task, 0)
+	for _, task := range plan.Tasks {
+		if task.ModuleID != "web-route-discovery" {
+			continue
+		}
+		result, ok := results[task.ID]
+		if !ok || result.TaskID != task.ID || result.ModuleID != task.ModuleID || (result.Status != report.ExecutionCompleted && result.Status != report.ExecutionPartial) {
+			continue
+		}
+		routeTasks = append(routeTasks, task)
+	}
+	if len(routeTasks) == 0 {
+		return nil, []string{"No completed scoped web route inventory was available; authenticated route observations were not scheduled."}
+	}
+
+	actors := make([]scanner.AuthActor, 0, len(plan.AuthActors))
+	unsupportedActors := 0
+	for _, actor := range plan.AuthActors {
+		if actor.Type != "bearer-env" && actor.Type != "cookie-env" {
+			unsupportedActors++
+			continue
+		}
+		actors = append(actors, actor)
+	}
+	warnings := make([]string, 0, 2)
+	if unsupportedActors > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d auth-profile actor(s) use an unsupported authentication type; authenticated route observation was not scheduled for them.", unsupportedActors))
+	}
+	if len(actors) == 0 {
+		return nil, warnings
+	}
+	sort.Slice(actors, func(i, j int) bool { return actors[i].ID < actors[j].ID })
+	tasks := make([]scanner.Task, 0, min(maxAuthenticatedObservationTasks, len(routeTasks)*len(actors)))
+	for _, source := range routeTasks {
+		for _, actor := range actors {
+			if len(tasks) >= maxAuthenticatedObservationTasks {
+				warnings = append(warnings, "Authenticated route observation task limit reached; remaining actor/origin combinations were not tested.")
+				return tasks, warnings
+			}
+			task := scanner.Task{
+				ID:       adaptiveTaskID("authenticated-web-observation", source.ID, plan.AuthProfileID, actor.ID),
+				ModuleID: "authenticated-web-observation", ModuleVersion: "0.1.0", ProfileID: plan.ProfileID,
+				Target: source.Target, Port: source.Port, Action: scope.ActionAuthenticated, Method: "GET", Category: "http",
+				Rate: source.Rate, Concurrency: source.Concurrency, HostsRequested: source.HostsRequested,
+				MaxDiscoveredHosts: source.MaxDiscoveredHosts, MaxResolvedAddresses: source.MaxResolvedAddresses,
+				AuthProfileID: plan.AuthProfileID, AuthActorID: actor.ID, AuthActorRole: actor.Role, AuthActorType: actor.Type,
+				Preset: source.Preset, Timeout: source.Timeout, AuthorizedScope: source.AuthorizedScope,
+			}
+			if err := task.AuthorizedScope.Authorize(scope.Request{Host: task.Target.Host, Port: task.Port, Action: task.Action, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
+				task.InitialStatus = report.ExecutionDeniedScope
+				task.InitialReason = "authenticated route observation is outside the explicitly authorized scope"
+			}
+			tasks = append(tasks, task)
+		}
+	}
+	return tasks, warnings
 }
 
 func applyProfileCoverageNotes(plan *scanner.Plan) {
@@ -1301,7 +1509,7 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		if _, isStatic := staticIDs[task.ID]; isStatic {
 			continue
 		}
-		if task.ModuleID == "web-route-discovery" || task.ModuleID == "web-parameter-validation" {
+		if task.ModuleID == "web-route-discovery" || task.ModuleID == "authenticated-web-observation" || task.ModuleID == "web-parameter-validation" {
 			persistedAdaptiveIDs[task.ID] = struct{}{}
 			hasSavedAdaptiveWork = true
 		}
@@ -1364,7 +1572,12 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 
 	validationTasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: rebuildPlan.ProfileID, Tasks: routeTasks}, results)
 	warnings = appendUniqueStrings(routeWarnings, warnings...)
+	authenticatedPlan := rebuildPlan
+	authenticatedPlan.Tasks = routeTasks
+	authenticatedTasks, authenticatedWarnings := buildAdaptiveAuthenticatedTasks(authenticatedPlan, results)
+	warnings = appendUniqueStrings(warnings, authenticatedWarnings...)
 	derived := append([]scanner.Task(nil), generatedRouteTasks...)
+	derived = append(derived, authenticatedTasks...)
 	derived = append(derived, validationTasks...)
 	if legacyAdaptiveWork {
 		// Do not introduce new adaptive work while resuming a legacy profile.

@@ -206,6 +206,64 @@ func TestRestoreAdaptiveWebTasksRebuildsAndReauthorizesStoredRequests(t *testing
 	}
 }
 
+func TestRestoreAdaptiveWebTasksRebuildsAuthenticatedActorTasksAndReauthorizesThem(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "auth resume fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "auth-resume-http", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsed[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "auth-resume-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+	savedAuthorizationPlan := scanner.Plan{ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{{ID: "user_a", Role: "user", Type: "bearer-env"}}, Tasks: []scanner.Task{httpTask}}
+	routeTasks := buildAdaptiveWebRouteTasks(savedAuthorizationPlan, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(routeTasks) != 1 {
+		t.Fatalf("route tasks = %#v; want one", routeTasks)
+	}
+	routeResult := scanner.TaskResult{TaskID: routeTasks[0].ID, ModuleID: routeTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted}
+	authPlan := savedAuthorizationPlan
+	authPlan.Tasks = routeTasks
+	authTasks, warnings := buildAdaptiveAuthenticatedTasks(authPlan, map[string]scanner.TaskResult{routeTasks[0].ID: routeResult})
+	if len(authTasks) != 1 || len(warnings) != 0 {
+		t.Fatalf("authenticated tasks=%#v warnings=%#v", authTasks, warnings)
+	}
+	storedPlan := savedAuthorizationPlan
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, authTasks...)
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0"}
+	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	currentScope := savedScope
+	currentScope.Policy.AuthenticatedAudit = false
+	restored, restoredWarnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}, currentScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	if len(restored) != 2 || len(restoredWarnings) != 1 || !strings.Contains(restoredWarnings[0], "no eligible safe GET parameters") {
+		t.Fatalf("restored tasks=%#v warnings=%#v; want route and authenticated observation", restored, restoredWarnings)
+	}
+	var foundAuth bool
+	for _, task := range restored {
+		if task.ModuleID == "authenticated-web-observation" {
+			foundAuth = true
+			if task.AuthActorID != "user_a" || task.InitialStatus != report.ExecutionDeniedScope {
+				t.Fatalf("resume did not reauthorize actor task against current scope: %#v", task)
+			}
+		}
+	}
+	if !foundAuth {
+		t.Fatalf("authenticated actor task was not rebuilt: %#v", restored)
+	}
+}
+
 func TestRestoreAdaptiveWebTasksRebuildsLegacyNonBlackboxWork(t *testing.T) {
 	parsed, err := target.Parse("https://app.example.test")
 	if err != nil {

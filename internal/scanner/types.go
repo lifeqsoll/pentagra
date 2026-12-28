@@ -11,26 +11,29 @@ import (
 )
 
 type Plan struct {
-	ExecutionAttempt    int                       `json:"execution_attempt,omitempty"`
-	PostConsentGranted  bool                      `json:"post_consent_granted,omitempty"`
-	Warnings            []string                  `json:"warnings,omitempty"`
-	ProfileID           string                    `json:"profile_id"`
-	EngagementName      string                    `json:"engagement_name,omitempty"`
-	EngagementID        string                    `json:"engagement_id,omitempty"`
-	ScopeReference      string                    `json:"scope_reference,omitempty"`
-	ModuleVersions      map[string]string         `json:"module_versions,omitempty"`
-	Preset              string                    `json:"preset"`
-	TaskTimeoutOverride time.Duration             `json:"task_timeout_override,omitempty"`
-	Targets             []target.Target           `json:"targets"`
-	Tasks               []Task                    `json:"tasks"`
-	TotalHosts          int                       `json:"total_hosts"`
-	MaxRate             int                       `json:"max_rate"`
-	MaxConcurrency      int                       `json:"max_concurrency"`
-	IncludeModules      []string                  `json:"include_modules,omitempty"`
-	ExcludeModules      []string                  `json:"exclude_modules,omitempty"`
-	Ports               []int                     `json:"ports,omitempty"`
-	ScopeExclusions     []string                  `json:"scope_exclusions,omitempty"`
-	ScopeRestrictions   *report.ScopeRestrictions `json:"scope_restrictions,omitempty"`
+	ExecutionAttempt       int                       `json:"execution_attempt,omitempty"`
+	PostConsentGranted     bool                      `json:"post_consent_granted,omitempty"`
+	Warnings               []string                  `json:"warnings,omitempty"`
+	ProfileID              string                    `json:"profile_id"`
+	EngagementName         string                    `json:"engagement_name,omitempty"`
+	EngagementID           string                    `json:"engagement_id,omitempty"`
+	AuthProfileID          string                    `json:"auth_profile_id,omitempty"`
+	AuthProfileFingerprint string                    `json:"auth_profile_fingerprint,omitempty"`
+	AuthActors             []AuthActor               `json:"auth_actors,omitempty"`
+	ScopeReference         string                    `json:"scope_reference,omitempty"`
+	ModuleVersions         map[string]string         `json:"module_versions,omitempty"`
+	Preset                 string                    `json:"preset"`
+	TaskTimeoutOverride    time.Duration             `json:"task_timeout_override,omitempty"`
+	Targets                []target.Target           `json:"targets"`
+	Tasks                  []Task                    `json:"tasks"`
+	TotalHosts             int                       `json:"total_hosts"`
+	MaxRate                int                       `json:"max_rate"`
+	MaxConcurrency         int                       `json:"max_concurrency"`
+	IncludeModules         []string                  `json:"include_modules,omitempty"`
+	ExcludeModules         []string                  `json:"exclude_modules,omitempty"`
+	Ports                  []int                     `json:"ports,omitempty"`
+	ScopeExclusions        []string                  `json:"scope_exclusions,omitempty"`
+	ScopeRestrictions      *report.ScopeRestrictions `json:"scope_restrictions,omitempty"`
 }
 
 type Task struct {
@@ -52,6 +55,10 @@ type Task struct {
 	MaxResolvedAddresses int                    `json:"max_resolved_addresses,omitempty"`
 	DKIMSelectors        []string               `json:"dkim_selectors,omitempty"`
 	WebProbeTargets      []WebProbeTarget       `json:"web_probe_targets,omitempty"`
+	AuthProfileID        string                 `json:"auth_profile_id,omitempty"`
+	AuthActorID          string                 `json:"auth_actor_id,omitempty"`
+	AuthActorRole        string                 `json:"auth_actor_role,omitempty"`
+	AuthActorType        string                 `json:"auth_actor_type,omitempty"`
 	AXFRZone             string                 `json:"axfr_zone,omitempty"`
 	Preset               string                 `json:"preset"`
 	Timeout              time.Duration          `json:"timeout"`
@@ -59,6 +66,14 @@ type Task struct {
 	InitialStatus        report.ExecutionStatus `json:"initial_status,omitempty"`
 	InitialReason        string                 `json:"initial_reason,omitempty"`
 	AuthorizedScope      scope.Scope            `json:"-"`
+}
+
+// AuthActor stores only an auth-profile alias, role, and mechanism. Credential
+// references and values never enter the persisted scan plan.
+type AuthActor struct {
+	ID   string `json:"id"`
+	Role string `json:"role"`
+	Type string `json:"type"`
 }
 
 // WebProbeTarget describes a route/parameter discovered in an authorized web

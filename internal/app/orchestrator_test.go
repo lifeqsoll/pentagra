@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"penta/internal/audit"
+	"penta/internal/authprofile"
 	"penta/internal/modules"
 	"penta/internal/report"
 	"penta/internal/scanner"
@@ -688,6 +689,52 @@ func TestBuildAdaptiveWebValidationTasksReportsSkippedCandidateCount(t *testing.
 	}
 }
 
+func TestBuildAdaptiveAuthenticatedTasksRequiresCompletedRoutesAndExplicitScope(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "local authenticated fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}, IPs: []string{"192.0.2.10"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET"}, AllowedCategories: []string{"http"},
+		},
+	}
+	route := scanner.Task{ID: "route-source", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 4, Concurrency: 2, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: authorized}
+	plan := scanner.Plan{ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{
+		{ID: "user_b", Role: "user", Type: "cookie-env"}, {ID: "user_a", Role: "user", Type: "bearer-env"}, {ID: "form_user", Role: "user", Type: "form-env"},
+	}, Tasks: []scanner.Task{route}}
+	results := map[string]scanner.TaskResult{route.ID: {TaskID: route.ID, ModuleID: route.ModuleID, Status: report.ExecutionCompleted}}
+	tasks, warnings := buildAdaptiveAuthenticatedTasks(plan, results)
+	if len(tasks) != 2 || len(warnings) != 1 || !strings.Contains(warnings[0], "unsupported authentication type") {
+		t.Fatalf("authenticated tasks=%#v warnings=%v, want two supported tasks and an unsupported-auth warning", tasks, warnings)
+	}
+	wantActors := []string{"user_a", "user_b"}
+	for index, task := range tasks {
+		if task.ModuleID != "authenticated-web-observation" || task.Action != scope.ActionAuthenticated || task.Method != "GET" || task.Category != "http" || task.AuthProfileID != "fixture-accounts" || task.AuthActorID != wantActors[index] {
+			t.Fatalf("authenticated task %d has unsafe or incomplete contract: %#v", index, task)
+		}
+		if task.InitialStatus != "" {
+			t.Fatalf("explicit authenticated scope denied actor %q: %s (%s)", task.AuthActorID, task.InitialStatus, task.InitialReason)
+		}
+	}
+
+	results[route.ID] = scanner.TaskResult{TaskID: route.ID, ModuleID: route.ModuleID, Status: report.ExecutionRunning}
+	if tasks, _ := buildAdaptiveAuthenticatedTasks(plan, results); len(tasks) != 0 {
+		t.Fatalf("incomplete route inventory scheduled authenticated work: %#v", tasks)
+	}
+
+	plan.Tasks = []scanner.Task{route}
+	plan.Tasks[0].AuthorizedScope.Policy.AuthenticatedAudit = false
+	results[route.ID] = scanner.TaskResult{TaskID: route.ID, ModuleID: route.ModuleID, Status: report.ExecutionCompleted}
+	tasks, _ = buildAdaptiveAuthenticatedTasks(plan, results)
+	if len(tasks) != 2 || tasks[0].InitialStatus != report.ExecutionDeniedScope || tasks[1].InitialStatus != report.ExecutionDeniedScope {
+		t.Fatalf("ordinary active scope authorized authenticated tasks: %#v", tasks)
+	}
+}
+
 func TestBuildAdaptiveWebValidationTasksReportsScopeDenialReason(t *testing.T) {
 	parsedTargets, err := target.Parse("https://app.example.test")
 	if err != nil {
@@ -1207,4 +1254,98 @@ type appLocalCommandFunc func(context.Context, string, []string) ([]byte, error)
 
 func (runner appLocalCommandFunc) Run(ctx context.Context, name string, args []string) ([]byte, error) {
 	return runner(ctx, name, args)
+}
+
+func TestScanAuthProfileDryRunPersistsOnlySafeActorDescriptors(t *testing.T) {
+	t.Setenv("PENTA_USER_A_TOKEN", "fixture-secret-value")
+	root := t.TempDir()
+	scopePath := filepath.Join(root, "scope.yaml")
+	scopeContents := strings.Join([]string{
+		"engagement:", "  name: local auth-profile dry-run", "  authorized: true",
+		"targets:", "  domains: [app.example.test]", "policy:",
+		"  active_scanning: true", "  authenticated_audit: true", "  max_rate: 4",
+		"  max_concurrency: 1", "  max_hosts: 1", "  allowed_ports: [443]",
+		"  allowed_methods: [HEAD, GET, TLS_HANDSHAKE, NUCLEI_HTTP_SAFE]",
+		"  allowed_categories: [dns, tls, http, vulnerability]",
+	}, "\n")
+	if err := os.WriteFile(scopePath, []byte(scopeContents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	authProfilePath := filepath.Join(root, "accounts.yaml")
+	profileContents := strings.Join([]string{
+		"version: 1", "id: fixture-accounts", "origin: https://app.example.test", "actors:",
+		"  - id: user_a", "    role: user", "    auth:", "      type: bearer-env", "      token_env: PENTA_USER_A_TOKEN",
+	}, "\n")
+	if err := os.WriteFile(authProfilePath, []byte(profileContents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var output strings.Builder
+	command := newScanCommandWithDependencies(scanDependencies{})
+	command.SetOut(&output)
+	command.SetErr(&output)
+	command.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--scope", scopePath, "--ack-authorized", "--auth-profile", authProfilePath, "--modules", "http-analysis", "--dry-run", "--json"})
+	if err := command.Execute(); err != nil {
+		t.Fatalf("scan dry-run with auth-profile: %v (output %q)", err, output.String())
+	}
+	var plan scanner.Plan
+	if err := json.Unmarshal([]byte(output.String()), &plan); err != nil {
+		t.Fatalf("decode dry-run plan: %v (output %q)", err, output.String())
+	}
+	if plan.AuthProfileID != "fixture-accounts" || len(plan.AuthActors) != 1 || plan.AuthActors[0] != (scanner.AuthActor{ID: "user_a", Role: "user", Type: "bearer-env"}) {
+		t.Fatalf("dry-run plan auth metadata = %#v/%#v", plan.AuthProfileID, plan.AuthActors)
+	}
+	for _, forbidden := range []string{"PENTA_USER_A_TOKEN", "fixture-secret-value", authProfilePath} {
+		if strings.Contains(output.String(), forbidden) {
+			t.Fatalf("dry-run plan leaked auth reference, credential, or local profile path %q", forbidden)
+		}
+	}
+}
+
+func TestBindAndResumeAuthProfileRequireSameSafeActorContract(t *testing.T) {
+	profile := &authprofile.Profile{Version: 1, ID: "fixture-accounts", Origin: "https://app.example.test", Actors: []authprofile.Actor{
+		{ID: "user_b", Role: "user", Auth: authprofile.Auth{Type: "cookie-env", CookieEnv: "PENTA_USER_B_COOKIE"}},
+		{ID: "user_a", Role: "user", Auth: authprofile.Auth{Type: "bearer-env", TokenEnv: "PENTA_USER_A_TOKEN"}},
+	}}
+	plan := scanner.Plan{ProfileID: "blackbox-full"}
+	if err := bindAuthProfile(&plan, profile); err != nil {
+		t.Fatalf("bindAuthProfile(): %v", err)
+	}
+	if plan.AuthProfileID != "fixture-accounts" || plan.AuthProfileFingerprint == "" || len(plan.AuthActors) != 2 || plan.AuthActors[0].ID != "user_a" || plan.AuthActors[1].ID != "user_b" {
+		t.Fatalf("plan auth descriptors are incomplete or unstable: %#v", plan)
+	}
+	encoded, err := json.Marshal(plan)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"PENTA_USER_A_TOKEN", "PENTA_USER_B_COOKIE", "token_env", "cookie_env"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("persisted plan exposed auth reference %q: %s", forbidden, encoded)
+		}
+	}
+	if err := validateResumeAuthProfile(plan, profile); err != nil {
+		t.Fatalf("same auth-profile could not resume: %v", err)
+	}
+	if err := validateResumeAuthProfile(plan, nil); err == nil {
+		t.Fatal("resume accepted a scan with actor tasks without requiring its auth-profile")
+	}
+	changed := *profile
+	changed.Actors = append([]authprofile.Actor(nil), profile.Actors...)
+	changed.Actors[0].Role = "admin"
+	if err := validateResumeAuthProfile(plan, &changed); err == nil {
+		t.Fatal("resume accepted changed actor role semantics")
+	}
+	changedOrigin := *profile
+	changedOrigin.Origin = "https://other.example.test"
+	if err := validateResumeAuthProfile(plan, &changedOrigin); err == nil {
+		t.Fatal("resume accepted a changed auth-profile origin")
+	}
+	changedReference := *profile
+	changedReference.Actors = append([]authprofile.Actor(nil), profile.Actors...)
+	changedReference.Actors[1].Auth.TokenEnv = "PENTA_USER_A_REPLACEMENT_TOKEN"
+	if err := validateResumeAuthProfile(plan, &changedReference); err == nil {
+		t.Fatal("resume accepted a changed credential environment reference")
+	}
+	if err := validateResumeAuthProfile(scanner.Plan{ProfileID: "blackbox-full"}, profile); err == nil {
+		t.Fatal("resume accepted new actors for a scan that had no auth-profile")
+	}
 }

@@ -143,6 +143,45 @@ func TestTaskCarriesCurrentPostConsentWithoutSerializingIt(t *testing.T) {
 	}
 }
 
+func TestAuthenticatedWebPermissionCannotDowngradeToOrdinaryActive(t *testing.T) {
+	module := modules.Module{ID: "authenticated-web-observation", Permissions: []string{"network:connect", "network:authenticated"}}
+	action, ok := actionForModule(module)
+	if !ok || action != scope.ActionAuthenticated {
+		t.Fatalf("actionForModule() = %q, %t; authenticated permission must take precedence", action, ok)
+	}
+	category, method := categoryAndMethod(module)
+	if category != "http" || method != "GET" {
+		t.Fatalf("categoryAndMethod() = %q/%q; authenticated web observations must be scoped HTTP GET", category, method)
+	}
+}
+
+func TestAuthenticatedWebObservationRequiresExplicitAuthenticatedScope(t *testing.T) {
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unauthorized := plannerScope()
+	unauthorized.Policy.AllowedMethods = append(unauthorized.Policy.AllowedMethods, "GET")
+	plan, err := BuildPlan("blackbox-full", []string{"authenticated-web-observation"}, nil, "standard", parsedTargets(t, "https://example.org"), unauthorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan() without auth grant: %v", err)
+	}
+	if len(plan.Tasks) != 1 || plan.Tasks[0].Action != scope.ActionAuthenticated || plan.Tasks[0].InitialStatus != report.ExecutionDeniedScope {
+		t.Fatalf("ordinary active scope authorized authenticated observation: %#v", plan.Tasks)
+	}
+
+	authorized := plannerScope()
+	authorized.Policy.AllowedMethods = append(authorized.Policy.AllowedMethods, "GET")
+	authorized.Policy.AuthenticatedAudit = true
+	plan, err = BuildPlan("blackbox-full", []string{"authenticated-web-observation"}, nil, "standard", parsedTargets(t, "https://example.org"), authorized, registry)
+	if err != nil {
+		t.Fatalf("BuildPlan() with explicit auth grant: %v", err)
+	}
+	if len(plan.Tasks) != 1 || plan.Tasks[0].Action != scope.ActionAuthenticated || plan.Tasks[0].InitialStatus != "" {
+		t.Fatalf("explicit authenticated scope was not accepted: %#v", plan.Tasks)
+	}
+}
+
 func TestBuildPlanRejectsTaskExpansionBeyondBound(t *testing.T) {
 	authorized := plannerScope()
 	authorized.Policy.AllowedPorts = []int{1}

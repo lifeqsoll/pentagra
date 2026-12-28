@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"penta/internal/authprofile"
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scanner"
 	"penta/internal/scope"
 	"penta/internal/target"
@@ -78,6 +80,125 @@ func TestAdapterDiscoversScopedGETRoutesAndFormsWithoutSubmittingForms(t *testin
 			t.Fatal("discovered endpoint has no stable ID")
 		}
 	}
+}
+
+func TestAuthenticatedObservationUsesActorCredentialsAndSharedRequestGate(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization"))
+		mu.Unlock()
+		if r.Method != http.MethodGet || r.Header.Get("Authorization") != "Bearer fixture-user-a-token" {
+			t.Errorf("request = %s authorization=%q, want authenticated GET", r.Method, r.Header.Get("Authorization"))
+		}
+		if r.URL.Path == "/" {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = fmt.Fprint(w, `<a href="/orders">Orders</a>`)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"private-body":"must not be persisted"}`)
+	}))
+	defer server.Close()
+
+	profile, err := authprofile.Parse(strings.NewReader(fmt.Sprintf(`
+version: 1
+id: fixture-accounts
+origin: %s
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_A_TOKEN
+`, server.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := discoveryTask(t, server.URL)
+	task.ID = "authenticated-web-observation-user-a-fixture"
+	task.ModuleID = authenticatedObservationModuleID
+	task.ProfileID = "blackbox-full"
+	task.AuthProfileID = profile.ID
+	task.Action = scope.ActionAuthenticated
+	task.AuthActorID = "user_a"
+	task.AuthActorRole = "user"
+	task.AuthActorType = "bearer-env"
+	task.AuthorizedScope.Policy.AuthenticatedAudit = true
+	gate := &countingGate{}
+	ctx := requestgate.With(context.Background(), gate)
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+		return "fixture-user-a-token", name == "PENTA_USER_A_TOKEN"
+	}}).Run(ctx, task)
+	if result.Status != report.ExecutionCompleted {
+		t.Fatalf("Run status=%s reason=%q", result.Status, result.Reason)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(requests) != 2 || gate.calls != len(requests) {
+		t.Fatalf("requests=%v shared gate calls=%d; each GET must consume one shared slot", requests, gate.calls)
+	}
+	if strings.Contains(fmt.Sprintf("%#v", result), "fixture-user-a-token") || strings.Contains(fmt.Sprintf("%#v", result), "private-body") {
+		t.Fatalf("credential or response body was persisted in module result: %#v", result)
+	}
+	if len(result.Assets) != 2 {
+		t.Fatalf("authenticated route assets = %#v, want root and orders", result.Assets)
+	}
+	for _, asset := range result.Assets {
+		if asset.Metadata["actor_id"] != "user_a" || !strings.Contains(asset.Name, "Actor user_a") {
+			t.Fatalf("authenticated route asset lost actor attribution: %#v", asset)
+		}
+	}
+}
+
+func TestAuthenticatedObservationDoesNotFollowCrossOriginRedirect(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		if r.Header.Get("Authorization") != "Bearer fixture-user-a-token" {
+			t.Errorf("Authorization = %q, want fixture bearer", r.Header.Get("Authorization"))
+		}
+		http.Redirect(w, r, "https://tenant.app.example.test/private", http.StatusFound)
+	}))
+	defer server.Close()
+	profile, err := authprofile.Parse(strings.NewReader(fmt.Sprintf(`
+version: 1
+id: fixture-accounts
+origin: %s
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_A_TOKEN
+`, server.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := discoveryTask(t, server.URL)
+	task.ModuleID = authenticatedObservationModuleID
+	task.ProfileID = "blackbox-full"
+	task.AuthProfileID = profile.ID
+	task.AuthActorID = "user_a"
+	task.AuthActorRole = "user"
+	task.AuthActorType = "bearer-env"
+	task.Action = scope.ActionAuthenticated
+	task.AuthorizedScope.Policy.AuthenticatedAudit = true
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-user-a-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionPartial || requests != 1 {
+		t.Fatalf("cross-origin redirect was followed or hidden: status=%s requests=%d reason=%q", result.Status, requests, result.Reason)
+	}
+	if strings.Contains(fmt.Sprintf("%#v", result), "fixture-user-a-token") {
+		t.Fatalf("cross-origin redirect result exposed the credential: %#v", result)
+	}
+}
+
+type countingGate struct{ calls int }
+
+func (gate *countingGate) Wait(context.Context) error {
+	gate.calls++
+	return nil
 }
 
 func TestAdapterImportsOpenAPIOperationMetadataWithoutCallingOperations(t *testing.T) {

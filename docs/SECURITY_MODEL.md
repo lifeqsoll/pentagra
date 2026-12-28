@@ -32,6 +32,13 @@ PENTAGRA is designed for infrastructure audits performed with the asset owner's 
 - External PostgreSQL checks send a scoped SSLRequest, optional GSSENCRequest, and a single no-password StartupMessage when an explicit role and database are supplied. They stop before sending a password.
 - Authenticated audit uses fixed catalog-only SQL in read-only transactions with timeouts. It does not read user tables or write data.
 - Local PostgreSQL checks use known paths, inspect file permissions, and record secret presence without storing secret values.
+
+## Authenticated web route observation
+
+- `blackbox-full` accepts an optional private auth-profile file. The file stores actor aliases, roles, an exact origin, and environment-variable names; secret values are resolved in memory only. The file must be a regular owner-only file. A resume requires the same profile ID, safe actor descriptors, and a matching digest of normalized origin, actor configuration, and credential references; the digest does not contain raw reference names or credential values.
+- The current web runtime supports bearer and cookie environment references for GET requests only. Form login is not run. Before each request, the adapter checks the current authenticated scope for the hostname and resolved address, method, category, port, rate, and concurrency; all requests also consume the shared request gate. The profile origin must exactly match the selected target origin.
+- Same-origin redirects are followed manually only after the destination origin and scope are revalidated and the request consumes pacing controls again; cross-origin and out-of-scope redirects are not followed. This prevents forwarding Authorization or Cookie headers to another origin. Request bodies and response bodies are not retained. Route records include the actor alias and response metadata only.
+- This is route observation, not access-control validation. It does not establish object ownership, compare actors' object access, or confirm BOLA/BFLA. Those areas remain not tested.
 - Findings use observed evidence. PENTAGRA does not invent CVEs, CVSS scores, or affected versions.
 
 ## MySQL and MariaDB

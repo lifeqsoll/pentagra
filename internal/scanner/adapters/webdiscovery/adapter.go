@@ -24,6 +24,7 @@ import (
 
 	"go.yaml.in/yaml/v3"
 	"golang.org/x/net/html"
+	"penta/internal/authprofile"
 	"penta/internal/report"
 	"penta/internal/scanner"
 	"penta/internal/scope"
@@ -32,20 +33,21 @@ import (
 )
 
 const (
-	moduleID             = "web-route-discovery"
-	methodGET            = http.MethodGet
-	defaultMaxPages      = 40
-	maxPagesHardLimit    = 250
-	defaultMaxDepth      = 2
-	maxDepthHardLimit    = 8
-	defaultResponseBytes = 1 << 20
-	maxResponseBytes     = 4 << 20
-	maxOpenAPIOperations = 2000
-	maxRedirects         = 4
-	maxHTMLNodes         = 12000
-	maxHTMLItems         = 2000
-	maxOpenAPIPaths      = 5000
-	maxResponseHeader    = 64 << 10
+	moduleID                         = "web-route-discovery"
+	authenticatedObservationModuleID = "authenticated-web-observation"
+	methodGET                        = http.MethodGet
+	defaultMaxPages                  = 40
+	maxPagesHardLimit                = 250
+	defaultMaxDepth                  = 2
+	maxDepthHardLimit                = 8
+	defaultResponseBytes             = 1 << 20
+	maxResponseBytes                 = 4 << 20
+	maxOpenAPIOperations             = 2000
+	maxRedirects                     = 4
+	maxHTMLNodes                     = 12000
+	maxHTMLItems                     = 2000
+	maxOpenAPIPaths                  = 5000
+	maxResponseHeader                = 64 << 10
 )
 
 // Resolver is injectable so discovery can be tested with synthetic addresses.
@@ -61,6 +63,8 @@ type Adapter struct {
 	MaxDepth           int
 	MaxResponseBytes   int64
 	ResponseHeaderWait time.Duration
+	AuthProfile        *authprofile.Profile
+	CredentialLookup   func(string) (string, bool)
 }
 
 type crawlItem struct {
@@ -90,8 +94,13 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		ctx = context.Background()
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
-	if task.ModuleID != moduleID || task.Action != scope.ActionActive || task.Category != "http" || !strings.EqualFold(task.Method, methodGET) || !task.Target.Networkable() {
+	authenticated := task.ModuleID == authenticatedObservationModuleID
+	validAction := task.Action == scope.ActionActive && !authenticated || task.Action == scope.ActionAuthenticated && authenticated
+	if task.ModuleID != moduleID && !authenticated || !validAction || task.Category != "http" || !strings.EqualFold(task.Method, methodGET) || !task.Target.Networkable() {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "route discovery requires a scoped active HTTP GET task"}
+	}
+	if authenticated && (adapter.AuthProfile == nil || adapter.AuthProfile.ID != task.AuthProfileID || adapter.CredentialLookup == nil || !hasActor(*adapter.AuthProfile, task.AuthActorID, task.AuthActorRole, task.AuthActorType)) {
+		return scanner.ModuleResult{Status: report.ExecutionSkippedConfiguration, Reason: "authenticated route observation requires a valid runtime auth-profile actor"}
 	}
 	if task.Timeout <= 0 || task.Rate < 1 || task.Concurrency < 1 {
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "route discovery requires a positive timeout, rate, and concurrency"}
@@ -107,6 +116,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	base, err := originURL(task.Target, port)
 	if err != nil {
 		return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "route discovery target has no supported HTTP origin"}
+	}
+	if authenticated && !authProfileMatchesOrigin(adapter.AuthProfile.Origin, base) {
+		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "auth-profile origin does not match the selected web target"}
 	}
 	if err := authorizeGET(task, task.Target.Host, port, max(1, task.HostsRequested)); err != nil {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "route discovery target or GET method is outside the authorized scope"}
@@ -420,6 +432,11 @@ func (adapter Adapter) doPinnedGET(ctx context.Context, task scanner.Task, endpo
 	request.Header.Set("Accept", "text/html, application/json, application/yaml, text/yaml;q=0.9, */*;q=0.1")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "PENTAGRA-route-discovery")
+	if task.ModuleID == authenticatedObservationModuleID {
+		if err := adapter.AuthProfile.ApplyReadOnlyCredentials(task.AuthActorID, request, adapter.CredentialLookup); err != nil {
+			return safeResponse{}, errors.New("auth-profile credentials could not be applied to the scoped request")
+		}
+	}
 	response, err := client.Do(request)
 	if err != nil {
 		return safeResponse{}, err
@@ -702,7 +719,8 @@ func addEndpoint(result *scanner.ModuleResult, task scanner.Task, metadata endpo
 	if method == "" {
 		method = http.MethodGet
 	}
-	id := stableID("web-route", task.Target.Host, strconv.Itoa(task.Port), method, path)
+	actorID := actorDimension(task)
+	id := stableID("web-route", task.Target.Host, strconv.Itoa(task.Port), method, path, actorID)
 	for _, existing := range result.Assets {
 		if existing.ID == id {
 			if prior, ok := existing.Metadata["query_parameters"].([]string); ok {
@@ -722,17 +740,21 @@ func addEndpoint(result *scanner.ModuleResult, task scanner.Task, metadata endpo
 		"status": metadata.status, "content_type": metadata.mediaType,
 		"depth": metadata.depth, "source": metadata.source,
 	}
+	if actorID != "" {
+		content["actor_id"] = actorID
+	}
 	evidenceID := stableID("web-route-evidence", id)
 	encoded, _ := json.Marshal(content)
+	sourceTool := routeSourceTool(task)
 	evidence := report.Evidence{
-		ID: evidenceID, Kind: "web_route_metadata", SourceTool: "PENTAGRA built-in route discovery",
+		ID: evidenceID, Kind: "web_route_metadata", SourceTool: sourceTool,
 		Summary: "Bounded GET discovery recorded route metadata without storing page content",
 		Content: string(encoded), CollectedAt: time.Now().UTC(),
 	}
 	asset := report.Asset{
-		ID: id, Type: "web_endpoint", Name: method + " " + path,
+		ID: id, Type: "web_endpoint", Name: actorName(task, method+" "+path),
 		Address: safeAssetAddress(task.Target, task.Port, path),
-		Source:  "PENTAGRA built-in route discovery", Confidence: 0.7,
+		Source:  sourceTool, Confidence: 0.7,
 		ConfidenceClass: report.ConfidenceInferred, VerificationStatus: report.VerificationUnverified,
 		EvidenceIDs: []string{evidenceID}, Metadata: content,
 	}
@@ -777,22 +799,26 @@ func addForm(result *scanner.ModuleResult, task scanner.Task, form discoveredFor
 	}
 	path := templatePath(form.url.Path)
 	params := parseQueryNames(form.url)
-	id := stableID("web-form", task.Target.Host, strconv.Itoa(task.Port), method, path, strings.Join(params, ","), formFieldsSignature(form.fields))
+	actorID := actorDimension(task)
+	id := stableID("web-form", task.Target.Host, strconv.Itoa(task.Port), method, path, strings.Join(params, ","), formFieldsSignature(form.fields), actorID)
 	if hasAsset(result, id) {
 		return
 	}
 	content := map[string]any{"method": method, "path": path, "query_parameters": params, "fields": append([]formField(nil), form.fields...), "depth": depth, "source": "html-form"}
+	if actorID != "" {
+		content["actor_id"] = actorID
+	}
 	evidenceID := stableID("web-form-evidence", id)
 	encoded, _ := json.Marshal(content)
 	result.Evidence = append(result.Evidence, report.Evidence{
-		ID: evidenceID, Kind: "web_form_metadata", SourceTool: "PENTAGRA built-in route discovery",
+		ID: evidenceID, Kind: "web_form_metadata", SourceTool: routeSourceTool(task),
 		Summary: "Form action metadata was extracted from a fetched page; the form was not submitted",
 		Content: string(encoded), CollectedAt: time.Now().UTC(),
 	})
 	result.Assets = append(result.Assets, report.Asset{
-		ID: id, Type: "web_form", Name: method + " " + path,
+		ID: id, Type: "web_form", Name: actorName(task, method+" "+path),
 		Address: safeAssetAddress(task.Target, task.Port, path),
-		Source:  "PENTAGRA built-in route discovery", Confidence: 0.7,
+		Source:  routeSourceTool(task), Confidence: 0.7,
 		ConfidenceClass: report.ConfidenceInferred, VerificationStatus: report.VerificationUnverified,
 		EvidenceIDs: []string{evidenceID}, Metadata: content,
 	})
@@ -818,29 +844,33 @@ func addOpenAPIOperation(result *scanner.ModuleResult, task scanner.Task, operat
 	method := strings.ToUpper(operation.method)
 	parameters := uniqueSorted(operation.parameters)
 	requestTypes := uniqueSorted(operation.requestTypes)
+	actorID := actorDimension(task)
 	content := map[string]any{"method": method, "path": path, "parameters": parameters, "parameter_locations": uniqueSorted(operation.parameterPlaces), "request_content_types": requestTypes, "source": "openapi"}
-	id := stableID("openapi-operation", task.Target.Host, strconv.Itoa(task.Port), method, path, strings.Join(parameters, ","))
+	if actorID != "" {
+		content["actor_id"] = actorID
+	}
+	id := stableID("openapi-operation", task.Target.Host, strconv.Itoa(task.Port), method, path, strings.Join(parameters, ","), actorID)
 	if hasAsset(result, id) {
 		return
 	}
 	evidenceID := stableID("openapi-operation-evidence", id)
 	encoded, _ := json.Marshal(content)
 	result.Evidence = append(result.Evidence, report.Evidence{
-		ID: evidenceID, Kind: "openapi_operation_metadata", SourceTool: "PENTAGRA built-in route discovery",
+		ID: evidenceID, Kind: "openapi_operation_metadata", SourceTool: routeSourceTool(task),
 		Summary: "Operation was inventoried from a bounded API description and was not invoked",
 		Content: string(encoded), CollectedAt: time.Now().UTC(),
 	})
 	result.Assets = append(result.Assets, report.Asset{
-		ID: id, Type: "api_operation", Name: method + " " + path,
+		ID: id, Type: "api_operation", Name: actorName(task, method+" "+path),
 		Address: safeAssetAddress(task.Target, task.Port, path),
-		Source:  "PENTAGRA built-in route discovery", Confidence: 0.9,
+		Source:  routeSourceTool(task), Confidence: 0.9,
 		ConfidenceClass: report.ConfidenceInferred, VerificationStatus: report.VerificationUnverified,
 		EvidenceIDs: []string{evidenceID}, Metadata: content,
 	})
 }
 
 func addCompletedCheck(result *scanner.ModuleResult, task scanner.Task, endpoint *url.URL, ordinal int, evidenceID string) {
-	name := "GET " + templatePath(endpoint.Path)
+	name := actorName(task, "GET "+templatePath(endpoint.Path))
 	result.Checks = append(result.Checks, report.CheckResult{
 		ID: stableID("web-route-check", task.ID, strconv.Itoa(ordinal), requestKey(endpoint)), Name: name,
 		ModuleID: task.ModuleID, Required: true, Status: report.CheckCompleted,
@@ -856,7 +886,7 @@ func appendSkippedCheck(result *scanner.ModuleResult, task scanner.Task, endpoin
 	}
 	parameterNames := parseQueryNames(endpoint)
 	result.Checks = append(result.Checks, report.CheckResult{
-		ID: stableID("web-route-skipped", task.ID, requestKey(endpoint), strings.Join(parameterNames, ","), reason), Name: "Discovered route was not requested",
+		ID: stableID("web-route-skipped", task.ID, requestKey(endpoint), strings.Join(parameterNames, ","), reason), Name: actorName(task, "Discovered route was not requested"),
 		ModuleID: task.ModuleID, Required: false, Status: report.CheckSkipped, SkipReason: reason, EvidenceIDs: evidenceIDs,
 	})
 }
@@ -912,7 +942,42 @@ func queueScopedURL(queue *[]crawlItem, queued map[string]struct{}, raw *url.URL
 }
 
 func authorizeGET(task scanner.Task, host string, port, hosts int) error {
-	return task.AuthorizedScope.Authorize(scope.Request{Host: host, Port: port, Action: scope.ActionActive, Category: "http", Method: http.MethodGet, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, hosts), At: time.Now()})
+	return task.AuthorizedScope.Authorize(scope.Request{Host: host, Port: port, Action: task.Action, Category: "http", Method: http.MethodGet, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, hosts), At: time.Now()})
+}
+
+func hasActor(profile authprofile.Profile, actorID, role, authType string) bool {
+	for _, actor := range profile.Actors {
+		if actor.ID == actorID && actor.Role == role && actor.Auth.Type == authType {
+			return actor.Auth.Type == "bearer-env" || actor.Auth.Type == "cookie-env"
+		}
+	}
+	return false
+}
+
+func authProfileMatchesOrigin(raw string, endpoint *url.URL) bool {
+	profileOrigin, err := url.Parse(raw)
+	return err == nil && profileOrigin.User == nil && normalizedOrigin(profileOrigin) == normalizedOrigin(endpoint)
+}
+
+func actorDimension(task scanner.Task) string {
+	if task.ModuleID == authenticatedObservationModuleID {
+		return task.AuthActorID
+	}
+	return ""
+}
+
+func actorName(task scanner.Task, name string) string {
+	if actorID := actorDimension(task); actorID != "" {
+		return "Actor " + actorID + " — " + name
+	}
+	return name
+}
+
+func routeSourceTool(task scanner.Task) string {
+	if actorDimension(task) != "" {
+		return "PENTAGRA authenticated route observation"
+	}
+	return "PENTAGRA built-in route discovery"
 }
 
 func originURL(endpoint target.Target, port int) (*url.URL, error) {

@@ -243,7 +243,7 @@ penta tools status
 penta doctor
 ```
 
-For an adaptive, evidence-gated web assessment, use the `blackbox-full` profile with an explicit authorization scope. It runs bounded GET route discovery and read-only SQLi/XSS parameter checks only after scoped HTTP service evidence is found. Each CLI run has a 90-minute default budget, configurable up to 180 minutes; an expired run preserves pending checkpoints and can be resumed explicitly by scan ID. Active ZAP, authenticated BOLA/BFLA, POST, and non-web protocol-specific checks are not currently part of this profile; see [Current Execution Coverage](docs/CAPABILITIES.md) for its limits.
+For an adaptive, evidence-gated web assessment, use the `blackbox-full` profile with an explicit authorization scope. It runs bounded GET route discovery and read-only SQLi/XSS parameter checks only after scoped HTTP service evidence is found. An optional owner-only `--auth-profile` enables a separate same-origin GET route observation for each configured bearer or cookie actor, subject to `authenticated_audit` scope permission. This records actor-attributed response metadata; it does not compare object ownership or prove BOLA/BFLA. Each CLI run has a 90-minute default budget, configurable up to 180 minutes; an expired run preserves pending checkpoints and can be resumed explicitly by scan ID with the same auth-profile. Active ZAP, BOLA/BFLA comparisons, POST, and non-web protocol-specific checks are not currently part of this profile; see [Current Execution Coverage](docs/CAPABILITIES.md) for its limits.
 
 Preview a scoped plan without running modules:
 
