@@ -121,7 +121,7 @@ func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testi
 		"Это только кандидат: приложение может намеренно открывать общие объекты",
 		"Проверьте ожидаемую политику общего доступа и контролируйте владение объектом",
 	} {
-		if !strings.Contains(russian.String(), expected) {
+		if !strings.Contains(russian.String(), escapeMarkdown(expected)) {
 			t.Errorf("Russian technical report omitted localized object-access text %q: %s", expected, russian.String())
 		}
 	}
@@ -137,6 +137,48 @@ func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testi
 	}
 }
 
+func TestAuthenticatedFunctionAccessCandidateUsesSelectedMarkdownLanguage(t *testing.T) {
+	input := sampleReport()
+	input.Findings = []Finding{{
+		ID: "function-candidate", Title: "Function access needs manual review",
+		Description: "An actor in a role explicitly listed as denied received the same bounded JSON response as an allowed-role actor for this GET route. This is an unverified candidate: the configured role expectation may not reflect the application's intended policy.",
+		Rationale:   "the explicitly denied role received a bounded JSON response matching the allowed-role baseline",
+		Category:    "access-control", Severity: "low", Asset: "https://app.example.test/api/admin/reports",
+		EvidenceID: "function-evidence", EvidenceIDs: []string{"function-evidence"}, VerificationStatus: VerificationUnverified,
+		Classification: FindingPotentialIssue,
+		Impact:         "If the configured role expectation is correct, a lower-privileged actor may be able to read a function response reserved for another role.",
+		Remediation:    "Confirm the intended role policy and enforce authorization for this function on every request.",
+	}}
+	input.Evidence = append(input.Evidence, Evidence{ID: "function-evidence", Kind: "authenticated_function_access_comparison", Summary: "Explicit role expectation compared two bounded same-origin GET responses; response bodies and credentials were not retained"})
+	input.ModuleExecutions = append(input.ModuleExecutions, ModuleExecution{ID: "function-execution", ModuleID: "authenticated-function-access", Status: ExecutionCompleted, Checks: []CheckResult{{
+		ID: "function-check", Name: "Authenticated function access comparison", ModuleID: "authenticated-function-access", Required: true, Status: CheckCompleted, EvidenceIDs: []string{"function-evidence"},
+	}}})
+	var russian bytes.Buffer
+	if err := WriteMarkdownWithOptions(&russian, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageRussian}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(ru): %v", err)
+	}
+	for _, expected := range []string{
+		"Проверка функционального доступа требует ручного анализа",
+		"Актёр с ролью, явно указанной как запрещённая",
+		"Сравнение функционального доступа по ролям",
+		"Явное ожидание ролей проверено сравнением двух ограниченных GET-ответов",
+	} {
+		if !strings.Contains(russian.String(), escapeMarkdown(expected)) {
+			t.Errorf("Russian technical report omitted localized function-access text %q: %s", expected, russian.String())
+		}
+	}
+	if strings.Contains(russian.String(), "Function access needs manual review") {
+		t.Fatalf("Russian report retained the generated English function-access title: %s", russian.String())
+	}
+	var bilingual bytes.Buffer
+	if err := WriteMarkdownWithOptions(&bilingual, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(all): %v", err)
+	}
+	if !strings.Contains(bilingual.String(), "Function access needs manual review") || !strings.Contains(bilingual.String(), "Проверка функционального доступа требует ручного анализа") {
+		t.Fatalf("bilingual report omitted one generated function-access language: %s", bilingual.String())
+	}
+}
+
 func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t *testing.T) {
 	input := sampleReport()
 	input.Coverage = &CoverageSummary{
@@ -148,7 +190,7 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
 	}
 	input.Warnings = []string{
-		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.",
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred. BFLA comparisons require explicit function_access rules and exact observed OpenAPI GET routes; other functions remain not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.",
 		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.",
 		"web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies.",
 		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.",
@@ -183,8 +225,8 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		englishCheckReason    = "execution prerequisite was unavailable"
 		russianCheckReason    = "Предварительное условие выполнения недоступно."
 		unknownTargetText     = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
-		englishAdaptiveGap    = "This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested."
-		russianAdaptiveGap    = "Профиль выполняет проверки DNS/TLS/HTTP, адаптивное обнаружение маршрутов через GET и read-only SQLi/XSS. Одобренные POST-маркеры требуют отдельного разрешения scope и повторного согласия при возобновлении. Если --auth-profile содержит как минимум двух поддерживаемых учётных записей одной роли и обнаружена поддерживаемая OpenAPI GET-пара коллекции и объекта, PENTAGRA выполняет ограниченные сравнения между учётными записями и сообщает только неподтверждённые кандидаты BOLA, когда объект отсутствует в коллекции соседней учётной записи, но возвращается с тем же идентификатором и каноническим ответом. Политику владения нельзя вывести из ответов; BFLA не проверяется. Активные правила ZAP и профильные проверки не-веб протоколов пока не тестировались."
+		englishAdaptiveGap    = "This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred. BFLA comparisons require explicit function_access rules and exact observed OpenAPI GET routes; other functions remain not tested. Active ZAP rules and non-web protocol-specific audits remain not tested."
+		russianAdaptiveGap    = "Профиль выполняет проверки DNS/TLS/HTTP, адаптивное обнаружение маршрутов через GET и read-only SQLi/XSS. Одобренные POST-маркеры требуют отдельного разрешения scope и повторного согласия при возобновлении. Если --auth-profile содержит как минимум двух поддерживаемых учётных записей одной роли и обнаружена поддерживаемая OpenAPI GET-пара коллекции и объекта, PENTAGRA выполняет ограниченные сравнения между учётными записями и сообщает только неподтверждённые кандидаты BOLA, когда объект отсутствует в коллекции соседней учётной записи, но возвращается с тем же идентификатором и каноническим ответом. Политику владения нельзя вывести из ответов. Сравнения BFLA требуют явных правил function_access и точных наблюдаемых GET-маршрутов OpenAPI; остальные функции не проверяются. Активные правила ZAP и профильные проверки не-веб протоколов пока не тестировались."
 		englishNoHTTP         = "No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."
 		russianNoHTTP         = "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались."
 		englishSkipped        = "web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."

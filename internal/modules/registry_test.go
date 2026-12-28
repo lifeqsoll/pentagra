@@ -132,7 +132,7 @@ func TestLocalAndDatabaseModulesAreCatalogued(t *testing.T) {
 		"postgres-capability": StatusImplemented, "postgres-inventory": StatusImplemented, "vpn-inventory": StatusImplemented,
 		"mysql-capability": StatusImplemented, "mongodb-capability": StatusImplemented,
 		"search-api-audit": StatusImplemented, "docker-api-audit": StatusImplemented, "kubernetes-api-audit": StatusImplemented,
-		"proxy-inventory": StatusImplemented,
+		"proxy-inventory": StatusImplemented, "authenticated-function-access": StatusImplemented,
 	}
 	for id, status := range wantStatus {
 		module, ok := registry.Get(id)

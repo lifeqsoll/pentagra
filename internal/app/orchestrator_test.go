@@ -862,6 +862,104 @@ func TestBuildAdaptiveObjectAccessTasksPairsSameRoleActorsOnDiscoveredGETRoutes(
 	}
 }
 
+func TestBuildAdaptiveFunctionAccessTasksRequiresExactObservedOpenAPIRoute(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "function access planner fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http"}},
+	}
+	routeTask := scanner.Task{ID: "function-route", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsed[0], Port: 443,
+		Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: authorized}
+	allowedObservation := scanner.Task{ID: "function-admin-observation", ModuleID: "authenticated-web-observation", Target: parsed[0], Port: 443, AuthActorID: "admin_a", AuthActorRole: "admin"}
+	deniedObservation := scanner.Task{ID: "function-user-observation", ModuleID: "authenticated-web-observation", Target: parsed[0], Port: 443, AuthActorID: "user_a", AuthActorRole: "user"}
+	plan := scanner.Plan{
+		ProfileID: "blackbox-full", AuthProfileID: "fixture-profile",
+		AuthActors:         []scanner.AuthActor{{ID: "admin_a", Role: "admin", Type: "bearer-env"}, {ID: "user_a", Role: "user", Type: "bearer-env"}},
+		AuthFunctionAccess: []scanner.AuthFunctionExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}},
+		Tasks:              []scanner.Task{routeTask, allowedObservation, deniedObservation},
+	}
+	results := map[string]scanner.TaskResult{
+		routeTask.ID: {TaskID: routeTask.ID, ModuleID: routeTask.ModuleID, Target: routeTask.Target.Host, Port: routeTask.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "source": "openapi"}}}},
+		allowedObservation.ID: {TaskID: allowedObservation.ID, ModuleID: allowedObservation.ModuleID, Target: allowedObservation.Target.Host, Port: allowedObservation.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": "admin_a", "status": 200}}}},
+		deniedObservation.ID: {TaskID: deniedObservation.ID, ModuleID: deniedObservation.ModuleID, Target: deniedObservation.Target.Host, Port: deniedObservation.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": "user_a", "status": 200}}}},
+	}
+
+	tasks, warnings := buildAdaptiveFunctionAccessTasks(plan, results)
+	if len(tasks) != 1 || len(warnings) != 0 {
+		t.Fatalf("function-access tasks=%#v warnings=%#v; want one exact observed role comparison", tasks, warnings)
+	}
+	if tasks[0].ModuleID != "authenticated-function-access" || tasks[0].Target.Host != routeTask.Target.Host || len(tasks[0].AuthFunctionProbes) != 1 {
+		t.Fatalf("function-access task not bound to route target: %#v", tasks[0])
+	}
+	probe := tasks[0].AuthFunctionProbes[0]
+	if probe.Path != "/api/admin/reports" || probe.AllowedActorID != "admin_a" || probe.DeniedActorID != "user_a" || probe.AllowedObservedStatus != 200 || probe.DeniedObservedStatus != 200 {
+		t.Fatalf("function-access probe = %#v; want exact OpenAPI route and role observations", probe)
+	}
+
+	for _, mutate := range []func(map[string]scanner.TaskResult){
+		func(results map[string]scanner.TaskResult) {
+			result := results[deniedObservation.ID]
+			result.Assets[0].Type = "api_operation"
+			results[deniedObservation.ID] = result
+		},
+		func(results map[string]scanner.TaskResult) {
+			result := results[deniedObservation.ID]
+			result.Assets[0].Metadata["path"] = "/api/admin/other"
+			results[deniedObservation.ID] = result
+		},
+	} {
+		mutated := make(map[string]scanner.TaskResult, len(results))
+		for key, value := range results {
+			assets := append([]report.Asset(nil), value.Assets...)
+			for index := range assets {
+				metadata := make(map[string]any, len(assets[index].Metadata))
+				for metadataKey, metadataValue := range assets[index].Metadata {
+					metadata[metadataKey] = metadataValue
+				}
+				assets[index].Metadata = metadata
+			}
+			value.Assets = assets
+			mutated[key] = value
+		}
+		mutate(mutated)
+		got, gotWarnings := buildAdaptiveFunctionAccessTasks(plan, mutated)
+		if len(got) != 0 || len(gotWarnings) == 0 {
+			t.Fatalf("unobserved route scheduled function comparison: tasks=%#v warnings=%#v", got, gotWarnings)
+		}
+	}
+
+	rootPlan := plan
+	rootPlan.AuthFunctionAccess = []scanner.AuthFunctionExpectation{{Path: "/", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}}
+	rootResults := make(map[string]scanner.TaskResult, len(results))
+	for key, value := range results {
+		assets := append([]report.Asset(nil), value.Assets...)
+		for index := range assets {
+			if assets[index].Type == "api_operation" || assets[index].Type == "web_endpoint" {
+				metadata := make(map[string]any, len(assets[index].Metadata))
+				for metadataKey, metadataValue := range assets[index].Metadata {
+					metadata[metadataKey] = metadataValue
+				}
+				metadata["path"] = "/"
+				assets[index].Metadata = metadata
+			}
+		}
+		value.Assets = assets
+		rootResults[key] = value
+	}
+	rootTasks, rootWarnings := buildAdaptiveFunctionAccessTasks(rootPlan, rootResults)
+	if len(rootTasks) != 1 || len(rootWarnings) != 0 || rootTasks[0].AuthFunctionProbes[0].Path != "/" {
+		t.Fatalf("root GET function-access tasks=%#v warnings=%#v; explicit safe root expectation should be schedulable", rootTasks, rootWarnings)
+	}
+}
+
 func TestBuildAdaptiveObjectAccessTasksKeepsOpenAPIRoutesBoundToTheirTarget(t *testing.T) {
 	parsedOrders, err := target.Parse("https://orders.example.test")
 	if err != nil {

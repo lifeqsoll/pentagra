@@ -498,7 +498,7 @@ func categoryAndMethod(module modules.Module) (string, string) {
 		return "tls", "TLS_HANDSHAKE"
 	case "http-analysis", "panel-fingerprint":
 		return "http", "HEAD"
-	case "web-route-discovery", "web-parameter-validation", "authenticated-web-observation", "authenticated-object-access":
+	case "web-route-discovery", "web-parameter-validation", "authenticated-web-observation", "authenticated-object-access", "authenticated-function-access":
 		return "http", "GET"
 	case "web-template-audit":
 		return "vulnerability", "NUCLEI_HTTP_SAFE"

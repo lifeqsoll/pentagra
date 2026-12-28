@@ -164,6 +164,7 @@ func bindAuthProfile(plan *scanner.Plan, profile *authprofile.Profile) error {
 	plan.AuthProfileID = ""
 	plan.AuthProfileFingerprint = ""
 	plan.AuthActors = nil
+	plan.AuthFunctionAccess = nil
 	if profile == nil {
 		return nil
 	}
@@ -181,6 +182,12 @@ func bindAuthProfile(plan *scanner.Plan, profile *authprofile.Profile) error {
 		plan.AuthActors = append(plan.AuthActors, scanner.AuthActor{ID: actor.ID, Role: actor.Role, Type: actor.Auth.Type})
 	}
 	sort.Slice(plan.AuthActors, func(i, j int) bool { return plan.AuthActors[i].ID < plan.AuthActors[j].ID })
+	for _, expectation := range profile.FunctionAccess {
+		plan.AuthFunctionAccess = append(plan.AuthFunctionAccess, scanner.AuthFunctionExpectation{
+			Path: expectation.Path, Method: expectation.Method,
+			AllowRoles: append([]string(nil), expectation.AllowRoles...), DenyRoles: append([]string(nil), expectation.DenyRoles...),
+		})
+	}
 	return nil
 }
 
@@ -1034,6 +1041,9 @@ func registerAuthenticatedWebAdapter(adapters map[string]scanner.Adapter, depend
 	if adapters["authenticated-object-access"] == nil {
 		adapters["authenticated-object-access"] = adapters["authenticated-web-observation"]
 	}
+	if adapters["authenticated-function-access"] == nil {
+		adapters["authenticated-function-access"] = adapters["authenticated-web-observation"]
+	}
 	return adapters
 }
 
@@ -1597,6 +1607,7 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 			return buildAdaptiveWebRouteStage(plan, results)
 		}},
 		{name: "authenticated-web-observation", build: buildAdaptiveAuthenticatedTasks},
+		{name: "authenticated-function-access", build: buildAdaptiveFunctionAccessTasks},
 		{name: "authenticated-object-access", build: buildAdaptiveObjectAccessTasks},
 		{name: "web-parameter-validation", build: buildAdaptiveWebValidationTasks},
 	} {
@@ -1951,7 +1962,7 @@ func applyProfileCoverageNotes(plan *scanner.Plan) {
 		return
 	}
 	plan.Warnings = appendUniqueStrings(plan.Warnings,
-		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.")
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred. BFLA comparisons require explicit function_access rules and exact observed OpenAPI GET routes; other functions remain not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.")
 }
 
 func buildAdaptiveWebRouteStage(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
@@ -2087,7 +2098,7 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		if _, isStatic := staticIDs[task.ID]; isStatic {
 			continue
 		}
-		if task.ModuleID == "web-route-discovery" || task.ModuleID == "authenticated-web-observation" || task.ModuleID == "authenticated-object-access" || task.ModuleID == "web-parameter-validation" {
+		if task.ModuleID == "web-route-discovery" || task.ModuleID == "authenticated-web-observation" || task.ModuleID == "authenticated-function-access" || task.ModuleID == "authenticated-object-access" || task.ModuleID == "web-parameter-validation" {
 			persistedAdaptiveIDs[task.ID] = struct{}{}
 			hasSavedAdaptiveWork = true
 		}
@@ -2161,10 +2172,27 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 	authenticatedPlan.Tasks = routeTasks
 	authenticatedTasks, authenticatedWarnings := buildAdaptiveAuthenticatedTasks(authenticatedPlan, results)
 	warnings = appendUniqueStrings(warnings, authenticatedWarnings...)
+	for _, task := range authenticatedTasks {
+		stored, exists := records[task.ID]
+		if !exists {
+			continue
+		}
+		result, available, err := decodeStoredTaskResult(stored, task)
+		if err != nil {
+			return nil, nil, fmt.Errorf("saved authenticated route observation task %q: %w", task.ID, err)
+		}
+		if available {
+			results[task.ID] = result
+		}
+	}
+	authenticatedPlan.Tasks = append(append([]scanner.Task(nil), routeTasks...), authenticatedTasks...)
+	functionAccessTasks, functionAccessWarnings := buildAdaptiveFunctionAccessTasks(authenticatedPlan, results)
+	warnings = appendUniqueStrings(warnings, functionAccessWarnings...)
 	objectAccessTasks, objectAccessWarnings := buildAdaptiveObjectAccessTasks(authenticatedPlan, results)
 	warnings = appendUniqueStrings(warnings, objectAccessWarnings...)
 	derived := append([]scanner.Task(nil), generatedRouteTasks...)
 	derived = append(derived, authenticatedTasks...)
+	derived = append(derived, functionAccessTasks...)
 	derived = append(derived, objectAccessTasks...)
 	derived = append(derived, validationTasks...)
 	if legacyAdaptiveWork {
@@ -2662,7 +2690,7 @@ func scanConfigurationDigest(plan scanner.Plan) string {
 
 func isAdaptiveBlackboxModule(moduleID string) bool {
 	switch moduleID {
-	case "web-route-discovery", "authenticated-web-observation", "authenticated-object-access", "web-parameter-validation":
+	case "web-route-discovery", "authenticated-web-observation", "authenticated-object-access", "authenticated-function-access", "web-parameter-validation":
 		return true
 	default:
 		return false

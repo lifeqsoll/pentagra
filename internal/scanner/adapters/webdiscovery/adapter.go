@@ -33,22 +33,23 @@ import (
 )
 
 const (
-	moduleID                          = "web-route-discovery"
-	authenticatedObservationModuleID  = "authenticated-web-observation"
-	authenticatedObjectAccessModuleID = "authenticated-object-access"
-	methodGET                         = http.MethodGet
-	defaultMaxPages                   = 40
-	maxPagesHardLimit                 = 250
-	defaultMaxDepth                   = 2
-	maxDepthHardLimit                 = 8
-	defaultResponseBytes              = 1 << 20
-	maxResponseBytes                  = 4 << 20
-	maxOpenAPIOperations              = 2000
-	maxRedirects                      = 4
-	maxHTMLNodes                      = 12000
-	maxHTMLItems                      = 2000
-	maxOpenAPIPaths                   = 5000
-	maxResponseHeader                 = 64 << 10
+	moduleID                            = "web-route-discovery"
+	authenticatedObservationModuleID    = "authenticated-web-observation"
+	authenticatedObjectAccessModuleID   = "authenticated-object-access"
+	authenticatedFunctionAccessModuleID = "authenticated-function-access"
+	methodGET                           = http.MethodGet
+	defaultMaxPages                     = 40
+	maxPagesHardLimit                   = 250
+	defaultMaxDepth                     = 2
+	maxDepthHardLimit                   = 8
+	defaultResponseBytes                = 1 << 20
+	maxResponseBytes                    = 4 << 20
+	maxOpenAPIOperations                = 2000
+	maxRedirects                        = 4
+	maxHTMLNodes                        = 12000
+	maxHTMLItems                        = 2000
+	maxOpenAPIPaths                     = 5000
+	maxResponseHeader                   = 64 << 10
 )
 
 // Resolver is injectable so discovery can be tested with synthetic addresses.
@@ -95,10 +96,11 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		ctx = context.Background()
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
-	authenticated := task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID
+	authenticated := task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID || task.ModuleID == authenticatedFunctionAccessModuleID
 	objectAccess := task.ModuleID == authenticatedObjectAccessModuleID
+	functionAccess := task.ModuleID == authenticatedFunctionAccessModuleID
 	validAction := task.Action == scope.ActionActive && !authenticated || task.Action == scope.ActionAuthenticated && authenticated
-	validModule := task.ModuleID == moduleID || task.ModuleID == authenticatedObservationModuleID || objectAccess
+	validModule := task.ModuleID == moduleID || task.ModuleID == authenticatedObservationModuleID || objectAccess || functionAccess
 	if !validModule || !validAction || task.Category != "http" || !strings.EqualFold(task.Method, methodGET) || !task.Target.Networkable() {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "route discovery requires a scoped active HTTP GET task"}
 	}
@@ -139,6 +141,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	}
 	if objectAccess {
 		return adapter.runAuthenticatedObjectAccess(probeCtx, task, base, addresses, maxBody)
+	}
+	if functionAccess {
+		return adapter.runAuthenticatedFunctionAccess(probeCtx, task, base, addresses, maxBody)
 	}
 	origin := normalizedOrigin(base)
 	queue := []crawlItem{{url: base, depth: 0}}
@@ -438,7 +443,7 @@ func (adapter Adapter) doPinnedGET(ctx context.Context, task scanner.Task, endpo
 	request.Header.Set("Accept", "text/html, application/json, application/yaml, text/yaml;q=0.9, */*;q=0.1")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "PENTAGRA-route-discovery")
-	if task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID {
+	if task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID || task.ModuleID == authenticatedFunctionAccessModuleID {
 		if err := adapter.AuthProfile.ApplyReadOnlyCredentials(task.AuthActorID, request, adapter.CredentialLookup); err != nil {
 			return safeResponse{}, errors.New("auth-profile credentials could not be applied to the scoped request")
 		}

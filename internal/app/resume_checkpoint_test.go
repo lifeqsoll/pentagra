@@ -365,6 +365,96 @@ func TestRestoreAdaptiveWebTasksRebuildsAuthenticatedObjectAccessFromRouteEviden
 	}
 }
 
+func TestRestoreAdaptiveWebTasksRebuildsFunctionAccessFromExactRoleEvidence(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "function-access resume fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "function-resume-http", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsed[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "function-resume-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+	savedAuthorizationPlan := scanner.Plan{
+		ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts",
+		AuthActors:         []scanner.AuthActor{{ID: "admin", Role: "admin", Type: "bearer-env"}, {ID: "user_a", Role: "user", Type: "bearer-env"}},
+		AuthFunctionAccess: []scanner.AuthFunctionExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}},
+		Tasks:              []scanner.Task{httpTask},
+	}
+	routeTasks := buildAdaptiveWebRouteTasks(savedAuthorizationPlan, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(routeTasks) != 1 {
+		t.Fatalf("route tasks = %#v; want one", routeTasks)
+	}
+	routeResult := scanner.TaskResult{TaskID: routeTasks[0].ID, ModuleID: routeTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted,
+		Assets: []report.Asset{{ID: "admin-reports", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "parameters": []string{}, "source": "openapi"}}}}
+	results := map[string]scanner.TaskResult{routeTasks[0].ID: routeResult}
+	authPlan := savedAuthorizationPlan
+	authPlan.Tasks = routeTasks
+	authTasks, authWarnings := buildAdaptiveAuthenticatedTasks(authPlan, results)
+	if len(authTasks) != 2 || len(authWarnings) != 0 {
+		t.Fatalf("authenticated tasks=%#v warnings=%#v; want each mapped actor", authTasks, authWarnings)
+	}
+	for _, task := range authTasks {
+		results[task.ID] = scanner.TaskResult{TaskID: task.ID, ModuleID: task.ModuleID, Target: task.Target.Host, Port: task.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{ID: "observed-report-route-" + task.AuthActorID, Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": task.AuthActorID, "status": 200}}}}
+	}
+	authPlan.Tasks = append(append([]scanner.Task(nil), routeTasks...), authTasks...)
+	functionTasks, functionWarnings := buildAdaptiveFunctionAccessTasks(authPlan, results)
+	if len(functionTasks) != 1 || len(functionWarnings) != 0 {
+		t.Fatalf("function tasks=%#v warnings=%#v; want one evidence-backed task", functionTasks, functionWarnings)
+	}
+
+	storedPlan := savedAuthorizationPlan
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, authTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, functionTasks...)
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0", "authenticated-function-access": "0.1.0"}
+	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	storedResults := []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}
+	for _, task := range authTasks {
+		storedResults = append(storedResults, encodeStored(results[task.ID]))
+	}
+	currentScope := savedScope
+	currentScope.Policy.AuthenticatedAudit = false
+	restored, _, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, storedResults, currentScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	var foundFunction bool
+	for _, task := range restored {
+		if task.ModuleID != "authenticated-function-access" {
+			continue
+		}
+		foundFunction = true
+		if task.InitialStatus != report.ExecutionDeniedScope || len(task.AuthFunctionProbes) != 1 || task.AuthFunctionProbes[0].Path != "/api/admin/reports" {
+			t.Fatalf("function-access task was not rebuilt and reauthorized: %#v", task)
+		}
+	}
+	if !foundFunction {
+		t.Fatalf("function-access task was not rebuilt from exact route evidence: %#v", restored)
+	}
+
+	tampered := storedPlan
+	tampered.Tasks = append([]scanner.Task(nil), storedPlan.Tasks...)
+	for index := range tampered.Tasks {
+		if tampered.Tasks[index].ModuleID == "authenticated-function-access" {
+			tampered.Tasks[index].AuthFunctionProbes[0].Path = "/api/admin/other"
+			break
+		}
+	}
+	if _, _, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, tampered, storedResults, savedScope); err == nil {
+		t.Fatal("resume accepted a function-access task that differed from exact route/role evidence")
+	}
+}
+
 func TestRestoreAdaptiveWebTasksRebuildsPOSTMarkerWithoutCarryingConsent(t *testing.T) {
 	parsed, err := target.Parse("https://app.example.test")
 	if err != nil {

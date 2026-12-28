@@ -33,6 +33,7 @@ type objectAccessOutcome struct {
 	CollectionPath        string `json:"collection_path"`
 	ObjectPathTemplate    string `json:"object_path_template"`
 	ObjectReference       string `json:"object_reference"`
+	ObjectSelectionSource string `json:"object_selection_source"`
 	OwnerCollectionStatus int    `json:"owner_collection_status,omitempty"`
 	OwnerDetailStatus     int    `json:"owner_detail_status,omitempty"`
 	PeerCollectionStatus  int    `json:"peer_collection_status,omitempty"`
@@ -107,6 +108,34 @@ func (adapter Adapter) runAuthenticatedObjectAccess(ctx context.Context, task sc
 			partialReasons = appendOnce(partialReasons, "one or more object collections could not be parsed safely")
 			continue
 		}
+		selectionSource := "owner collection auto-sample"
+		seedIDs := authenticatedObjectSeedIDs(*adapter.AuthProfile, task.AuthActorID, probe.ObjectSet)
+		if len(seedIDs) > 0 {
+			selectionSource = "auth-profile ownership seed"
+			candidatesByID := make(map[string]objectCandidate, len(ownerCandidates))
+			for _, candidate := range ownerCandidates {
+				candidatesByID[candidate.ID] = candidate
+			}
+			selected := make([]objectCandidate, 0, len(seedIDs))
+			missingSeeds := false
+			for _, seedID := range seedIDs {
+				candidate, found := candidatesByID[seedID]
+				if !found {
+					missingSeeds = true
+					continue
+				}
+				selected = append(selected, candidate)
+			}
+			if missingSeeds {
+				partialReasons = appendOnce(partialReasons, "one or more configured ownership seeds were absent from the owner collection and were not compared")
+			}
+			ownerCandidates = selected
+			if len(ownerCandidates) == 0 {
+				appendObjectAccessSkip(&result, task, probe, "owner-collection", "", "configured ownership seeds were not present in the owner collection response")
+				partialReasons = appendOnce(partialReasons, "configured ownership seeds could not be matched to the owner collection")
+				continue
+			}
+		}
 		if len(ownerCandidates) > maxAuthenticatedObjectSample {
 			ownerCandidates = ownerCandidates[:maxAuthenticatedObjectSample]
 			partialReasons = appendOnce(partialReasons, "object sample limit reached; remaining owner objects were not compared")
@@ -176,7 +205,7 @@ func (adapter Adapter) runAuthenticatedObjectAccess(ctx context.Context, task sc
 					outcome := objectAccessOutcome{
 						OwnerActor: task.AuthActorID, PeerActor: peerID, ObjectSet: probe.ObjectSet,
 						CollectionPath: probe.CollectionPath, ObjectPathTemplate: probe.ObjectPathTemplate,
-						ObjectReference:       objectReference,
+						ObjectReference: objectReference, ObjectSelectionSource: selectionSource,
 						OwnerCollectionStatus: collectionPage.status, OwnerDetailStatus: ownerDetailPage.status,
 						PeerCollectionStatus: peerCollectionPage.status, ListedForPeer: true,
 					}
@@ -202,7 +231,7 @@ func (adapter Adapter) runAuthenticatedObjectAccess(ctx context.Context, task sc
 					outcome := objectAccessOutcome{
 						OwnerActor: task.AuthActorID, PeerActor: peerID, ObjectSet: probe.ObjectSet,
 						CollectionPath: probe.CollectionPath, ObjectPathTemplate: probe.ObjectPathTemplate,
-						ObjectReference:       objectReference,
+						ObjectReference: objectReference, ObjectSelectionSource: selectionSource,
 						OwnerCollectionStatus: collectionPage.status, OwnerDetailStatus: ownerDetailPage.status,
 						PeerCollectionStatus: peerCollectionPage.status, PeerDetailStatus: peerDetailPage.status,
 					}
@@ -224,7 +253,7 @@ func (adapter Adapter) runAuthenticatedObjectAccess(ctx context.Context, task sc
 				outcome := objectAccessOutcome{
 					OwnerActor: task.AuthActorID, PeerActor: peerID, ObjectSet: probe.ObjectSet,
 					CollectionPath: probe.CollectionPath, ObjectPathTemplate: probe.ObjectPathTemplate,
-					ObjectReference:       objectReference,
+					ObjectReference: objectReference, ObjectSelectionSource: selectionSource,
 					OwnerCollectionStatus: collectionPage.status, OwnerDetailStatus: ownerDetailPage.status,
 					PeerCollectionStatus: peerCollectionPage.status, PeerDetailStatus: responseStatus(peerDetailPage),
 					ResponseMatched: matched,
@@ -242,6 +271,23 @@ func (adapter Adapter) runAuthenticatedObjectAccess(ctx context.Context, task sc
 		result.Reason = strings.Join(partialReasons, "; ")
 	}
 	return result
+}
+
+func authenticatedObjectSeedIDs(profile authprofile.Profile, actorID, objectSet string) []string {
+	var ids []string
+	for _, seed := range profile.OptionalSeeds {
+		if seed.ActorID == actorID && seed.ObjectSet == objectSet {
+			ids = append(ids, seed.ObjectIDs...)
+		}
+	}
+	sort.Strings(ids)
+	unique := ids[:0]
+	for _, id := range ids {
+		if len(unique) == 0 || unique[len(unique)-1] != id {
+			unique = append(unique, id)
+		}
+	}
+	return unique
 }
 
 func validAuthenticatedObjectProbe(probe scanner.AuthObjectProbe) bool {

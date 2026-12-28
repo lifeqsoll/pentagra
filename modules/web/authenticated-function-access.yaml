@@ -1,0 +1,26 @@
+id: authenticated-function-access
+version: 0.1.0
+description: Bounded same-origin GET response comparison for explicitly mapped allowed and denied roles; reports candidates only and does not infer authorization policy.
+status: implemented
+opt_in: true
+dependencies: [web-route-discovery, authenticated-web-observation]
+applicable_profiles: [blackbox-full]
+required_tools: []
+permissions: [network:authenticated, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 5m
+rate_limit: 4
+input_schema:
+  type: object
+  required: [target, port, function_access_expectations]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+    function_access_expectations: {type: array}
+output_schema:
+  type: object
+  properties:
+    comparisons: {type: array}
+    findings: {type: array}
+    evidence: {type: array}

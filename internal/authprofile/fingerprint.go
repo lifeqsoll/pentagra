@@ -15,8 +15,13 @@ import (
 func (profile Profile) Fingerprint() (string, error) {
 	profile.Actors = append([]Actor(nil), profile.Actors...)
 	profile.OptionalSeeds = append([]ObjectSeed(nil), profile.OptionalSeeds...)
+	profile.FunctionAccess = append([]FunctionAccessExpectation(nil), profile.FunctionAccess...)
 	for index := range profile.OptionalSeeds {
 		profile.OptionalSeeds[index].ObjectIDs = append([]string(nil), profile.OptionalSeeds[index].ObjectIDs...)
+	}
+	for index := range profile.FunctionAccess {
+		profile.FunctionAccess[index].AllowRoles = append([]string(nil), profile.FunctionAccess[index].AllowRoles...)
+		profile.FunctionAccess[index].DenyRoles = append([]string(nil), profile.FunctionAccess[index].DenyRoles...)
 	}
 	normalized, err := normalize(profile)
 	if err != nil {

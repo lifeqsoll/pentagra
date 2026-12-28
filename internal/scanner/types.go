@@ -22,6 +22,7 @@ type Plan struct {
 	AuthProfileID          string                    `json:"auth_profile_id,omitempty"`
 	AuthProfileFingerprint string                    `json:"auth_profile_fingerprint,omitempty"`
 	AuthActors             []AuthActor               `json:"auth_actors,omitempty"`
+	AuthFunctionAccess     []AuthFunctionExpectation `json:"auth_function_access,omitempty"`
 	ScopeReference         string                    `json:"scope_reference,omitempty"`
 	ModuleVersions         map[string]string         `json:"module_versions,omitempty"`
 	Preset                 string                    `json:"preset"`
@@ -62,6 +63,7 @@ type Task struct {
 	AuthActorRole        string                 `json:"auth_actor_role,omitempty"`
 	AuthActorType        string                 `json:"auth_actor_type,omitempty"`
 	AuthObjectProbes     []AuthObjectProbe      `json:"auth_object_probes,omitempty"`
+	AuthFunctionProbes   []AuthFunctionProbe    `json:"auth_function_probes,omitempty"`
 	AXFRZone             string                 `json:"axfr_zone,omitempty"`
 	Preset               string                 `json:"preset"`
 	Timeout              time.Duration          `json:"timeout"`
@@ -87,6 +89,27 @@ type AuthObjectProbe struct {
 	CollectionPath     string `json:"collection_path"`
 	ObjectPathTemplate string `json:"object_path_template"`
 	PathParameter      string `json:"path_parameter"`
+}
+
+// AuthFunctionExpectation describes explicitly allowed and denied roles for
+// an exact, read-only API function. It contains no credentials or object IDs.
+type AuthFunctionExpectation struct {
+	Path       string   `json:"path"`
+	Method     string   `json:"method"`
+	AllowRoles []string `json:"allow_roles"`
+	DenyRoles  []string `json:"deny_roles"`
+}
+
+// AuthFunctionProbe binds a function expectation to actor-attributed route
+// observations before a bounded, in-memory response comparison.
+type AuthFunctionProbe struct {
+	Path                  string `json:"path"`
+	AllowedActorID        string `json:"allowed_actor_id"`
+	DeniedActorID         string `json:"denied_actor_id"`
+	AllowedRole           string `json:"allowed_role"`
+	DeniedRole            string `json:"denied_role"`
+	AllowedObservedStatus int    `json:"allowed_observed_status"`
+	DeniedObservedStatus  int    `json:"denied_observed_status"`
 }
 
 // WebProbeTarget describes a route/parameter discovered in an authorized web

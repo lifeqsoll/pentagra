@@ -23,3 +23,10 @@ discovery:
   routes: auto
   owned_objects: auto
 optional_seeds: []
+function_access:
+  # Exact OpenAPI GET routes only. These are operator-provided expectations,
+  # not inferred policy. A matching response remains an unverified candidate.
+  - path: /api/admin/reports
+    method: GET
+    allow_roles: [admin]
+    deny_roles: [user]

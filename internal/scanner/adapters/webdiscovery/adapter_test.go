@@ -286,6 +286,202 @@ func TestAuthenticatedObjectAccessSkipsObjectAlreadyListedForPeer(t *testing.T) 
 	}
 }
 
+func TestAuthenticatedObjectAccessUsesConfiguredOwnerSeeds(t *testing.T) {
+	var mu sync.Mutex
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor := r.Header.Get("Authorization")
+		mu.Lock()
+		paths = append(paths, actor+" "+r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/orders" && actor == "Bearer owner-fixture-token":
+			_, _ = fmt.Fprint(w, `[{"id":"order-a"},{"id":"order-b"},{"id":"order-c"},{"id":"order-seeded"}]`)
+		case r.URL.Path == "/api/orders" && actor == "Bearer peer-fixture-token":
+			_, _ = fmt.Fprint(w, `[]`)
+		case strings.HasPrefix(r.URL.Path, "/api/orders/"):
+			id := strings.TrimPrefix(r.URL.Path, "/api/orders/")
+			_, _ = fmt.Fprintf(w, `{"id":%q,"owner":"user_a"}`, id)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	profile.OptionalSeeds = []authprofile.ObjectSeed{{ActorID: "user_a", ObjectSet: "orders", ObjectIDs: []string{"order-seeded"}}}
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+		switch name {
+		case "PENTA_USER_A_TOKEN":
+			return "owner-fixture-token", true
+		case "PENTA_USER_B_TOKEN":
+			return "peer-fixture-token", true
+		default:
+			return "", false
+		}
+	}}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 1 {
+		t.Fatalf("seeded object result = status:%s findings:%#v checks:%#v; want one comparison for the selected seed", result.Status, result.Findings, result.Checks)
+	}
+	mu.Lock()
+	gotPaths := strings.Join(paths, ",")
+	mu.Unlock()
+	if !strings.Contains(gotPaths, "/api/orders/order-seeded") || strings.Contains(gotPaths, "/api/orders/order-a") {
+		t.Fatalf("requests did not honor the explicit owner seed: %s", gotPaths)
+	}
+	encoded := fmt.Sprintf("%#v", result)
+	for _, rawID := range []string{"order-seeded", "order-a", "order-b", "order-c"} {
+		if strings.Contains(encoded, rawID) {
+			t.Fatalf("result leaked raw seeded or collection object ID %q: %s", rawID, encoded)
+		}
+	}
+}
+
+func TestAuthenticatedFunctionAccessCandidateRequiresMatchingRoleResponses(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor := r.Header.Get("Authorization")
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path+" "+actor)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/api/admin/reports" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"reports":[{"id":"report-1","status":"ready"}]}`)
+	}))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	profile.Actors[0].Role = "admin"
+	profile.Actors[1].Role = "user"
+	profile.FunctionAccess = []authprofile.FunctionAccessExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}}
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	task.ModuleID = "authenticated-function-access"
+	task.AuthActorRole = "admin"
+	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
+		Path: "/api/admin/reports", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+	}}
+	gate := &countingGate{}
+	ctx := requestgate.With(context.Background(), gate)
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+		switch name {
+		case "PENTA_USER_A_TOKEN":
+			return "admin-fixture-token", true
+		case "PENTA_USER_B_TOKEN":
+			return "user-fixture-token", true
+		default:
+			return "", false
+		}
+	}}).Run(ctx, task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 1 || result.Findings[0].Classification != report.FindingPotentialIssue || result.Findings[0].VerificationStatus != report.VerificationUnverified {
+		t.Fatalf("function-access result = status:%s reason:%q findings:%#v checks:%#v", result.Status, result.Reason, result.Findings, result.Checks)
+	}
+	mu.Lock()
+	gotRequests := append([]string(nil), requests...)
+	mu.Unlock()
+	if len(gotRequests) != 2 || gate.calls != 2 || !strings.Contains(strings.Join(gotRequests, "\n"), "admin-fixture-token") || !strings.Contains(strings.Join(gotRequests, "\n"), "user-fixture-token") {
+		t.Fatalf("function-access requests=%v shared gate calls=%d; want one paced GET per configured role actor", gotRequests, gate.calls)
+	}
+	encoded := fmt.Sprintf("%#v", result)
+	for _, sensitive := range []string{"admin-fixture-token", "user-fixture-token", `"reports":[{"id":"report-1"`} {
+		if strings.Contains(encoded, sensitive) {
+			t.Fatalf("function-access result leaked credential or response body %q: %s", sensitive, encoded)
+		}
+	}
+	if !strings.Contains(encoded, "/api/admin/reports") || !strings.Contains(encoded, "admin") || !strings.Contains(encoded, "user") {
+		t.Fatalf("function-access evidence lacks route or explicit role mapping: %s", encoded)
+	}
+}
+
+func TestAuthenticatedFunctionAccessDoesNotTreatStatusOrDifferentJSONAsCandidate(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		userStatus int
+		userBody   string
+	}{
+		{name: "authorization denied", userStatus: http.StatusForbidden, userBody: `{"error":"forbidden"}`},
+		{name: "different response", userStatus: http.StatusOK, userBody: `{"reports":[]}`},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				if r.Header.Get("Authorization") == "Bearer user-fixture-token" {
+					w.WriteHeader(test.userStatus)
+					_, _ = fmt.Fprint(w, test.userBody)
+					return
+				}
+				_, _ = fmt.Fprint(w, `{"reports":[{"id":"report-1","status":"ready"}]}`)
+			}))
+			defer server.Close()
+			profile := objectAccessFixtureProfile(t, server.URL)
+			profile.Actors[0].Role = "admin"
+			profile.Actors[1].Role = "user"
+			profile.FunctionAccess = []authprofile.FunctionAccessExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}}
+			task := objectAccessFixtureTask(t, server.URL, profile)
+			task.ModuleID = "authenticated-function-access"
+			task.AuthActorRole = "admin"
+			task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
+				Path: "/api/admin/reports", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+			}}
+			result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+				if name == "PENTA_USER_A_TOKEN" {
+					return "admin-fixture-token", true
+				}
+				return "user-fixture-token", true
+			}}).Run(context.Background(), task)
+			if result.Status != report.ExecutionCompleted || len(result.Findings) != 0 {
+				t.Fatalf("status-only/different response created a candidate: status=%s findings=%#v", result.Status, result.Findings)
+			}
+		})
+	}
+}
+
+func TestAuthenticatedFunctionAccessRejectsUnsafePathBeforeNetwork(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++ }))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	profile.Actors[0].Role = "admin"
+	profile.Actors[1].Role = "user"
+	profile.FunctionAccess = []authprofile.FunctionAccessExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}}
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	task.ModuleID = "authenticated-function-access"
+	task.AuthActorRole = "admin"
+	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
+		Path: "/api/admin/reports?user=1", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+	}}
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || requests != 0 {
+		t.Fatalf("unsafe function-access probe = status:%s requests:%d; want denial before network", result.Status, requests)
+	}
+}
+
+func TestAuthenticatedFunctionAccessAllowsExplicitRootGETRoute(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			t.Errorf("root route request path = %q", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"service":"fixture"}`)
+	}))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	profile.Actors[0].Role = "admin"
+	profile.Actors[1].Role = "user"
+	profile.FunctionAccess = []authprofile.FunctionAccessExpectation{{Path: "/", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}}
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	task.ModuleID = "authenticated-function-access"
+	task.AuthActorRole = "admin"
+	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{Path: "/", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200}}
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 1 {
+		t.Fatalf("root function-access result = status:%s findings:%#v reason:%q; want one unverified candidate", result.Status, result.Findings, result.Reason)
+	}
+}
+
 func TestAuthenticatedObjectAccessRecordsPeerAuthorizationDenialWithoutCandidate(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		actor := r.Header.Get("Authorization")

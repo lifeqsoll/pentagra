@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -22,23 +23,25 @@ import (
 const MaxDocumentSize int64 = 1 << 20
 
 const (
-	maxActors       = 16
-	maxSeedSets     = 32
-	maxObjectIDs    = 100
-	maxIdentifier   = 64
-	maxObjectIDSize = 128
+	maxActors              = 16
+	maxSeedSets            = 32
+	maxObjectIDs           = 100
+	maxIdentifier          = 64
+	maxObjectIDSize        = 128
+	maxFunctionAccessRules = 32
 )
 
 var identifierPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,63}$`)
 var objectIDPattern = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
 type Profile struct {
-	Version       int          `yaml:"version"`
-	ID            string       `yaml:"id"`
-	Origin        string       `yaml:"origin"`
-	Actors        []Actor      `yaml:"actors"`
-	Discovery     Discovery    `yaml:"discovery"`
-	OptionalSeeds []ObjectSeed `yaml:"optional_seeds"`
+	Version        int                         `yaml:"version"`
+	ID             string                      `yaml:"id"`
+	Origin         string                      `yaml:"origin"`
+	Actors         []Actor                     `yaml:"actors"`
+	Discovery      Discovery                   `yaml:"discovery"`
+	OptionalSeeds  []ObjectSeed                `yaml:"optional_seeds"`
+	FunctionAccess []FunctionAccessExpectation `yaml:"function_access" json:"function_access,omitempty"`
 }
 
 type Actor struct {
@@ -69,6 +72,15 @@ type ObjectSeed struct {
 	ActorID   string   `yaml:"actor_id"`
 	ObjectSet string   `yaml:"object_set"`
 	ObjectIDs []string `yaml:"object_ids"`
+}
+
+// FunctionAccessExpectation declares explicit GET access expectations for one
+// exact, non-parameterized route. It contains roles only, never credentials.
+type FunctionAccessExpectation struct {
+	Path       string   `yaml:"path"`
+	Method     string   `yaml:"method"`
+	AllowRoles []string `yaml:"allow_roles"`
+	DenyRoles  []string `yaml:"deny_roles"`
 }
 
 // Parse reads one bounded YAML document and validates it without resolving or
@@ -190,6 +202,7 @@ func normalize(profile Profile) (Profile, error) {
 		return Profile{}, fmt.Errorf("auth-profile must define between 1 and %d actors", maxActors)
 	}
 	actorIDs := make(map[string]struct{}, len(profile.Actors))
+	actorRoles := make(map[string]struct{}, len(profile.Actors))
 	environmentNames := make(map[string]struct{})
 	for index := range profile.Actors {
 		actor := &profile.Actors[index]
@@ -202,6 +215,7 @@ func normalize(profile Profile) (Profile, error) {
 			return Profile{}, fmt.Errorf("auth-profile actor ids must be unique")
 		}
 		actorIDs[actor.ID] = struct{}{}
+		actorRoles[actor.Role] = struct{}{}
 		if err := normalizeAuth(&actor.Auth, origin); err != nil {
 			return Profile{}, fmt.Errorf("auth-profile actor %q: %w", actor.ID, err)
 		}
@@ -248,7 +262,121 @@ func normalize(profile Profile) (Profile, error) {
 			seen[objectID] = struct{}{}
 		}
 	}
+	if err := normalizeFunctionAccess(&profile.FunctionAccess, actorRoles); err != nil {
+		return Profile{}, err
+	}
 	return profile, nil
+}
+
+func normalizeFunctionAccess(expectations *[]FunctionAccessExpectation, actorRoles map[string]struct{}) error {
+	if expectations == nil || len(*expectations) == 0 {
+		if expectations != nil {
+			*expectations = nil
+		}
+		return nil
+	}
+	if len(*expectations) > maxFunctionAccessRules {
+		return fmt.Errorf("auth-profile has too many function-access expectations")
+	}
+	seen := make(map[string]struct{}, len(*expectations))
+	for index := range *expectations {
+		expectation := &(*expectations)[index]
+		expectation.Path = strings.TrimSpace(expectation.Path)
+		expectation.Method = strings.ToUpper(strings.TrimSpace(expectation.Method))
+		if expectation.Method != "GET" {
+			return fmt.Errorf("auth-profile function-access expectation %d must use GET", index+1)
+		}
+		if err := validateFunctionAccessPath(expectation.Path); err != nil {
+			return fmt.Errorf("auth-profile function-access expectation %d has an unsafe path", index+1)
+		}
+		allowRoles, err := normalizeFunctionAccessRoles(expectation.AllowRoles, actorRoles)
+		if err != nil || len(allowRoles) == 0 {
+			return fmt.Errorf("auth-profile function-access expectation %d requires known, unique allow_roles", index+1)
+		}
+		denyRoles, err := normalizeFunctionAccessRoles(expectation.DenyRoles, actorRoles)
+		if err != nil || len(denyRoles) == 0 {
+			return fmt.Errorf("auth-profile function-access expectation %d requires known, unique deny_roles", index+1)
+		}
+		allowSet := make(map[string]struct{}, len(allowRoles))
+		for _, role := range allowRoles {
+			allowSet[role] = struct{}{}
+		}
+		for _, role := range denyRoles {
+			if _, overlap := allowSet[role]; overlap {
+				return fmt.Errorf("auth-profile function-access expectation %d has overlapping roles", index+1)
+			}
+		}
+		key := expectation.Method + "\x00" + expectation.Path
+		if _, duplicate := seen[key]; duplicate {
+			return fmt.Errorf("auth-profile function-access method and path mappings must be unique")
+		}
+		seen[key] = struct{}{}
+		expectation.AllowRoles = allowRoles
+		expectation.DenyRoles = denyRoles
+	}
+	sort.Slice(*expectations, func(i, j int) bool {
+		if (*expectations)[i].Method != (*expectations)[j].Method {
+			return (*expectations)[i].Method < (*expectations)[j].Method
+		}
+		return (*expectations)[i].Path < (*expectations)[j].Path
+	})
+	return nil
+}
+
+func normalizeFunctionAccessRoles(roles []string, actorRoles map[string]struct{}) ([]string, error) {
+	if len(roles) == 0 || len(roles) > maxActors {
+		return nil, fmt.Errorf("role list is empty or too large")
+	}
+	seen := make(map[string]struct{}, len(roles))
+	normalized := make([]string, 0, len(roles))
+	for _, role := range roles {
+		role = strings.TrimSpace(role)
+		if !validIdentifier(role) {
+			return nil, fmt.Errorf("role name is invalid")
+		}
+		if _, known := actorRoles[role]; !known {
+			return nil, fmt.Errorf("role is not defined by an actor")
+		}
+		if _, exists := seen[role]; exists {
+			return nil, fmt.Errorf("role list contains a duplicate")
+		}
+		seen[role] = struct{}{}
+		normalized = append(normalized, role)
+	}
+	sort.Strings(normalized)
+	return normalized, nil
+}
+
+func validateFunctionAccessPath(path string) error {
+	if path == "/" {
+		return nil
+	}
+	if path == "" || len(path) > 512 || !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#%\\") || strings.Contains(path, "//") {
+		return fmt.Errorf("path is not an exact safe absolute route")
+	}
+	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return fmt.Errorf("path contains an unsafe segment")
+		}
+		for _, character := range segment {
+			if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || strings.ContainsRune("._~-", character)) {
+				return fmt.Errorf("path contains a non-literal segment")
+			}
+		}
+		if isUnsafeFunctionAccessSegment(segment) {
+			return fmt.Errorf("path contains an action-like segment")
+		}
+	}
+	return nil
+}
+
+func isUnsafeFunctionAccessSegment(segment string) bool {
+	switch strings.ToLower(segment) {
+	case "logout", "signout", "delete", "remove", "unsubscribe", "checkout", "purchase", "payment", "transfer", "send", "invite", "confirm", "activate":
+		return true
+	default:
+		return false
+	}
 }
 
 func normalizeAuth(auth *Auth, profileOrigin string) error {
