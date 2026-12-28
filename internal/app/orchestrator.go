@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,7 @@ import (
 	"penta/internal/authprofile"
 	"penta/internal/modules"
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scanner"
 	"penta/internal/scanner/adapters/dns"
 	dnsauditadapter "penta/internal/scanner/adapters/dnsaudit"
@@ -227,7 +229,7 @@ func loadAuthProfileForRun(path string) (*authprofile.Profile, func(string) (str
 func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
 	var targetInputs []string
 	var targetFile, profileID, scopeFile, outputPath, authProfileFile string
-	var modulesToRun, excludedModules, portInputs []string
+	var modulesToRun, excludedModules, portInputs, postRouteInputs []string
 	var dkimSelectors []string
 	var axfrZone string
 	var preset string
@@ -287,6 +289,7 @@ func newScanCommandWithDependencies(dependencies scanDependencies) *cobra.Comman
 	command.Flags().BoolVar(&localMode, "local", false, "Run a local read-only profile against the local host")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm authorization for every listed target")
 	command.Flags().BoolVar(&postConsent, "allow-post", false, "Confirm separately authorized non-destructive POST checks for this run")
+	command.Flags().StringArrayVar(&postRouteInputs, "allow-post-route", nil, "Approve this exact discovered POST path for marker checks; repeat after reviewing discovery")
 	command.Flags().BoolVar(&jsonOutput, "json", false, "Print a JSON report")
 	command.Flags().StringVar(&outputPath, "output", "", "Atomically save a JSON report inside the workspace")
 	command.Flags().StringArrayVar(&dkimSelectors, "dkim-selector", nil, "Explicit DKIM selector to query; may be repeated, selector discovery is not performed")
@@ -367,10 +370,19 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 		return fmt.Errorf("load module registry: %w", err)
 	}
 	postConsent, _ := cmd.Flags().GetBool("allow-post")
+	postRouteInputs, _ := cmd.Flags().GetStringArray("allow-post-route")
+	if profileID == "blackbox-full" && (postConsent || len(postRouteInputs) > 0) {
+		return errors.New("blackbox-full POST confirmation is available only through resume after route discovery and review")
+	}
+	postRouteApprovals, err := validatePOSTRouteApprovalsForInvocation(profileID, postConsent, postRouteInputs)
+	if err != nil {
+		return err
+	}
 	plan, err := scanner.BuildPlanWithPortsAndConsent(profileID, include, exclude, preset, parsedTargets, currentScope, registry, portSelection, postConsent)
 	if err != nil {
 		return fmt.Errorf("build scan plan: %w", err)
 	}
+	plan.PostRouteApprovals = postRouteApprovals
 	if err := bindAuthProfile(&plan, dependencies.AuthProfile); err != nil {
 		return err
 	}
@@ -472,12 +484,30 @@ func supportsLocalPlannerProfile(profileID string) bool {
 	}
 }
 
+func validatePOSTRouteApprovalsForInvocation(profileID string, postConsent bool, rawRoutes []string) ([]string, error) {
+	if len(rawRoutes) > 0 && profileID != "blackbox-full" {
+		return nil, errors.New("--allow-post-route is currently supported only by the blackbox-full profile")
+	}
+	if len(rawRoutes) > 0 && !postConsent {
+		return nil, errors.New("--allow-post-route requires --allow-post for the current scan or resume")
+	}
+	if profileID == "blackbox-full" && postConsent && len(rawRoutes) == 0 {
+		return nil, errors.New("blackbox-full --allow-post requires at least one exact --allow-post-route path; discover routes first, review them, then resume with both flags")
+	}
+	approved, err := scanner.NormalizePOSTRouteApprovals(rawRoutes)
+	if err != nil {
+		return nil, fmt.Errorf("validate --allow-post-route: %w", err)
+	}
+	return approved, nil
+}
+
 func newResumeCommand() *cobra.Command {
 	return newResumeCommandWithDependencies(scanDependencies{})
 }
 
 func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Command {
 	var scopeFile, outputPath, authProfileFile string
+	var postRouteInputs []string
 	pgUser, pgDatabase, pgPasswordEnv := os.Getenv("PGUSER"), os.Getenv("PGDATABASE"), "PGPASSWORD"
 	var threads, rate int
 	var timeout time.Duration
@@ -524,6 +554,7 @@ func newResumeCommandWithDependencies(dependencies scanDependencies) *cobra.Comm
 	command.Flags().StringVar(&authProfileFile, "auth-profile", "", "Same private test-account profile used by the saved scan")
 	command.Flags().BoolVar(&ackAuthorized, "ack-authorized", false, "Confirm current authorization for the saved targets")
 	command.Flags().BoolVar(&postConsent, "allow-post", false, "Confirm separately authorized non-destructive POST checks for this resume run")
+	command.Flags().StringArrayVar(&postRouteInputs, "allow-post-route", nil, "Approve this exact discovered POST path for marker checks; repeat after reviewing discovery")
 	command.Flags().IntVar(&threads, "threads", 0, "Maximum concurrency; cannot exceed either scope limit")
 	command.Flags().IntVar(&rate, "rate", 0, "Maximum request rate; cannot exceed either scope limit")
 	command.Flags().DurationVar(&timeout, "timeout", 0, "Task timeout; cannot exceed the saved limit")
@@ -611,6 +642,13 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	savedAuthorizationPlan := basePlan
 	savedAuthorizationPlan.Tasks = cloneTasks(basePlan.Tasks)
 	postConsent, _ := cmd.Flags().GetBool("allow-post")
+	postRouteInputs, _ := cmd.Flags().GetStringArray("allow-post-route")
+	postRouteApprovals, err := validatePOSTRouteApprovalsForInvocation(saved.ProfileID, postConsent, postRouteInputs)
+	if err != nil {
+		return err
+	}
+	savedAuthorizationPlan.PostConsentGranted = postConsent
+	savedAuthorizationPlan.PostRouteApprovals = postRouteApprovals
 	currentPlan, err := scanner.BuildPlanWithPortsAndConsent(saved.ProfileID, storedPlan.IncludeModules, storedPlan.ExcludeModules, saved.Preset, storedPlan.Targets, currentScope, registry, requestedPorts, postConsent)
 	if err != nil {
 		return fmt.Errorf("revalidate current authorization: %w", err)
@@ -619,6 +657,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	basePlan.MaxRate = minPositive(basePlan.MaxRate, currentPlan.MaxRate, storedPlan.MaxRate)
 	basePlan.MaxConcurrency = minPositive(basePlan.MaxConcurrency, currentPlan.MaxConcurrency, storedPlan.MaxConcurrency)
 	basePlan.PostConsentGranted = postConsent
+	basePlan.PostRouteApprovals = postRouteApprovals
 	applyRequestedTimeout(&basePlan, timeout)
 	storedByKey := make(map[string]scanner.Task, len(storedPlan.Tasks))
 	for _, task := range storedPlan.Tasks {
@@ -743,6 +782,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	results := make(map[string]scanner.TaskResult, len(storedTasks))
 	storedStatus := make(map[string]string, len(storedTasks))
 	resultAvailable := make(map[string]bool, len(storedTasks))
+	recordedPOSTAttempts := make(map[string]bool)
 	for _, task := range storedTasks {
 		expected, ok := expectedTaskIDs[task.ID]
 		if !ok || expected.ModuleID != task.ModuleID {
@@ -755,7 +795,12 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		if available {
 			resultAvailable[task.ID] = true
 		}
-		if available && mayReuseTaskCheckpoint(checkpointCompatible, expected.InitialStatus != report.ExecutionDeniedScope) {
+		if available && hasRecordedPOSTMarkerAttempt(expected, taskResult) {
+			// A request that reached client.Do may have persisted the marker. Keep
+			// its evidence and never replay the candidate automatically.
+			recordedPOSTAttempts[task.ID] = true
+			results[task.ID] = taskResult
+		} else if available && mayReuseTaskCheckpoint(checkpointCompatible, expected.InitialStatus != report.ExecutionDeniedScope) {
 			results[task.ID] = taskResult
 		}
 		storedStatus[task.ID] = task.Status
@@ -772,7 +817,7 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		currentTask := expectedTaskIDs[taskID]
 		stillDenied := currentTask.InitialStatus == report.ExecutionDeniedScope
 		completeIDs[taskID] = checkpointCompatible && !stillDenied && status == string(report.ExecutionCompleted) && resultAvailable[taskID]
-		terminalIDs[taskID] = completeIDs[taskID] || stillDenied && status == string(report.ExecutionDeniedScope) && resultAvailable[taskID]
+		terminalIDs[taskID] = completeIDs[taskID] || recordedPOSTAttempts[taskID] || stillDenied && status == string(report.ExecutionDeniedScope) && resultAvailable[taskID]
 	}
 	filtered := basePlan.Tasks[:0]
 	for _, task := range basePlan.Tasks {
@@ -1248,6 +1293,58 @@ func scheduleAndPersistStage(ctx context.Context, budget *scanFinalizationBudget
 	var firstErr error
 	var persistenceDuration time.Duration
 	completed := 0
+	plannedTasks := make(map[string]scanner.Task, len(executionPlan.Tasks))
+	for _, task := range executionPlan.Tasks {
+		plannedTasks[task.ID] = task
+	}
+	limits.POSTAttemptRecorder = func(_ context.Context, attempt requestgate.POSTMarkerAttempt) error {
+		mu.Lock()
+		defer mu.Unlock()
+		task, exists := plannedTasks[attempt.TaskID]
+		if !exists || !taskMatchesPOSTMarkerAttempt(task, attempt) {
+			return errors.New("POST marker attempt does not match a planned candidate")
+		}
+		now := time.Now().UTC()
+		evidence := postMarkerAttemptEvidence(task, attempt, now)
+		attemptResult := scanner.TaskResult{
+			TaskID: task.ID, ModuleID: task.ModuleID, Target: task.Target.Host, Port: task.Port,
+			Status:    report.ExecutionPartial,
+			Reason:    "POST marker attempt was durably started; target outcome is unknown until the adapter records a result.",
+			StartedAt: now, Evidence: []report.Evidence{evidence},
+		}
+		currentResult := attemptResult
+		if previous, exists := results[task.ID]; exists {
+			currentResult = mergeTaskResults(previous, attemptResult)
+		}
+		encoded, err := json.Marshal(currentResult)
+		if err != nil {
+			return errors.New("could not encode durable POST marker attempt checkpoint")
+		}
+		attemptEncoded, err := json.Marshal(attemptResult)
+		if err != nil {
+			return errors.New("could not encode durable POST marker attempt history")
+		}
+		safeContext, cancelFinalization := budget.Context()
+		defer cancelFinalization()
+		currentTask := storage.TaskRecord{
+			ID: task.ID, ModuleID: task.ModuleID, Status: string(report.ExecutionPartial), Target: task.Target.Host, Port: task.Port,
+			Reason: currentResult.Reason, ResultJSON: encoded, StartedAt: now,
+		}
+		attemptTask := currentTask
+		attemptTask.ResultJSON = attemptEncoded
+		persistenceStarted := time.Now()
+		err = store.UpsertTaskForAttempt(safeContext, scanID, attemptNumber, currentTask, attemptTask)
+		persistenceDuration += time.Since(persistenceStarted)
+		if err != nil {
+			failure := persistenceFailure("could not durably record the POST marker attempt before sending", err)
+			if firstErr == nil {
+				firstErr = failure
+			}
+			return failure
+		}
+		results[task.ID] = currentResult
+		return nil
+	}
 	progress := func(taskResult scanner.TaskResult) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -1299,6 +1396,190 @@ func scheduleAndPersistStage(ctx context.Context, budget *scanFinalizationBudget
 	}
 	_ = (scanner.Scheduler{}).Run(ctx, executionPlan, adapters, limits, progress)
 	return persistenceDuration, firstErr
+}
+
+func taskMatchesPOSTMarkerAttempt(task scanner.Task, attempt requestgate.POSTMarkerAttempt) bool {
+	if task.ModuleID != "web-parameter-validation" || !strings.EqualFold(strings.TrimSpace(attempt.Method), "POST") ||
+		strings.TrimSpace(attempt.TaskID) != task.ID || strings.TrimSpace(attempt.MarkerID) == "" || len(attempt.MarkerID) > 128 {
+		return false
+	}
+	attemptURL, err := url.Parse(strings.TrimSpace(attempt.URL))
+	if err != nil || attemptURL == nil || attemptURL.User != nil || attemptURL.Fragment != "" || attemptURL.RawQuery != "" || attemptURL.Opaque != "" {
+		return false
+	}
+	for _, candidate := range task.WebProbeTargets {
+		if !strings.EqualFold(strings.TrimSpace(candidate.Method), "POST") || !candidate.MarkerAllowed || !candidate.CheckXSS || candidate.Parameter != attempt.Parameter {
+			continue
+		}
+		candidateURL, parseErr := url.Parse(candidate.URL)
+		if parseErr != nil || candidateURL == nil || candidateURL.User != nil || candidateURL.Fragment != "" || candidateURL.RawQuery != "" {
+			continue
+		}
+		if strings.EqualFold(candidateURL.Scheme, attemptURL.Scheme) && strings.EqualFold(candidateURL.Host, attemptURL.Host) && candidateURL.Path == attemptURL.Path {
+			return true
+		}
+	}
+	return false
+}
+
+func postMarkerAttemptEvidence(task scanner.Task, attempt requestgate.POSTMarkerAttempt, observedAt time.Time) report.Evidence {
+	endpoint, _ := url.Parse(attempt.URL)
+	path := "/"
+	if endpoint != nil && endpoint.Path != "" {
+		path = safePOSTMarkerPath(endpoint.Path)
+	}
+	content, _ := json.Marshal(map[string]any{
+		"method": "POST", "path": path, "path_fingerprint": shortHash(endpointPath(attempt.URL)),
+		"parameter": attempt.Parameter, "marker_id": attempt.MarkerID,
+		"response_status": "unavailable", "persistence": "submission_outcome_unknown",
+		"verification_path": "", "cleanup": "not_attempted_no_safe_cleanup_operation", "marker_may_remain": true,
+		"request_attempted": "in_flight", "response_body_saved": false, "executable_payload_sent": false,
+	})
+	return report.Evidence{
+		ID:   stableReportID("web-post-marker-evidence", task.ID, path, attempt.Parameter),
+		Kind: "web_post_marker_attempt", SourceTool: "PENTAGRA built-in plain POST marker",
+		SubjectID: stableReportID("web-post-marker-route", task.Target.Host, path), CollectedAt: observedAt.UTC(), Content: string(content),
+	}
+}
+
+func endpointPath(rawURL string) string {
+	endpoint, err := url.Parse(rawURL)
+	if err != nil || endpoint == nil || endpoint.Path == "" {
+		return "/"
+	}
+	return endpoint.Path
+}
+
+func safePOSTMarkerPath(path string) string {
+	if path == "" {
+		return "/"
+	}
+	if strings.ContainsAny(path, "\r\n") {
+		return "/[invalid-path]"
+	}
+	if len(path) > 512 {
+		return "/[redacted-route]"
+	}
+	parts := strings.Split(path, "/")
+	for index, part := range parts {
+		if index > 0 && sensitivePOSTPathKey(parts[index-1]) {
+			parts[index] = "{redacted}"
+			continue
+		}
+		if len(part) >= 32 {
+			parts[index] = "{redacted}"
+		}
+	}
+	return security.Redact(strings.Join(parts, "/"))
+}
+
+func sensitivePOSTPathKey(segment string) bool {
+	for _, token := range strings.FieldsFunc(strings.ToLower(segment), func(character rune) bool {
+		return character == '-' || character == '_' || character == '.'
+	}) {
+		switch token {
+		case "auth", "authorization", "password", "passwd", "secret", "token", "apikey", "key", "session", "sid", "signature":
+			return true
+		}
+	}
+	return false
+}
+
+func taskHasPOSTMarker(task scanner.Task) bool {
+	for _, candidate := range task.WebProbeTargets {
+		if strings.EqualFold(strings.TrimSpace(candidate.Method), "POST") && candidate.MarkerAllowed && candidate.CheckXSS {
+			return true
+		}
+	}
+	return false
+}
+
+func storedPOSTMarkerRoutes(tasks []scanner.Task) []string {
+	routes := make([]string, 0)
+	for _, task := range tasks {
+		if path := postMarkerTaskPath(task); path != "" {
+			routes = append(routes, path)
+		}
+	}
+	return routes
+}
+
+func postMarkerTaskPath(task scanner.Task) string {
+	if !taskHasPOSTMarker(task) {
+		return ""
+	}
+	for _, candidate := range task.WebProbeTargets {
+		if !strings.EqualFold(strings.TrimSpace(candidate.Method), "POST") || !candidate.MarkerAllowed || !candidate.CheckXSS {
+			continue
+		}
+		endpoint, err := url.Parse(candidate.URL)
+		if err != nil || endpoint == nil || endpoint.User != nil || endpoint.RawQuery != "" || endpoint.Fragment != "" {
+			return ""
+		}
+		paths, err := scanner.NormalizePOSTRouteApprovals([]string{endpoint.Path})
+		if err != nil || len(paths) != 1 {
+			return ""
+		}
+		return paths[0]
+	}
+	return ""
+}
+
+func postRouteApproved(approvedRoutes []string, path string) bool {
+	if path == "" {
+		return false
+	}
+	for _, approved := range approvedRoutes {
+		if approved == path {
+			return true
+		}
+	}
+	return false
+}
+
+func hasRecordedPOSTMarkerAttempt(task scanner.Task, result scanner.TaskResult) bool {
+	if !taskHasPOSTMarker(task) || result.TaskID != task.ID || result.ModuleID != task.ModuleID {
+		return false
+	}
+	latest := make(map[string]bool)
+	for _, evidence := range result.Evidence {
+		if evidence.Kind != "web_post_marker_attempt" {
+			continue
+		}
+		var attempt struct {
+			Method          string `json:"method"`
+			Path            string `json:"path"`
+			PathFingerprint string `json:"path_fingerprint"`
+			Parameter       string `json:"parameter"`
+			MarkerID        string `json:"marker_id"`
+			MarkerMayRemain *bool  `json:"marker_may_remain"`
+		}
+		if json.Unmarshal([]byte(evidence.Content), &attempt) != nil || !strings.EqualFold(attempt.Method, "POST") || strings.TrimSpace(attempt.MarkerID) == "" {
+			continue
+		}
+		for _, candidate := range task.WebProbeTargets {
+			if !strings.EqualFold(strings.TrimSpace(candidate.Method), "POST") || !candidate.MarkerAllowed || candidate.Parameter != attempt.Parameter {
+				continue
+			}
+			endpoint, err := url.Parse(candidate.URL)
+			if err != nil || endpoint == nil {
+				continue
+			}
+			pathMatches := attempt.Path != "" && endpoint.Path == attempt.Path
+			if attempt.PathFingerprint != "" && shortHash(endpoint.Path) == attempt.PathFingerprint {
+				pathMatches = true
+			}
+			if pathMatches {
+				latest[endpoint.Path+"\x00"+candidate.Parameter] = attempt.MarkerMayRemain == nil || *attempt.MarkerMayRemain
+			}
+		}
+	}
+	for _, mayRemain := range latest {
+		if mayRemain {
+			return true
+		}
+	}
+	return false
 }
 
 func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, store scanPersistenceStore, scanID, engagementID string, attemptNumber int, plan scanner.Plan, adapters map[string]scanner.Adapter, limits scanner.SchedulerLimits, results map[string]scanner.TaskResult, appVersion string) (scanner.Plan, time.Duration, error) {
@@ -1425,7 +1706,7 @@ func applyProfileCoverageNotes(plan *scanner.Plan) {
 		return
 	}
 	plan.Warnings = appendUniqueStrings(plan.Warnings,
-		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.")
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.")
 }
 
 func buildAdaptiveWebRouteStage(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
@@ -1446,6 +1727,10 @@ func persistAdaptivePlan(budget *scanFinalizationBudget, store scanPersistenceSt
 }
 
 func buildAdaptiveWebValidationTasks(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+	return buildAdaptiveWebValidationTasksWithPost(plan, results, plan.PostConsentGranted)
+}
+
+func buildAdaptiveWebValidationTasksWithPost(plan scanner.Plan, results map[string]scanner.TaskResult, includePreviouslyAuthorizedPOST bool) ([]scanner.Task, []string) {
 	tasks := make([]scanner.Task, 0)
 	warnings := make([]string, 0)
 	if plan.ProfileID != "blackbox-full" {
@@ -1478,17 +1763,65 @@ func buildAdaptiveWebValidationTasks(plan scanner.Plan, results map[string]scann
 			if validation.Reason != "" {
 				warnings = append(warnings, "Web parameter validation was not scheduled because no eligible safe GET parameters were found.")
 			}
+		} else {
+			for index := range validation.Tasks {
+				validation.Tasks[index].ModuleVersion = "0.1.0"
+			}
+			if validation.Truncated {
+				warnings = append(warnings, "Web parameter validation is partial because the candidate limit was reached.")
+			}
+			tasks = append(tasks, validation.Tasks...)
+		}
+
+		postPlanConsent := plan.PostConsentGranted || includePreviouslyAuthorizedPOST
+		postValidation := scanner.BuildWebPostMarkerPlan(discovery, []scanner.TaskResult{result}, postPlanConsent, plan.PostRouteApprovals)
+		if postValidation.SkippedCandidates > 0 {
+			warnings = append(warnings, fmt.Sprintf("web POST marker validation skipped %d discovered form candidate(s) by field-safety, path-safety, exact-route approval, scope, or candidate-limit policies.", postValidation.SkippedCandidates))
+		}
+		if postValidation.Status == report.ExecutionDeniedScope {
+			warnings = append(warnings, "Web POST marker validation was denied by the authorized scope.")
 			continue
 		}
-		for index := range validation.Tasks {
-			validation.Tasks[index].ModuleVersion = "0.1.0"
+		if postValidation.Status == report.ExecutionFailedStart {
+			warnings = append(warnings, "Web POST marker validation could not be planned because discovery controls were invalid.")
+			continue
 		}
-		if validation.Truncated {
-			warnings = append(warnings, "Web parameter validation is partial because the candidate limit was reached.")
+		if len(postValidation.Tasks) == 0 {
+			if !plan.PostConsentGranted && !includePreviouslyAuthorizedPOST && hasDiscoveredPOSTForm(result.Assets) {
+				warnings = append(warnings, "Discovered POST forms were not tested. Review the saved route inventory, then resume with --allow-post and an exact --allow-post-route.")
+			} else if plan.PostConsentGranted && len(plan.PostRouteApprovals) == 0 && hasDiscoveredPOSTForm(result.Assets) {
+				warnings = append(warnings, "Discovered POST forms were not tested because no exact --allow-post-route path was selected.")
+			} else if postPlanConsent && len(plan.PostRouteApprovals) > 0 && postValidation.SkippedCandidates > 0 && hasDiscoveredPOSTForm(result.Assets) {
+				warnings = append(warnings, "No approved POST route matched an eligible discovered form; no POST request was sent.")
+			}
+			continue
 		}
-		tasks = append(tasks, validation.Tasks...)
+		for index := range postValidation.Tasks {
+			postValidation.Tasks[index].ModuleVersion = "0.1.0"
+			postValidation.Tasks[index].PostConsent = plan.PostConsentGranted
+		}
+		if includePreviouslyAuthorizedPOST && !plan.PostConsentGranted {
+			warnings = append(warnings, "Previously planned POST marker tasks require fresh --allow-post and exact --allow-post-route approval before they can run.")
+		}
+		if postValidation.Truncated {
+			warnings = append(warnings, "Web POST marker validation is partial because the form candidate limit was reached.")
+		}
+		if plan.PostConsentGranted {
+			warnings = append(warnings, "A plain POST marker may remain as a test record; its marker ID and outcome are recorded in evidence.")
+		}
+		tasks = append(tasks, postValidation.Tasks...)
 	}
 	return tasks, warnings
+}
+
+func hasDiscoveredPOSTForm(assets []report.Asset) bool {
+	for _, asset := range assets {
+		method, _ := asset.Metadata["method"].(string)
+		if asset.Type == "web_form" && strings.EqualFold(strings.TrimSpace(method), "POST") {
+			return true
+		}
+	}
+	return false
 }
 
 func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []storage.StoredScanTask, currentScope scope.Scope) ([]scanner.Task, []string, error) {
@@ -1570,7 +1903,14 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		}
 	}
 
-	validationTasks, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: rebuildPlan.ProfileID, Tasks: routeTasks}, results)
+	postRoutesToRebuild := append([]string(nil), savedPlan.PostRouteApprovals...)
+	postRoutesToRebuild = append(postRoutesToRebuild, storedPOSTMarkerRoutes(storedPlan.Tasks)...)
+	postRoutesToRebuild, normalizeErr := scanner.NormalizePOSTRouteApprovals(postRoutesToRebuild)
+	if normalizeErr != nil {
+		return nil, nil, errors.New("saved POST marker route plan is invalid")
+	}
+	validationPlan := scanner.Plan{ProfileID: rebuildPlan.ProfileID, PostConsentGranted: savedPlan.PostConsentGranted, PostRouteApprovals: postRoutesToRebuild, Tasks: routeTasks}
+	validationTasks, warnings := buildAdaptiveWebValidationTasksWithPost(validationPlan, results, storedPlan.PostConsentGranted || savedPlan.PostConsentGranted)
 	warnings = appendUniqueStrings(routeWarnings, warnings...)
 	authenticatedPlan := rebuildPlan
 	authenticatedPlan.Tasks = routeTasks
@@ -1602,9 +1942,7 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		if !exists || stored.ModuleID != rebuilt.ModuleID {
 			return nil, nil, fmt.Errorf("saved adaptive task %q cannot be rebuilt from its recorded discovery evidence", stored.ID)
 		}
-		storedJSON, storedErr := json.Marshal(stored)
-		rebuiltJSON, rebuiltErr := json.Marshal(rebuilt)
-		if storedErr != nil || rebuiltErr != nil || string(storedJSON) != string(rebuiltJSON) {
+		if !sameAdaptiveTaskRequestPlan(stored, rebuilt) {
 			return nil, nil, fmt.Errorf("saved adaptive task %q does not match its rebuilt safe request plan", stored.ID)
 		}
 	}
@@ -1613,14 +1951,46 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		derived[index].Concurrency = minPositive(derived[index].Concurrency, currentScope.Policy.MaxConcurrency)
 		derived[index].InitialStatus = ""
 		derived[index].InitialReason = ""
+		if taskHasPOSTMarker(derived[index]) {
+			postPath := postMarkerTaskPath(derived[index])
+			if !savedPlan.PostConsentGranted || !postRouteApproved(savedPlan.PostRouteApprovals, postPath) {
+				derived[index].PostConsent = false
+				derived[index].InitialStatus = report.ExecutionDeniedScope
+				derived[index].InitialReason = "fresh POST consent and exact route approval were not supplied for this resume"
+				continue
+			}
+		}
 		if err := currentScope.Authorize(scope.Request{Host: derived[index].Target.Host, Port: derived[index].Port, Action: derived[index].Action, Category: derived[index].Category, Method: derived[index].Method, Rate: derived[index].Rate, Concurrency: derived[index].Concurrency, HostsRequested: max(1, derived[index].HostsRequested), At: time.Now()}); err != nil {
 			derived[index].InitialStatus = report.ExecutionDeniedScope
 			derived[index].InitialReason = "adaptive task is no longer authorized by the current scope"
 			continue
 		}
+		if taskHasPOSTMarker(derived[index]) {
+			if err := currentScope.Authorize(scope.Request{Host: derived[index].Target.Host, Port: derived[index].Port, Action: scope.ActionActive, Category: "http", Method: "POST", ConfirmPost: true, Rate: derived[index].Rate, Concurrency: derived[index].Concurrency, HostsRequested: max(1, derived[index].HostsRequested), At: time.Now()}); err != nil {
+				derived[index].PostConsent = false
+				derived[index].InitialStatus = report.ExecutionDeniedScope
+				derived[index].InitialReason = "POST marker is no longer authorized by the current scope"
+				continue
+			}
+		}
 		derived[index].AuthorizedScope = currentScope
 	}
 	return derived, warnings, nil
+}
+
+func sameAdaptiveTaskRequestPlan(stored, rebuilt scanner.Task) bool {
+	// Consent and per-resume authorization outcomes are transient execution
+	// state. They must not make an otherwise identical persisted request shape
+	// impossible to reauthorize on a later resume.
+	stored.PostConsent = false
+	stored.InitialStatus = ""
+	stored.InitialReason = ""
+	rebuilt.PostConsent = false
+	rebuilt.InitialStatus = ""
+	rebuilt.InitialReason = ""
+	storedJSON, storedErr := json.Marshal(stored)
+	rebuiltJSON, rebuiltErr := json.Marshal(rebuilt)
+	return storedErr == nil && rebuiltErr == nil && string(storedJSON) == string(rebuiltJSON)
 }
 
 func tasksNotInPlan(existing, candidates []scanner.Task) []scanner.Task {
@@ -2017,7 +2387,20 @@ func scanConfigurationDigest(plan scanner.Plan) string {
 	canonical.ExecutionAttempt = 0
 	canonical.Warnings = nil
 	canonical.PostConsentGranted = false
-	canonical.Tasks = append([]scanner.Task(nil), plan.Tasks...)
+	canonical.Tasks = make([]scanner.Task, 0, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		if plan.ProfileID == "blackbox-full" && isAdaptiveBlackboxModule(task.ModuleID) {
+			continue
+		}
+		canonical.Tasks = append(canonical.Tasks, task)
+	}
+	if plan.ProfileID == "blackbox-full" {
+		for moduleID := range canonical.ModuleVersions {
+			if isAdaptiveBlackboxModule(moduleID) {
+				delete(canonical.ModuleVersions, moduleID)
+			}
+		}
+	}
 	for index := range canonical.Tasks {
 		canonical.Tasks[index].ID = ""
 		canonical.Tasks[index].Dependencies = nil
@@ -2027,6 +2410,15 @@ func scanConfigurationDigest(plan scanner.Plan) string {
 	encoded, _ := json.Marshal(canonical)
 	digest := sha256.Sum256(encoded)
 	return hex.EncodeToString(digest[:])
+}
+
+func isAdaptiveBlackboxModule(moduleID string) bool {
+	switch moduleID {
+	case "web-route-discovery", "authenticated-web-observation", "web-parameter-validation":
+		return true
+	default:
+		return false
+	}
 }
 
 func setReproducibilityTimes(output *report.Report, plan scanner.Plan, results []scanner.TaskResult, complete bool) {
@@ -2338,7 +2730,13 @@ func netJoinHostPort(host string, port int) string {
 }
 
 func taskKey(task scanner.Task) string {
-	return strings.Join([]string{task.ModuleID, string(task.Target.Kind), task.Target.Host, task.Target.Scheme, strconv.Itoa(task.Target.Port), strconv.Itoa(task.Port)}, "|")
+	parts := []string{task.ModuleID, string(task.Target.Kind), task.Target.Host, task.Target.Scheme, strconv.Itoa(task.Target.Port), strconv.Itoa(task.Port)}
+	if task.ModuleID == "web-parameter-validation" {
+		// GET and POST marker validations can share an origin but are separate
+		// checkpoint units with different request classes and completion states.
+		parts = append(parts, task.ID)
+	}
+	return strings.Join(parts, "|")
 }
 
 func uniqueStrings(values []string) []string {

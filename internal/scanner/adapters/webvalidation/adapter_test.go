@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -17,6 +18,7 @@ import (
 
 	_ "modernc.org/sqlite"
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scanner"
 	"penta/internal/scope"
 	"penta/internal/target"
@@ -292,7 +294,7 @@ func TestAdapterPostsOnlyPlainMarkerAfterScopedConsent(t *testing.T) {
 	task.WebProbeTargets = []scanner.WebProbeTarget{{
 		URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true,
 	}}
-	result := (Adapter{}).Run(context.Background(), task)
+	result := (Adapter{}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
 	if result.Status != report.ExecutionCompleted || requestMethod != http.MethodPost || !strings.HasPrefix(requestType, "application/x-www-form-urlencoded") {
 		t.Fatalf("Run status=%s request=%s type=%q reason=%q", result.Status, requestMethod, requestType, result.Reason)
 	}
@@ -324,7 +326,7 @@ func TestAdapterRecordsPOSTAttemptWithoutReadingOrPersistingResponseBody(t *test
 	task.WebProbeTargets = []scanner.WebProbeTarget{{
 		URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true,
 	}}
-	result := (Adapter{}).Run(context.Background(), task)
+	result := (Adapter{}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
 	if requests != 1 || result.Status != report.ExecutionCompleted || len(result.Evidence) != 1 {
 		t.Fatalf("Run status=%s requests=%d evidence=%#v reason=%q; successful POST metadata must be recorded even with a large body", result.Status, requests, result.Evidence, result.Reason)
 	}
@@ -367,7 +369,7 @@ func TestAdapterReadOnlyVerifiesPlainPOSTMarkerAtSameOriginLocation(t *testing.T
 	task.WebProbeTargets = []scanner.WebProbeTarget{{
 		URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true,
 	}}
-	result := (Adapter{}).Run(context.Background(), task)
+	result := (Adapter{}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
 	if result.Status != report.ExecutionCompleted || postRequests != 1 || readRequests != 1 {
 		t.Fatalf("Run status=%s POST=%d readback=%d reason=%q; want one authorized POST and one scoped GET readback", result.Status, postRequests, readRequests, result.Reason)
 	}
@@ -404,13 +406,142 @@ func TestAdapterDoesNotReadBackExternalLocationAfterPOST(t *testing.T) {
 	task.WebProbeTargets = []scanner.WebProbeTarget{{
 		URL: origin.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true,
 	}}
-	result := (Adapter{}).Run(context.Background(), task)
+	result := (Adapter{}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
 	if result.Status != report.ExecutionCompleted || postRequests != 1 || externalRequests != 0 {
 		t.Fatalf("Run status=%s POST=%d external readback=%d reason=%q; external Location must never be requested", result.Status, postRequests, externalRequests, result.Reason)
 	}
 	if len(result.Evidence) != 1 || !strings.Contains(result.Evidence[0].Content, "persistence_unverified") {
 		t.Fatalf("external Location must leave persistence unverified: %#v", result.Evidence)
 	}
+}
+
+func TestAdapterDoesNotSendPOSTWithoutDurableAttemptRecorder(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	task := validationTask(t, server.URL)
+	task.PostConsent = true
+	task.AuthorizedScope.Policy.AllowPost = true
+	task.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	task.WebProbeTargets = []scanner.WebProbeTarget{{URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true}}
+
+	result := (Adapter{}).Run(context.Background(), task)
+	if requests != 0 || result.Status != report.ExecutionPartial || !strings.Contains(result.Reason, "durable") {
+		t.Fatalf("POST without durable attempt recorder: requests=%d status=%s reason=%q", requests, result.Status, result.Reason)
+	}
+}
+
+func TestAdapterPersistsPOSTIntentBeforeNetworkIO(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests++
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer server.Close()
+	task := validationTask(t, server.URL)
+	task.PostConsent = true
+	task.AuthorizedScope.Policy.AllowPost = true
+	task.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	task.WebProbeTargets = []scanner.WebProbeTarget{{URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true}}
+	var journalCalls int
+	ctx := requestgate.WithPOSTMarkerAttemptRecorder(context.Background(), func(_ context.Context, attempt requestgate.POSTMarkerAttempt) error {
+		journalCalls++
+		if requests != 0 {
+			t.Fatalf("POST reached the fixture before the durable intent callback")
+		}
+		if attempt.TaskID != task.ID || attempt.Method != http.MethodPost || attempt.Parameter != "message" || attempt.MarkerID == "" {
+			t.Fatalf("durable attempt omitted candidate identity: %#v", attempt)
+		}
+		return nil
+	})
+	result := (Adapter{}).Run(ctx, task)
+	if journalCalls != 1 || requests != 1 || result.Status != report.ExecutionCompleted {
+		t.Fatalf("POST intent/dispatch counts or result = callback:%d requests:%d status:%s reason:%q", journalCalls, requests, result.Status, result.Reason)
+	}
+}
+
+func TestAdapterRecordsUnknownPOSTOutcomeAfterServerReceivesMarker(t *testing.T) {
+	received := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		received <- string(body)
+		select {
+		case <-time.After(300 * time.Millisecond):
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	task := validationTask(t, server.URL)
+	task.PostConsent = true
+	task.AuthorizedScope.Policy.AllowPost = true
+	task.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	task.WebProbeTargets = []scanner.WebProbeTarget{{URL: server.URL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true}}
+
+	result := (Adapter{ResponseHeaderWait: 50 * time.Millisecond}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
+	select {
+	case body := <-received:
+		if !strings.Contains(body, "Hello+from+PENTAGRA+") {
+			t.Fatalf("fixture received unexpected marker body %q", body)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("fixture did not receive the marker before its response timed out")
+	}
+	if result.Status != report.ExecutionPartial || len(result.Evidence) != 1 {
+		t.Fatalf("ambiguous POST outcome was not retained: status=%s evidence=%#v reason=%q", result.Status, result.Evidence, result.Reason)
+	}
+	var content map[string]any
+	if err := json.Unmarshal([]byte(result.Evidence[0].Content), &content); err != nil {
+		t.Fatalf("decode uncertain POST evidence: %v", err)
+	}
+	if content["persistence"] != "submission_outcome_unknown" || content["marker_may_remain"] != true || content["marker_id"] == "" {
+		t.Fatalf("uncertain POST evidence lost retry risk or marker identity: %#v", content)
+	}
+	if strings.Contains(result.Evidence[0].Content, "Hello from PENTAGRA") {
+		t.Fatalf("marker value was retained in evidence: %s", result.Evidence[0].Content)
+	}
+}
+
+func TestPOSTMarkerIDsAreUniqueAcrossAttempts(t *testing.T) {
+	first, err := randomPOSTMarkerID()
+	if err != nil {
+		t.Fatalf("first marker ID: %v", err)
+	}
+	second, err := randomPOSTMarkerID()
+	if err != nil {
+		t.Fatalf("second marker ID: %v", err)
+	}
+	if first == second || !strings.HasPrefix(first, "penta-") || !strings.HasPrefix(second, "penta-") {
+		t.Fatalf("marker IDs are not unique PENTAGRA IDs: first=%q second=%q", first, second)
+	}
+}
+
+func TestAdapterDoesNotClassifyPreWriteConnectionRefusalAsUnknownSubmission(t *testing.T) {
+	server := httptest.NewServer(http.NotFoundHandler())
+	serverURL := server.URL
+	server.Close()
+	task := validationTask(t, serverURL)
+	task.PostConsent = true
+	task.AuthorizedScope.Policy.AllowPost = true
+	task.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	task.WebProbeTargets = []scanner.WebProbeTarget{{URL: serverURL + "/test-comments", Method: http.MethodPost, Parameter: "message", CheckXSS: true, MarkerAllowed: true}}
+	result := (Adapter{}).Run(withPOSTMarkerTestRecorder(context.Background()), task)
+	if len(result.Evidence) != 1 {
+		t.Fatalf("pre-write failure evidence=%#v reason=%q", result.Evidence, result.Reason)
+	}
+	var content map[string]any
+	if err := json.Unmarshal([]byte(result.Evidence[0].Content), &content); err != nil {
+		t.Fatalf("decode pre-write evidence: %v", err)
+	}
+	if content["persistence"] != "not_sent" || content["marker_may_remain"] != false {
+		t.Fatalf("pre-write refusal was misclassified as ambiguous POST: %#v", content)
+	}
+}
+
+func withPOSTMarkerTestRecorder(ctx context.Context) context.Context {
+	return requestgate.WithPOSTMarkerAttemptRecorder(ctx, func(context.Context, requestgate.POSTMarkerAttempt) error { return nil })
 }
 
 func TestAdapterDeniesMarkerPOSTToBusinessActionPathEvenWithConsent(t *testing.T) {

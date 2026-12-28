@@ -60,7 +60,7 @@ The product must not imply that automation proves the target is secure. Every ch
 5. The Allow all checks in this scope action enables all implemented non-destructive checks over the already authorized targets and limits. It does not broaden the target list or silently enable POST, credentials, DoS, brute force, or destructive actions.
 6. Optionally select a local auth-profile reference. Credentials are never embedded in the scope file or CLI arguments.
 7. Run passive and read-only discovery first. Build an adaptive plan and show selected modules, targets, ports, routes, request classes, estimated volume, and reasons.
-8. Ask for POST consent after discovery, showing discovered POST routes and planned request count. In TUI, selecting the explicit POST consent and pressing Enter confirms. In noninteractive CLI, require an explicit flag and authorization acknowledgement.
+8. Ask for POST consent after discovery, showing discovered POST routes and planned request count. In TUI, selecting the exact routes and explicit POST consent then pressing Enter confirms. In noninteractive CLI, require exact `--allow-post-route` path selections, `--allow-post`, and authorization acknowledgement.
 9. Run the approved plan. Display concise localized progress events with module, phase, progress, candidate findings, blocked work, and circuit-breaker events. Do not show raw secrets, tokens, cookies, or response bodies.
 10. Offer client, technical, or both report variants in the selected language and open the report preview in the existing Dashboard.
 11. A saved-audits view lists independent scan IDs. Resume continues pending tasks in one existing plan. Continue with additional checks creates a linked pass under the same engagement while preserving prior scan history.
@@ -143,7 +143,7 @@ Automatic BOLA/BFLA discovery:
 ### POST and stored XSS
 
 - Default discovery records forms and POST API operations but sends no POST.
-- The operator's allow-post action is required in the UI/CLI and in scope.
+- The operator's allow-post action is required in the UI/CLI and in scope. CLI additionally names exact reviewed routes with repeatable `--allow-post-route /path`; broad consent alone never schedules a marker.
 - After permission, only discovered in-scope operations and supported test classes are eligible.
 - A plain unique marker may be left as a documented test record if the operator chose POST and accepts that artifact. The report records its route and marker ID.
 - Treat marker persistence/echo as observation. Confirm XSS only if output context or an isolated browser-local canary gives sufficient evidence.
@@ -408,3 +408,25 @@ Append one dated entry per completed block with changed files, commit, checks ru
 - This slice provides actor-specific route/response metadata only. It does not infer ownership, establish expected access, compare objects across actors, or test BOLA/BFLA. Block 6 remains PARTIAL and no access-control finding is claimed.
 - Updated README, CLI_REFERENCE, CAPABILITIES, SECURITY_MODEL, and REMAINING.md to match runtime coverage.
 - Verification: `GOTOOLCHAIN=local GOPROXY=off go test ./... -count=1`, targeted auth `go test -race`, `go vet ./...`, `go build ./...`, `gofmt` and `git diff --check` passed. The first full-suite attempt exposed a missing always-available planner adapter and an existing test path using system DNS for a reserved fixture name; the adapter is now registered with no-profile runs returning an explicit configuration skip, and the test uses a synthetic out-of-scope address. No external service target was scanned.
+
+### 2026-12-28 — Block 4 POST marker orchestration (partial)
+
+- Connected `BuildWebPostMarkerPlan` to the adaptive `blackbox-full` stage. It selects one eligible text field per discovered safe POST form, with a bounded form count, only when both the scope grants POST and the current invocation supplies `--allow-post`. The GET SQLi/XSS plan remains separate. Discovery and planning alone never send a POST request.
+- Added a fail-closed durable intent hook from the scheduler to scan persistence. The web validation adapter must persist marker ID, path fingerprint, parameter, and an ambiguous `marker_may_remain` record before it calls the transport. If persistence fails, the request is blocked. Response bodies are not retained, and the report does not claim cleanup that was not attempted.
+- `resume` rebuilds prior marker tasks without inheriting saved run consent, rechecks current scope and requires fresh `--allow-post`. Any durably recorded attempt with an unknown/possible remaining marker becomes terminal for automatic replay. A pre-write connection failure is recorded as not sent and can be retried after consent.
+- Added local fixtures for scope/consent planning, pre-network durable checkpoint ordering, missing recorder denial, ambiguous server-received outcome, pre-write refusal, localized report wording, resume consent reset, and full SQLite-backed resume that proves an ambiguous marker is not sent again. No external target was contacted.
+- Updated `README.md`, `docs/CLI_REFERENCE.md`, `docs/CAPABILITIES.md`, `docs/SECURITY_MODEL.md`, and `REMAINING.md`. No TUI code was changed.
+- Block 4 remains PARTIAL: there is no separate TUI confirmation/review screen and no generic cleanup contract. The operator must inspect reported residual markers; the tool never claims removal.
+
+### 2026-12-28 — Block 4 route-review and resume hardening (partial)
+
+- The noninteractive CLI now requires two passes for adaptive POST: an initial `blackbox-full scan` can discover and report POST forms but rejects `--allow-post` and `--allow-post-route`; the operator must inspect the saved route inventory and then use `resume SCAN_ID` with fresh consent and exact paths. This makes pre-discovery path guessing unable to authorize a POST in the same scan.
+- The planner requires exact normalized route paths selected after discovery and emits a separate task for each eligible form candidate. A random 128-bit marker ID distinguishes attempts across audits. Durable intent is still written before transport I/O; unknown outcomes remain terminal for replay.
+- Checkpoint compatibility now excludes adaptive web tasks from the plan-level digest. Resume separately rebuilds each stored adaptive task from saved discovery evidence and compares the full task shape, then reauthorizes it under the current scope. This lets newly approved POST work be added without rerunning completed HTTP/discovery tasks, while static configuration changes still invalidate those checkpoints.
+- Adaptive task-shape comparison ignores only transient `PostConsent`, `InitialStatus`, and `InitialReason`; request fields and evidence-derived route shape are still compared. A SQLite regression test covers consented POST work, an intervening resume without consent, then fresh-consent resume; denied tasks do not abort the audit, and the ambiguous marker is never replayed.
+- Updated CLI guidance, capabilities, security model, README and localized generated report warnings to explain the discover-review-resume sequence.
+- RED→GREEN tests cover rejection of initial-scan POST flags, additive adaptive task digest compatibility without accepting changed static settings, and SQLite-backed discovery followed by two resumes: an ambiguous marker is not replayed while another cancelled route resumes. Marker identity uniqueness and exact-route planning have focused tests.
+- The first independent review identified a route-selection ordering gap; the initial-scan rejection closes it. A subsequent SQLite test also reproduced that resuming denied adaptive work later with fresh consent failed shape comparison on transient authorization status; the status normalization above fixed it. The fresh whole-diff review found no remaining issue.
+- Verification: `GOTOOLCHAIN=local GOPROXY=off go test ./... -count=1`, `go vet ./...`, `go build ./...`, race tests for scanner, webvalidation, app, report and requestgate, `gofmt` and `git diff --check` all passed after the final fix. All tests are local fixtures/SQLite; no external target was contacted.
+- Ruling: route approval is accepted only during resume because a path supplied before discovery cannot satisfy the plan's required review of discovered routes; cost if wrong: CLI operators need two commands instead of one, but every POST is tied to visible saved discovery evidence before its per-route confirmation.
+- Block 4 remains PARTIAL: TUI post-discovery confirmation and cleanup are not implemented. The exact route gate is operator authorization of a discovered route; it does not claim that generic form metadata can prove a route has no business side effects.

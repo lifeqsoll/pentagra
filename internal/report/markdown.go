@@ -1480,14 +1480,24 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 		return value
 	}
 	const (
-		webSkipPrefix = "web parameter validation skipped "
-		webSkipSuffix = " discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
+		webSkipPrefix  = "web parameter validation skipped "
+		webSkipSuffix  = " discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
+		postSkipPrefix = "web POST marker validation skipped "
+		postSkipSuffix = " discovered form candidate(s) by field-safety, path-safety, exact-route approval, scope, or candidate-limit policies."
 	)
 	if strings.HasPrefix(value, webSkipPrefix) {
 		countText, remainder, ok := strings.Cut(strings.TrimPrefix(value, webSkipPrefix), webSkipSuffix)
 		if ok && remainder == "" {
 			if count, err := strconv.Atoi(countText); err == nil && count > 0 {
 				return fmt.Sprintf("Веб-проверка параметров пропустила кандидатов: %d. Применены ограничения GET, безопасности путей, scope и лимита кандидатов.", count)
+			}
+		}
+	}
+	if strings.HasPrefix(value, postSkipPrefix) {
+		countText, remainder, ok := strings.Cut(strings.TrimPrefix(value, postSkipPrefix), postSkipSuffix)
+		if ok && remainder == "" {
+			if count, err := strconv.Atoi(countText); err == nil && count > 0 {
+				return fmt.Sprintf("Веб-проверка POST-маркеров пропустила кандидатов: %d. Применены ограничения полей, безопасности путей, точного подтверждения маршрута, scope и лимита кандидатов.", count)
 			}
 		}
 	}
@@ -1510,15 +1520,25 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 		"task is no longer included in the current authorization scope":                               "Задача больше не входит в текущую область разрешения.",
 		"AXFR zone is outside the current authorization scope":                                        "Зона AXFR находится за пределами текущей разрешённой области.",
 		"AXFR zone is outside the authorized scope":                                                   "Зона AXFR находится за пределами разрешённой области.",
-		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.": "Профиль сейчас выполняет проверки DNS/TLS/HTTP в scope и адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA, POST и профильные проверки не-веб сервисов не включены и не тестировались.",
-		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.":                                                                                                                                                "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались.",
-		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.":                                                                                                                                                             "Проверка параметров не запускалась: безопасные параметры GET не обнаружены.",
-		"Web parameter validation could not be planned because discovery controls were invalid.":                                                                                                                                                                     "Проверку параметров не удалось спланировать: параметры обнаружения некорректны.",
-		"Web parameter validation is partial because the candidate limit was reached.":                                                                                                                                                                               "Проверка параметров выполнена частично: достигнут лимит кандидатов.",
-		"Web parameter validation was denied by the authorized scope.":                                                                                                                                                                                               "Проверка параметров запрещена текущей областью разрешения.",
-		"execution prerequisite was unavailable":          "Предварительное условие выполнения недоступно.",
-		"required execution prerequisite was unavailable": "Обязательное предварительное условие выполнения недоступно.",
-		"outside authorized scope":                        "За пределами разрешённой области.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only when scope allows POST, the current run uses --allow-post, and an exact discovered route is supplied with --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.":                         "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями используется инертный маркер только при разрешении POST в scope, флаге --allow-post текущего запуска и точном подтверждении обнаруженного маршрута через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.": "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями инертный маркер используется после read-only обнаружения и проверки маршрута, если POST разрешён в scope и при возобновлении переданы --allow-post и точный обнаруженный путь через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
+		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.":                             "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались.",
+		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.":                                          "Проверка параметров не запускалась: безопасные параметры GET не обнаружены.",
+		"Web parameter validation could not be planned because discovery controls were invalid.":                                                  "Проверку параметров не удалось спланировать: параметры обнаружения некорректны.",
+		"Web parameter validation is partial because the candidate limit was reached.":                                                            "Проверка параметров выполнена частично: достигнут лимит кандидатов.",
+		"Web parameter validation was denied by the authorized scope.":                                                                            "Проверка параметров запрещена текущей областью разрешения.",
+		"Web POST marker validation was denied by the authorized scope.":                                                                          "Проверка POST-маркеров запрещена текущей областью разрешения.",
+		"Web POST marker validation could not be planned because discovery controls were invalid.":                                                "Проверку POST-маркеров не удалось спланировать: параметры обнаружения некорректны.",
+		"Discovered POST forms were not tested because this run did not include --allow-post and an exact --allow-post-route.":                    "Обнаруженные POST-формы не проверялись: в текущем запуске не были подтверждены --allow-post и точный путь через --allow-post-route.",
+		"Discovered POST forms were not tested. Review the saved route inventory, then resume with --allow-post and an exact --allow-post-route.": "POST-формы не проверялись. Просмотрите сохранённый список маршрутов и возобновите аудит с --allow-post и точным путём через --allow-post-route.",
+		"Previously planned POST marker tasks require fresh --allow-post and exact --allow-post-route approval before they can run.":              "Для выполнения ранее запланированных POST-маркеров требуется заново подтвердить --allow-post и точный маршрут через --allow-post-route.",
+		"Web POST marker validation is partial because the form candidate limit was reached.":                                                     "Проверка POST-маркеров выполнена частично: достигнут лимит кандидатов форм.",
+		"A plain POST marker may remain as a test record; its marker ID and outcome are recorded in evidence.":                                    "Обычный POST-маркер может остаться тестовой записью; его ID и результат сохранены в свидетельствах.",
+		"Discovered POST forms were not tested because no exact --allow-post-route path was selected.":                                            "Обнаруженные POST-формы не проверялись: точный путь не был подтверждён через --allow-post-route.",
+		"No approved POST route matched an eligible discovered form; no POST request was sent.":                                                   "Подтверждённый POST-маршрут не совпал с подходящей обнаруженной формой; POST-запрос не отправлялся.",
+		"execution prerequisite was unavailable":                                                                                                  "Предварительное условие выполнения недоступно.",
+		"required execution prerequisite was unavailable":                                                                                         "Обязательное предварительное условие выполнения недоступно.",
+		"outside authorized scope": "За пределами разрешённой области.",
 	}
 	if translated, ok := translations[value]; ok {
 		return translated

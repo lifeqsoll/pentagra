@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scope"
 	"penta/internal/target"
 )
@@ -13,6 +14,7 @@ import (
 type Plan struct {
 	ExecutionAttempt       int                       `json:"execution_attempt,omitempty"`
 	PostConsentGranted     bool                      `json:"post_consent_granted,omitempty"`
+	PostRouteApprovals     []string                  `json:"-"`
 	Warnings               []string                  `json:"warnings,omitempty"`
 	ProfileID              string                    `json:"profile_id"`
 	EngagementName         string                    `json:"engagement_name,omitempty"`
@@ -90,8 +92,9 @@ type WebProbeTarget struct {
 }
 
 type SchedulerLimits struct {
-	Concurrency int
-	Rate        int
+	Concurrency         int
+	Rate                int
+	POSTAttemptRecorder requestgate.POSTMarkerAttemptRecorder
 }
 
 type Adapter interface {

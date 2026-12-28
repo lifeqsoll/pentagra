@@ -175,6 +175,135 @@ func TestBuildWebParameterValidationPlanRejectsMismatchedDiscoveryResult(t *test
 	}
 }
 
+func TestBuildWebPostMarkerPlanSelectsOneSafeTextFieldPerAuthorizedForm(t *testing.T) {
+	discovery := webValidationDiscoveryTask(t)
+	discovery.ProfileID = "blackbox-full"
+	discovery.AuthorizedScope.Policy.AllowPost = true
+	discovery.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	result := TaskResult{
+		TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port,
+		Status: report.ExecutionCompleted,
+		Assets: []report.Asset{{ID: "feedback-form", Type: "web_form", Metadata: map[string]any{
+			"method": "POST", "path": "/feedback", "fields": []map[string]any{
+				{"name": "message", "type": "textarea", "required": true},
+				{"name": "password", "type": "password"},
+				{"name": "csrf", "type": "hidden"},
+			}, "submitted_value": "must-not-copy",
+		}}},
+	}
+
+	plan := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, []string{"/feedback"})
+	if plan.Status != report.ExecutionCompleted || len(plan.Tasks) != 1 || plan.Reason != "" {
+		t.Fatalf("POST marker plan = %#v; want one task from the authorized form", plan)
+	}
+	task := plan.Tasks[0]
+	if task.ModuleID != "web-parameter-validation" || task.Method != "GET" || task.Action != scope.ActionActive || task.Category != "http" || !task.PostConsent {
+		t.Fatalf("generated task contract = %#v", task)
+	}
+	if len(task.WebProbeTargets) != 1 {
+		t.Fatalf("POST marker candidates = %#v; want one safe text field", task.WebProbeTargets)
+	}
+	candidate := task.WebProbeTargets[0]
+	if candidate.URL != "https://app.example.test/feedback" || candidate.Method != "POST" || candidate.Parameter != "message" || !candidate.CheckXSS || !candidate.MarkerAllowed || candidate.CheckSQLi {
+		t.Fatalf("unsafe or incomplete POST marker candidate: %#v", candidate)
+	}
+	encoded, err := json.Marshal(task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{"must-not-copy", "password", "csrf"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("POST marker task copied disallowed form data %q: %s", forbidden, encoded)
+		}
+	}
+	withoutConsent := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, false, nil)
+	if len(withoutConsent.Tasks) != 0 || !strings.Contains(withoutConsent.Reason, "current-run POST confirmation") {
+		t.Fatalf("planner scheduled a POST marker without current-run consent: %#v", withoutConsent)
+	}
+}
+
+func TestBuildWebPostMarkerPlanCreatesOneResumableTaskPerForm(t *testing.T) {
+	discovery := webValidationDiscoveryTask(t)
+	discovery.AuthorizedScope.Policy.AllowPost = true
+	discovery.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	result := TaskResult{
+		TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port,
+		Status: report.ExecutionCompleted,
+		Assets: []report.Asset{
+			{ID: "feedback-form", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "textarea"}}}},
+			{ID: "review-form", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/reviews", "fields": []map[string]any{{"name": "comment", "type": "text"}}}},
+		},
+	}
+
+	plan := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, []string{"/feedback", "/reviews"})
+	if len(plan.Tasks) != 2 {
+		t.Fatalf("POST marker tasks=%#v; want one independently resumable task per form", plan.Tasks)
+	}
+	seenIDs := make(map[string]bool, len(plan.Tasks))
+	seenURLs := make(map[string]bool, len(plan.Tasks))
+	for _, task := range plan.Tasks {
+		if seenIDs[task.ID] || len(task.WebProbeTargets) != 1 {
+			t.Fatalf("POST task was grouped or reused an ID: %#v", task)
+		}
+		seenIDs[task.ID] = true
+		candidate := task.WebProbeTargets[0]
+		if candidate.Method != "POST" || !candidate.MarkerAllowed || seenURLs[candidate.URL] {
+			t.Fatalf("POST task does not isolate a unique form candidate: %#v", task)
+		}
+		seenURLs[candidate.URL] = true
+	}
+}
+
+func TestBuildWebPostMarkerPlanFailsClosedForMissingScopeGrantOrBusinessPath(t *testing.T) {
+	discovery := webValidationDiscoveryTask(t)
+	discovery.ProfileID = "blackbox-full"
+	result := TaskResult{
+		TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port,
+		Status: report.ExecutionCompleted,
+		Assets: []report.Asset{
+			{ID: "feedback", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "text"}}}},
+			{ID: "checkout", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/checkout", "fields": []map[string]any{{"name": "message", "type": "text"}}}},
+		},
+	}
+	plan := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, []string{"/feedback"})
+	if len(plan.Tasks) != 0 || plan.SkippedCandidates != 2 || plan.Status != report.ExecutionSkippedConfiguration {
+		t.Fatalf("POST scope denial = %#v; want both discovered forms skipped before task creation", plan)
+	}
+
+	discovery.AuthorizedScope.Policy.AllowPost = true
+	discovery.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	plan = BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, []string{"/feedback"})
+	if len(plan.Tasks) != 1 || plan.SkippedCandidates != 1 || len(plan.Tasks[0].WebProbeTargets) != 1 || plan.Tasks[0].WebProbeTargets[0].URL != "https://app.example.test/feedback" {
+		t.Fatalf("business-action path was not filtered: %#v", plan)
+	}
+}
+
+func TestBuildWebPostMarkerPlanRequiresExactApprovedRoute(t *testing.T) {
+	discovery := webValidationDiscoveryTask(t)
+	discovery.AuthorizedScope.Policy.AllowPost = true
+	discovery.AuthorizedScope.Policy.AllowedMethods = []string{"GET", "POST"}
+	result := TaskResult{
+		TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port,
+		Status: report.ExecutionCompleted,
+		Assets: []report.Asset{
+			{ID: "contact", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/contact", "fields": []map[string]any{{"name": "message", "type": "text"}}}},
+			{ID: "feedback", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "comment", "type": "textarea"}}}},
+		},
+	}
+
+	plan := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, []string{"/feedback/"})
+	if len(plan.Tasks) != 1 || plan.Tasks[0].WebProbeTargets[0].URL != "https://app.example.test/feedback" {
+		t.Fatalf("route approval was not exact and canonicalized: %#v", plan)
+	}
+	blocked := BuildWebPostMarkerPlan(discovery, []TaskResult{result}, true, nil)
+	if len(blocked.Tasks) != 0 {
+		t.Fatalf("broad POST consent scheduled an unreviewed route: %#v", blocked.Tasks)
+	}
+	if _, err := NormalizePOSTRouteApprovals([]string{"https://app.example.test/feedback"}); err == nil {
+		t.Fatal("route approval accepted a full URL instead of an exact path")
+	}
+}
+
 func webValidationDiscoveryTask(t *testing.T) Task {
 	t.Helper()
 	parsed, err := target.Parse("https://app.example.test")

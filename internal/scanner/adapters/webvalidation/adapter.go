@@ -6,6 +6,7 @@ package webvalidation
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,11 +15,13 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -60,11 +63,13 @@ type Adapter struct {
 }
 
 type safeResponse struct {
-	status      int
-	mediaType   string
-	body        []byte
-	fingerprint string
-	location    string
+	status              int
+	mediaType           string
+	body                []byte
+	fingerprint         string
+	location            string
+	requestAttempted    bool
+	attemptCheckpointed bool
 }
 
 type probeState struct {
@@ -397,12 +402,62 @@ func (adapter Adapter) postMarker(ctx context.Context, task scanner.Task, candid
 		}
 		state.addresses = addresses
 	}
-	markerDigest := stableID("penta-marker", task.ID, endpoint.Path, candidate.Parameter)
-	markerID := strings.TrimPrefix(markerDigest, "web-validation-")[:16]
+	markerID, err := randomPOSTMarkerID()
+	if err != nil {
+		addSkipped(result, task, candidate, "a unique POST marker ID could not be generated")
+		return report.ExecutionFailedStart, "unique POST marker ID could not be generated; no request was sent"
+	}
 	marker := "Hello from PENTAGRA " + markerID
 	form := url.Values{candidate.Parameter: []string{marker}}
-	response, err := adapter.doRequest(ctx, task, endpoint, port, http.MethodPost, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", state)
+	attempt := requestgate.POSTMarkerAttempt{TaskID: task.ID, Method: http.MethodPost, URL: endpoint.String(), Parameter: candidate.Parameter, MarkerID: markerID}
+	response, err := adapter.doRequest(ctx, task, endpoint, port, http.MethodPost, strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", state, attempt)
 	if err != nil {
+		if response.requestAttempted {
+			content := map[string]any{
+				"method": http.MethodPost, "path": safePath(endpoint.Path), "parameter": candidate.Parameter,
+				"path_fingerprint": routePathFingerprint(endpoint.Path), "marker_id": markerID,
+				"response_status": "unavailable", "persistence": "submission_outcome_unknown",
+				"verification_path": "", "cleanup": "not_attempted_no_safe_cleanup_operation", "marker_may_remain": true,
+				"request_attempted": "in_flight", "response_body_saved": false, "executable_payload_sent": false,
+			}
+			evidenceID := appendEvidence(result, report.Evidence{
+				ID:   stableID("web-post-marker-evidence", task.ID, endpoint.Path, candidate.Parameter),
+				Kind: "web_post_marker_attempt", SourceTool: "PENTAGRA built-in plain POST marker",
+				SubjectID: addRouteAsset(result, task, endpoint, port, http.MethodPost), CollectedAt: time.Now().UTC(), Content: encodeEvidence(content),
+			})
+			result.Checks = append(result.Checks, report.CheckResult{
+				ID:   stableID("web-post-marker-check", task.ID, endpoint.Path, candidate.Parameter),
+				Name: "Plain POST marker attempt; outcome unknown", ModuleID: moduleID, Required: true,
+				Status: report.CheckFailed, ErrorCode: string(report.ErrorExecutionFailed),
+				ErrorMessage: "The POST may have reached the application before the response failed; the marker will not be replayed automatically.",
+				EvidenceIDs:  []string{evidenceID},
+			})
+			return report.ExecutionPartial, "authorized POST marker outcome is unknown; a marker may remain and this candidate will not be replayed automatically"
+		}
+		if response.attemptCheckpointed {
+			content := map[string]any{
+				"method": http.MethodPost, "path": safePath(endpoint.Path), "parameter": candidate.Parameter,
+				"path_fingerprint": routePathFingerprint(endpoint.Path), "marker_id": markerID,
+				"response_status": "unavailable", "persistence": "not_sent",
+				"verification_path": "", "cleanup": "not_needed_request_not_written", "marker_may_remain": false,
+				"request_attempted": false, "response_body_saved": false, "executable_payload_sent": false,
+			}
+			evidenceID := appendEvidence(result, report.Evidence{
+				ID:   stableID("web-post-marker-evidence", task.ID, endpoint.Path, candidate.Parameter),
+				Kind: "web_post_marker_attempt", SourceTool: "PENTAGRA built-in plain POST marker",
+				SubjectID: addRouteAsset(result, task, endpoint, port, http.MethodPost), CollectedAt: time.Now().UTC(), Content: encodeEvidence(content),
+			})
+			result.Checks = append(result.Checks, report.CheckResult{
+				ID:   stableID("web-post-marker-check", task.ID, endpoint.Path, candidate.Parameter),
+				Name: "Plain POST marker not sent", ModuleID: moduleID, Required: true,
+				Status: report.CheckFailed, ErrorCode: string(report.ErrorExecutionFailed),
+				ErrorMessage: "The connection failed before request headers were written; no marker was submitted.", EvidenceIDs: []string{evidenceID},
+			})
+			return report.ExecutionPartial, "authorized POST marker was durably checkpointed but failed before request headers were written; no marker was submitted"
+		}
+		if strings.Contains(err.Error(), "durable POST marker attempt checkpoint failed") {
+			return report.ExecutionPartial, "durable POST marker attempt checkpoint failed; the request was not sent"
+		}
 		return report.ExecutionPartial, "authorized POST marker request did not complete"
 	}
 	persistence := "persistence_unverified"
@@ -425,8 +480,10 @@ func (adapter Adapter) postMarker(ctx context.Context, task scanner.Task, candid
 	}
 	content := map[string]any{
 		"method": http.MethodPost, "path": safePath(endpoint.Path), "parameter": candidate.Parameter,
-		"marker_id": markerID, "response_status": response.status,
-		"persistence": persistence, "verification_path": verificationPath, "cleanup": "not_available",
+		"path_fingerprint": routePathFingerprint(endpoint.Path),
+		"marker_id":        markerID, "response_status": response.status,
+		"persistence": persistence, "verification_path": verificationPath,
+		"cleanup": "not_attempted_no_safe_cleanup_operation", "marker_may_remain": true,
 		"response_body_saved": false, "executable_payload_sent": false,
 	}
 	evidenceID := appendEvidence(result, report.Evidence{
@@ -443,6 +500,14 @@ func (adapter Adapter) postMarker(ctx context.Context, task scanner.Task, candid
 	return "", ""
 }
 
+func randomPOSTMarkerID() (string, error) {
+	var entropy [16]byte
+	if _, err := rand.Read(entropy[:]); err != nil {
+		return "", errors.New("could not generate unique POST marker ID")
+	}
+	return "penta-" + hex.EncodeToString(entropy[:]), nil
+}
+
 func (adapter Adapter) getParameter(ctx context.Context, task scanner.Task, endpoint *url.URL, port int, parameter, value string, state *probeState) (safeResponse, error) {
 	requestURL := *endpoint
 	query := url.Values{}
@@ -451,7 +516,7 @@ func (adapter Adapter) getParameter(ctx context.Context, task scanner.Task, endp
 	return adapter.doRequest(ctx, task, &requestURL, port, http.MethodGet, nil, "", state)
 }
 
-func (adapter Adapter) doRequest(ctx context.Context, task scanner.Task, endpoint *url.URL, port int, method string, body io.Reader, contentType string, state *probeState) (safeResponse, error) {
+func (adapter Adapter) doRequest(ctx context.Context, task scanner.Task, endpoint *url.URL, port int, method string, body io.Reader, contentType string, state *probeState, markerAttempt ...requestgate.POSTMarkerAttempt) (safeResponse, error) {
 	if err := authorizeRequest(task, endpoint, port, method); err != nil {
 		return safeResponse{}, err
 	}
@@ -490,9 +555,18 @@ func (adapter Adapter) doRequest(ctx context.Context, task scanner.Task, endpoin
 	if contentType != "" {
 		request.Header.Set("Content-Type", contentType)
 	}
+	var headersWritten atomic.Bool
+	request = request.WithContext(httptrace.WithClientTrace(request.Context(), &httptrace.ClientTrace{WroteHeaders: func() { headersWritten.Store(true) }}))
+	attemptCheckpointed := false
+	if method == http.MethodPost && len(markerAttempt) > 0 {
+		if err := requestgate.RecordPOSTMarkerAttempt(ctx, markerAttempt[0]); err != nil {
+			return safeResponse{}, errors.New("durable POST marker attempt checkpoint failed; request was not sent")
+		}
+		attemptCheckpointed = true
+	}
 	response, err := client.Do(request)
 	if err != nil {
-		return safeResponse{}, errors.New("web validation request failed")
+		return safeResponse{requestAttempted: headersWritten.Load(), attemptCheckpointed: attemptCheckpointed}, errors.New("web validation request failed")
 	}
 	defer response.Body.Close()
 	mediaType, _, _ := mime.ParseMediaType(response.Header.Get("Content-Type"))
@@ -500,7 +574,7 @@ func (adapter Adapter) doRequest(ctx context.Context, task scanner.Task, endpoin
 		// A successful marker may have persisted even if its response body is
 		// oversized or untrusted. Record status/Location without retaining or
 		// reading that body so the attempt remains visible in the report.
-		return safeResponse{status: response.StatusCode, mediaType: mediaType, location: response.Header.Get("Location")}, nil
+		return safeResponse{status: response.StatusCode, mediaType: mediaType, location: response.Header.Get("Location"), requestAttempted: true}, nil
 	}
 	data, err := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
 	if err != nil {
@@ -878,6 +952,11 @@ func appendUnique(values []string, value string) []string {
 func stableID(parts ...string) string {
 	digest := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return "web-validation-" + hex.EncodeToString(digest[:12])
+}
+
+func routePathFingerprint(path string) string {
+	digest := sha256.Sum256([]byte(path))
+	return hex.EncodeToString(digest[:8])
 }
 
 func appendOnce(items []string, value string) []string {

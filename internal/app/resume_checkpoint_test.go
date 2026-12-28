@@ -116,6 +116,27 @@ func TestCheckpointConfigurationIgnoresPerRunPOSTConsentChange(t *testing.T) {
 	}
 }
 
+func TestCheckpointConfigurationIgnoresNewlyAuthorizedAdaptiveTasks(t *testing.T) {
+	base := scanner.Plan{
+		ProfileID: "blackbox-full", ScopeReference: "sha256:scope",
+		Tasks: []scanner.Task{{ID: "http-task", ModuleID: "http-analysis", ModuleVersion: "1.0.0"}},
+	}
+	withPostReview := base
+	withPostReview.Tasks = append(append([]scanner.Task(nil), base.Tasks...),
+		scanner.Task{ID: "route-task", ModuleID: "web-route-discovery", ModuleVersion: "1.0.0"},
+		scanner.Task{ID: "post-marker-task", ModuleID: "web-parameter-validation", ModuleVersion: "1.0.0", WebProbeTargets: []scanner.WebProbeTarget{{URL: "https://app.example.test/feedback", Method: "POST", Parameter: "message", CheckXSS: true, MarkerAllowed: true}}},
+	)
+	if scanConfigurationDigest(base) != scanConfigurationDigest(withPostReview) {
+		t.Fatal("adding validated adaptive work invalidated completed static task checkpoints")
+	}
+	changedStatic := withPostReview
+	changedStatic.Tasks = append([]scanner.Task(nil), withPostReview.Tasks...)
+	changedStatic.Tasks[0].Rate++
+	if scanConfigurationDigest(base) == scanConfigurationDigest(changedStatic) {
+		t.Fatal("changing a static task configuration did not invalidate its checkpoints")
+	}
+}
+
 func TestCheckpointSchemaCompatibilityRequiresCurrentSchemaEvidence(t *testing.T) {
 	current := report.Report{ToolVersions: map[string]string{"report_schema": report.ReportSchemaVersion}}
 	previous := report.Report{ToolVersions: map[string]string{"report_schema": "1"}}
@@ -261,6 +282,64 @@ func TestRestoreAdaptiveWebTasksRebuildsAuthenticatedActorTasksAndReauthorizesTh
 	}
 	if !foundAuth {
 		t.Fatalf("authenticated actor task was not rebuilt: %#v", restored)
+	}
+}
+
+func TestRestoreAdaptiveWebTasksRebuildsPOSTMarkerWithoutCarryingConsent(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "POST resume fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, AllowPost: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET", "POST"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "post-resume-http", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsed[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+	savedAuthorizationPlan := scanner.Plan{ProfileID: "blackbox-full", PostConsentGranted: false, Tasks: []scanner.Task{httpTask}}
+	routeTasks := buildAdaptiveWebRouteTasks(savedAuthorizationPlan, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(routeTasks) != 1 {
+		t.Fatalf("route tasks = %#v; want one", routeTasks)
+	}
+	routeResult := scanner.TaskResult{TaskID: routeTasks[0].ID, ModuleID: routeTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "feedback", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "text"}}}}}}
+	previousConsentPlan := scanner.Plan{ProfileID: "blackbox-full", PostConsentGranted: true, PostRouteApprovals: []string{"/feedback"}, Tasks: routeTasks}
+	postTasks, warnings := buildAdaptiveWebValidationTasks(previousConsentPlan, map[string]scanner.TaskResult{routeTasks[0].ID: routeResult})
+	if len(postTasks) != 1 || len(warnings) != 2 || !strings.Contains(strings.Join(warnings, " "), "no eligible safe GET parameters") || !strings.Contains(strings.Join(warnings, " "), "may remain as a test record") || postTasks[0].WebProbeTargets[0].Method != "POST" {
+		t.Fatalf("saved POST plan tasks=%#v warnings=%#v; want one prior authorized marker task and explicit GET coverage note", postTasks, warnings)
+	}
+	storedPlan := savedAuthorizationPlan
+	storedPlan.PostConsentGranted = true
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, postTasks...)
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "web-parameter-validation": "0.1.0"}
+	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	restored, restoredWarnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}, savedScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	if len(restored) != 2 || len(restoredWarnings) != 2 || !strings.Contains(strings.Join(restoredWarnings, " "), "no eligible safe GET parameters") || !strings.Contains(strings.Join(restoredWarnings, " "), "fresh --allow-post") {
+		t.Fatalf("restored tasks=%#v warnings=%#v; want route and saved marker tasks plus explicit GET coverage note", restored, restoredWarnings)
+	}
+	var foundMarker bool
+	for _, task := range restored {
+		for _, candidate := range task.WebProbeTargets {
+			if candidate.Method == "POST" {
+				foundMarker = true
+				if task.PostConsent || task.InitialStatus != report.ExecutionDeniedScope || !candidate.MarkerAllowed {
+					t.Fatalf("resume carried saved POST consent into the current run: %#v candidate=%#v", task, candidate)
+				}
+			}
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("saved POST marker task was not rebuilt: %#v", restored)
 	}
 }
 

@@ -19,6 +19,7 @@ const (
 	webRouteDiscoveryModuleID       = "web-route-discovery"
 	webParameterValidationModuleID  = "web-parameter-validation"
 	maxWebValidationTargets         = 32
+	maxWebPostMarkerTargets         = 16
 	maxWebValidationPathBytes       = 512
 	maxWebValidationParameterBytes  = 128
 	maxWebValidationPlanReasonRunes = 180
@@ -192,6 +193,184 @@ func BuildWebParameterValidationPlan(discoveryTask Task, discoveryResults []Task
 	return plan
 }
 
+// BuildWebPostMarkerPlan selects at most one plain text field from each safe,
+// explicitly scoped POST form. The consent value is transient on Task and is
+// checked again by the adapter immediately before the POST request.
+func BuildWebPostMarkerPlan(discoveryTask Task, discoveryResults []TaskResult, postConsent bool, approvedRoutes []string) WebParameterValidationPlan {
+	plan := WebParameterValidationPlan{Status: report.ExecutionSkippedConfiguration}
+	if discoveryTask.ModuleID != webRouteDiscoveryModuleID || discoveryTask.Action != scope.ActionActive ||
+		!strings.EqualFold(strings.TrimSpace(discoveryTask.Method), "GET") || discoveryTask.Category != "http" || !discoveryTask.Target.Networkable() {
+		plan.Status = report.ExecutionFailedStart
+		plan.Reason = "source task is not an active scoped web route discovery task"
+		return plan
+	}
+	port := discoveryTask.Port
+	if port <= 0 {
+		port = discoveryTask.Target.EffectivePort()
+	}
+	if port < 1 || port > 65535 || discoveryTask.Rate < 1 || discoveryTask.Concurrency < 1 || discoveryTask.Timeout <= 0 {
+		plan.Status = report.ExecutionFailedStart
+		plan.Reason = "source task is missing bounded HTTP execution controls"
+		return plan
+	}
+	scheme := strings.ToLower(strings.TrimSpace(discoveryTask.Target.Scheme))
+	if scheme == "" {
+		if port == 443 || port == 8443 {
+			scheme = "https"
+		} else {
+			scheme = "http"
+		}
+	}
+	if scheme != "http" && scheme != "https" {
+		plan.Status = report.ExecutionFailedStart
+		plan.Reason = "source task has no supported HTTP origin"
+		return plan
+	}
+	if !postConsent {
+		plan.Reason = "current-run POST confirmation is required for marker planning"
+		return plan
+	}
+	approvedRoutes, err := NormalizePOSTRouteApprovals(approvedRoutes)
+	if err != nil {
+		plan.Status = report.ExecutionFailedStart
+		plan.Reason = "exact POST route approvals are invalid"
+		return plan
+	}
+	if len(approvedRoutes) == 0 {
+		plan.Reason = "an exact POST route approval is required for marker planning"
+		return plan
+	}
+	approvedRouteSet := make(map[string]struct{}, len(approvedRoutes))
+	for _, approvedRoute := range approvedRoutes {
+		approvedRouteSet[approvedRoute] = struct{}{}
+	}
+	if err := discoveryTask.AuthorizedScope.Authorize(scope.Request{
+		Host: discoveryTask.Target.Host, Port: port, Action: scope.ActionActive, Category: "http", Method: "GET",
+		Rate: discoveryTask.Rate, Concurrency: discoveryTask.Concurrency,
+		HostsRequested: max(1, discoveryTask.HostsRequested), At: time.Now(),
+	}); err != nil {
+		plan.Status = report.ExecutionDeniedScope
+		plan.Reason = "source origin is not authorized for GET route discovery"
+		return plan
+	}
+	// This evaluates only the configured scope grant. It is not run-time
+	// consent; Task.PostConsent carries the current flag to the adapter.
+	postScopeAllowed := discoveryTask.AuthorizedScope.Authorize(scope.Request{
+		Host: discoveryTask.Target.Host, Port: port, Action: scope.ActionActive, Category: "http", Method: "POST", ConfirmPost: true,
+		Rate: discoveryTask.Rate, Concurrency: discoveryTask.Concurrency,
+		HostsRequested: max(1, discoveryTask.HostsRequested), At: time.Now(),
+	}) == nil
+
+	origin := scheme + "://" + discoveryTask.Target.Host
+	if (scheme == "http" && port != 80) || (scheme == "https" && port != 443) {
+		origin = scheme + "://" + net.JoinHostPort(discoveryTask.Target.Host, fmt.Sprint(port))
+	} else if strings.Contains(discoveryTask.Target.Host, ":") {
+		origin = scheme + "://[" + discoveryTask.Target.Host + "]"
+	}
+	candidates := make(map[string]webParameterCandidate)
+	for _, discoveryResult := range discoveryResults {
+		if discoveryResult.ModuleID != webRouteDiscoveryModuleID {
+			continue
+		}
+		if discoveryResult.Status != report.ExecutionCompleted && discoveryResult.Status != report.ExecutionPartial {
+			plan.SkippedCandidates++
+			continue
+		}
+		resultPort := discoveryResult.Port
+		if resultPort <= 0 {
+			resultPort = port
+		}
+		if discoveryResult.TaskID != discoveryTask.ID || !strings.EqualFold(strings.TrimSpace(discoveryResult.Target), discoveryTask.Target.Host) || resultPort != port {
+			plan.SkippedCandidates++
+			continue
+		}
+		for _, asset := range discoveryResult.Assets {
+			if asset.Type != "web_form" {
+				continue
+			}
+			method, _ := asset.Metadata["method"].(string)
+			if !strings.EqualFold(strings.TrimSpace(method), "POST") {
+				continue
+			}
+			path, _ := asset.Metadata["path"].(string)
+			safePath, ok := safeWebValidationPath(path)
+			field := eligiblePOSTMarkerField(asset.Metadata["fields"])
+			if !ok || field == "" || !postScopeAllowed {
+				plan.SkippedCandidates++
+				continue
+			}
+			if _, approved := approvedRouteSet[safePath]; !approved {
+				plan.SkippedCandidates++
+				continue
+			}
+			candidateURL := origin + safePath
+			candidates[candidateURL+"\x00"+field] = webParameterCandidate{url: candidateURL, parameter: field}
+		}
+	}
+	keys := make([]string, 0, len(candidates))
+	for key := range candidates {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		if plan.SkippedCandidates > 0 {
+			plan.Reason = "discovered POST forms were skipped by field-safety, path-safety, result-identity, or scope policy"
+		}
+		return plan
+	}
+	if len(keys) > maxWebPostMarkerTargets {
+		plan.Truncated = true
+		plan.SkippedCandidates += len(keys) - maxWebPostMarkerTargets
+		keys = keys[:maxWebPostMarkerTargets]
+		plan.Status = report.ExecutionPartial
+		plan.Reason = boundedWebValidationReason("POST marker candidate limit reached; remaining forms were not scheduled")
+	} else if plan.SkippedCandidates > 0 {
+		plan.Status = report.ExecutionPartial
+		plan.Reason = "some discovered POST forms were skipped by field-safety, path-safety, result-identity, or scope policy"
+	} else {
+		plan.Status = report.ExecutionCompleted
+	}
+	plan.Tasks = make([]Task, 0, len(keys))
+	for _, key := range keys {
+		candidate := candidates[key]
+		plan.Tasks = append(plan.Tasks, Task{
+			ID:       stableWebValidationTaskID("post-marker", discoveryTask.ID, discoveryTask.Target.Host, fmt.Sprint(port), scheme, candidate.url, candidate.parameter),
+			ModuleID: webParameterValidationModuleID, ProfileID: discoveryTask.ProfileID,
+			Target: discoveryTask.Target, Port: port, Action: scope.ActionActive, Method: "GET", Category: "http",
+			PostConsent: postConsent, Rate: discoveryTask.Rate, Concurrency: discoveryTask.Concurrency,
+			HostsRequested: max(1, discoveryTask.HostsRequested), MaxDiscoveredHosts: discoveryTask.MaxDiscoveredHosts,
+			MaxResolvedAddresses: discoveryTask.MaxResolvedAddresses, Preset: discoveryTask.Preset, Timeout: discoveryTask.Timeout,
+			AuthorizedScope: discoveryTask.AuthorizedScope,
+			WebProbeTargets: []WebProbeTarget{{URL: candidate.url, Method: "POST", Parameter: candidate.parameter, CheckXSS: true, MarkerAllowed: true}},
+		})
+	}
+	return plan
+}
+
+// NormalizePOSTRouteApprovals accepts exact in-origin URL paths only. It
+// rejects query strings, wildcards, encoded separators, action-like paths,
+// and other values that cannot safely identify one discovered form route.
+func NormalizePOSTRouteApprovals(paths []string) ([]string, error) {
+	approved := make(map[string]struct{}, len(paths))
+	for _, raw := range paths {
+		path := strings.TrimSpace(raw)
+		if path == "" {
+			return nil, fmt.Errorf("POST route approval must be a non-empty path")
+		}
+		normalized, ok := safeWebValidationPath(path)
+		if !ok {
+			return nil, fmt.Errorf("POST route approval is not a safe exact path")
+		}
+		approved[normalized] = struct{}{}
+	}
+	result := make([]string, 0, len(approved))
+	for path := range approved {
+		result = append(result, path)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
 func routeQueryParameters(asset report.Asset) []string {
 	if asset.Type == "api_operation" {
 		parameters := metadataStrings(asset.Metadata["parameters"])
@@ -224,6 +403,32 @@ func eligibleGETFormFields(raw any) []string {
 		}
 	}
 	return result
+}
+
+func eligiblePOSTMarkerField(raw any) string {
+	encoded, err := json.Marshal(raw)
+	if err != nil || len(encoded) > 1<<20 {
+		return ""
+	}
+	var fields []webFormFieldMetadata
+	if err := json.Unmarshal(encoded, &fields); err != nil {
+		return ""
+	}
+	eligible := make([]string, 0, len(fields))
+	for _, field := range fields {
+		switch strings.ToLower(strings.TrimSpace(field.Type)) {
+		case "text", "search", "textarea":
+			name := strings.TrimSpace(field.Name)
+			if validWebValidationParameter(name) && !sensitiveWebValidationParameter(name) {
+				eligible = append(eligible, name)
+			}
+		}
+	}
+	sort.Strings(eligible)
+	if len(eligible) == 0 {
+		return ""
+	}
+	return eligible[0]
 }
 
 func metadataStrings(raw any) []string {

@@ -110,12 +110,17 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
 	}
 	input.Warnings = []string{
-		"This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.",
 		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.",
 		"web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies.",
 		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.",
 		"Web parameter validation is partial because the candidate limit was reached.",
 		"Web parameter validation was denied by the authorized scope.",
+		"web POST marker validation skipped 2 discovered form candidate(s) by field-safety, path-safety, exact-route approval, scope, or candidate-limit policies.",
+		"Discovered POST forms were not tested. Review the saved route inventory, then resume with --allow-post and an exact --allow-post-route.",
+		"A plain POST marker may remain as a test record; its marker ID and outcome are recorded in evidence.",
+		"Discovered POST forms were not tested because no exact --allow-post-route path was selected.",
+		"No approved POST route matched an eligible discovered form; no POST request was sent.",
 	}
 	input.Evidence[0].SourceType = EvidenceSourceSelfReported
 	input.Evidence[0].Interpretation = "service claims missing header"
@@ -131,36 +136,46 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 	}}
 
 	const (
-		englishCoverage     = "Coverage is partial; absence of findings does not establish that no issues exist."
-		russianCoverage     = "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем."
-		englishConfidence   = "The claim is based on a statement made by the observed service and may be spoofed."
-		russianConfidence   = "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано."
-		englishModuleReason = "module was explicitly excluded"
-		russianModuleReason = "Модуль явно исключён."
-		englishCheckReason  = "execution prerequisite was unavailable"
-		russianCheckReason  = "Предварительное условие выполнения недоступно."
-		unknownTargetText   = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
-		englishAdaptiveGap  = "This profile currently runs scoped DNS/TLS/HTTP checks and adaptive GET route, SQLi-differential, and XSS-reflection checks. Active ZAP rules, authenticated BOLA/BFLA, POST, and non-web protocol-specific audits are not included and remain not tested."
-		russianAdaptiveGap  = "Профиль сейчас выполняет проверки DNS/TLS/HTTP в scope и адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA, POST и профильные проверки не-веб сервисов не включены и не тестировались."
-		englishNoHTTP       = "No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."
-		russianNoHTTP       = "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались."
-		englishSkipped      = "web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
-		russianSkipped      = "Веб-проверка параметров пропустила кандидатов: 3. Применены ограничения GET, безопасности путей, scope и лимита кандидатов."
-		englishNotScheduled = "Web parameter validation was not scheduled because no eligible safe GET parameters were found."
-		russianNotScheduled = "Проверка параметров не запускалась: безопасные параметры GET не обнаружены."
-		englishPartial      = "Web parameter validation is partial because the candidate limit was reached."
-		russianPartial      = "Проверка параметров выполнена частично: достигнут лимит кандидатов."
-		englishDenied       = "Web parameter validation was denied by the authorized scope."
-		russianDenied       = "Проверка параметров запрещена текущей областью разрешения."
+		englishCoverage       = "Coverage is partial; absence of findings does not establish that no issues exist."
+		russianCoverage       = "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем."
+		englishConfidence     = "The claim is based on a statement made by the observed service and may be spoofed."
+		russianConfidence     = "Утверждение основано на заявлении наблюдаемого сервиса, которое может быть подделано."
+		englishModuleReason   = "module was explicitly excluded"
+		russianModuleReason   = "Модуль явно исключён."
+		englishCheckReason    = "execution prerequisite was unavailable"
+		russianCheckReason    = "Предварительное условие выполнения недоступно."
+		unknownTargetText     = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
+		englishAdaptiveGap    = "This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested."
+		russianAdaptiveGap    = "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями инертный маркер используется после read-only обнаружения и проверки маршрута, если POST разрешён в scope и при возобновлении переданы --allow-post и точный обнаруженный путь через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались."
+		englishNoHTTP         = "No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."
+		russianNoHTTP         = "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались."
+		englishSkipped        = "web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."
+		russianSkipped        = "Веб-проверка параметров пропустила кандидатов: 3. Применены ограничения GET, безопасности путей, scope и лимита кандидатов."
+		englishNotScheduled   = "Web parameter validation was not scheduled because no eligible safe GET parameters were found."
+		russianNotScheduled   = "Проверка параметров не запускалась: безопасные параметры GET не обнаружены."
+		englishPartial        = "Web parameter validation is partial because the candidate limit was reached."
+		russianPartial        = "Проверка параметров выполнена частично: достигнут лимит кандидатов."
+		englishDenied         = "Web parameter validation was denied by the authorized scope."
+		russianDenied         = "Проверка параметров запрещена текущей областью разрешения."
+		englishPostSkipped    = "web POST marker validation skipped 2 discovered form candidate(s) by field-safety, path-safety, exact-route approval, scope, or candidate-limit policies."
+		russianPostSkipped    = "Веб-проверка POST-маркеров пропустила кандидатов: 2. Применены ограничения полей, безопасности путей, точного подтверждения маршрута, scope и лимита кандидатов."
+		englishPostConsent    = "Discovered POST forms were not tested. Review the saved route inventory, then resume with --allow-post and an exact --allow-post-route."
+		russianPostConsent    = "POST-формы не проверялись. Просмотрите сохранённый список маршрутов и возобновите аудит с --allow-post и точным путём через --allow-post-route."
+		englishPostMayRemain  = "A plain POST marker may remain as a test record; its marker ID and outcome are recorded in evidence."
+		russianPostMayRemain  = "Обычный POST-маркер может остаться тестовой записью; его ID и результат сохранены в свидетельствах."
+		englishRouteSelection = "Discovered POST forms were not tested because no exact --allow-post-route path was selected."
+		russianRouteSelection = "Обнаруженные POST-формы не проверялись: точный путь не был подтверждён через --allow-post-route."
+		englishRouteMiss      = "No approved POST route matched an eligible discovered form; no POST request was sent."
+		russianRouteMiss      = "Подтверждённый POST-маршрут не совпал с подходящей обнаруженной формой; POST-запрос не отправлялся."
 	)
 
 	for _, test := range []struct {
 		language ReportLanguage
 		want     []string
 	}{
-		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, englishAdaptiveGap, englishNoHTTP, englishSkipped, englishNotScheduled, englishPartial, englishDenied, unknownTargetText}},
-		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, russianAdaptiveGap, russianNoHTTP, russianSkipped, russianNotScheduled, russianPartial, russianDenied, unknownTargetText}},
-		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, englishAdaptiveGap, russianAdaptiveGap, englishNoHTTP, russianNoHTTP, englishSkipped, russianSkipped, englishNotScheduled, russianNotScheduled, englishPartial, russianPartial, englishDenied, russianDenied, unknownTargetText}},
+		{language: ReportLanguageEnglish, want: []string{englishCoverage, englishConfidence, englishModuleReason, englishCheckReason, englishAdaptiveGap, englishNoHTTP, englishSkipped, englishNotScheduled, englishPartial, englishDenied, englishPostSkipped, englishPostConsent, englishPostMayRemain, englishRouteSelection, englishRouteMiss, unknownTargetText}},
+		{language: ReportLanguageRussian, want: []string{russianCoverage, russianConfidence, russianModuleReason, russianCheckReason, russianAdaptiveGap, russianNoHTTP, russianSkipped, russianNotScheduled, russianPartial, russianDenied, russianPostSkipped, russianPostConsent, russianPostMayRemain, russianRouteSelection, russianRouteMiss, unknownTargetText}},
+		{language: ReportLanguageAll, want: []string{englishCoverage, russianCoverage, englishConfidence, russianConfidence, englishModuleReason, russianModuleReason, englishCheckReason, russianCheckReason, englishAdaptiveGap, russianAdaptiveGap, englishNoHTTP, russianNoHTTP, englishSkipped, russianSkipped, englishNotScheduled, russianNotScheduled, englishPartial, russianPartial, englishDenied, russianDenied, englishPostSkipped, russianPostSkipped, englishPostConsent, russianPostConsent, englishPostMayRemain, russianPostMayRemain, englishRouteSelection, russianRouteSelection, englishRouteMiss, russianRouteMiss, unknownTargetText}},
 	} {
 		var output bytes.Buffer
 		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: test.language}); err != nil {

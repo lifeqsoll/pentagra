@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"penta/internal/authprofile"
 	"penta/internal/modules"
 	"penta/internal/report"
+	"penta/internal/requestgate"
 	"penta/internal/scanner"
 	dnsauditadapter "penta/internal/scanner/adapters/dnsaudit"
 	localadapter "penta/internal/scanner/adapters/local"
@@ -277,6 +279,7 @@ func TestLocalFinalizationContextIsBoundedAfterCancellation(t *testing.T) {
 }
 
 type scanPersistenceProbe struct {
+	mu            sync.Mutex
 	reportErr     error
 	statusErr     error
 	reportCalls   int
@@ -285,17 +288,23 @@ type scanPersistenceProbe struct {
 	statusSummary []byte
 	planUpdates   int
 	lastPlanJSON  []byte
+	attemptWrites []storage.TaskRecord
 }
 
 func (probe *scanPersistenceProbe) UpsertTask(context.Context, string, storage.TaskRecord) error {
 	return nil
 }
 
-func (probe *scanPersistenceProbe) UpsertTaskForAttempt(context.Context, string, int, storage.TaskRecord, storage.TaskRecord) error {
+func (probe *scanPersistenceProbe) UpsertTaskForAttempt(_ context.Context, _ string, _ int, _ storage.TaskRecord, attempt storage.TaskRecord) error {
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	probe.attemptWrites = append(probe.attemptWrites, attempt)
 	return nil
 }
 
 func (probe *scanPersistenceProbe) PersistScanReport(ctx context.Context, _, _ string, _ report.Report) error {
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
 	probe.reportCalls++
 	_, hasDeadline := ctx.Deadline()
 	probe.writeContext = probe.writeContext || hasDeadline && ctx.Err() == nil
@@ -303,12 +312,16 @@ func (probe *scanPersistenceProbe) PersistScanReport(ctx context.Context, _, _ s
 }
 
 func (probe *scanPersistenceProbe) UpdateScanPlan(_ context.Context, _ string, plan []byte) error {
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
 	probe.planUpdates++
 	probe.lastPlanJSON = append([]byte(nil), plan...)
 	return nil
 }
 
 func (probe *scanPersistenceProbe) UpdateScanStatus(ctx context.Context, _, _ string, _ time.Time, summary []byte) error {
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
 	probe.statusCalls++
 	probe.statusSummary = append([]byte(nil), summary...)
 	_, hasDeadline := ctx.Deadline()
@@ -754,6 +767,136 @@ func TestBuildAdaptiveWebValidationTasksReportsScopeDenialReason(t *testing.T) {
 	}
 }
 
+func TestBuildAdaptiveWebValidationTasksSchedulesPOSTMarkersOnlyWithScopeAndRunConsent(t *testing.T) {
+	parsedTargets, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	discovery := scanner.Task{ID: "route-discovery-post", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: scope.Scope{
+		Engagement: scope.Engagement{Name: "local fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy:     scope.Policy{ActiveScanning: true, AllowPost: true, MaxRate: 2, MaxConcurrency: 1, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "POST"}, AllowedCategories: []string{"http"}},
+	}}
+	result := scanner.TaskResult{TaskID: discovery.ID, ModuleID: discovery.ModuleID, Target: discovery.Target.Host, Port: discovery.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{
+		{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q"}}},
+		{ID: "feedback", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "textarea"}}}},
+	}}
+	results := map[string]scanner.TaskResult{discovery.ID: result}
+
+	withoutConsent, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "blackbox-full", Tasks: []scanner.Task{discovery}}, results)
+	if len(withoutConsent) != 1 || withoutConsent[0].WebProbeTargets[0].Method != "GET" || len(warnings) != 1 || !strings.Contains(warnings[0], "--allow-post") {
+		t.Fatalf("without POST consent tasks=%#v warnings=%#v; want GET only and explicit POST coverage note", withoutConsent, warnings)
+	}
+
+	withConsent, warnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "blackbox-full", PostConsentGranted: true, PostRouteApprovals: []string{"/feedback"}, Tasks: []scanner.Task{discovery}}, results)
+	if len(withConsent) != 2 || len(warnings) != 1 || !strings.Contains(warnings[0], "may remain") {
+		t.Fatalf("with POST consent tasks=%#v warnings=%#v; want GET validation, a POST marker task, and a remaining-marker note", withConsent, warnings)
+	}
+	var foundPOST bool
+	for _, task := range withConsent {
+		for _, candidate := range task.WebProbeTargets {
+			if candidate.Method == "POST" {
+				foundPOST = true
+				if task.Method != "GET" || !task.PostConsent || !candidate.MarkerAllowed || candidate.Parameter != "message" || candidate.URL != "https://app.example.test/feedback" {
+					t.Fatalf("POST marker task lost a required run/scope contract: %#v candidate=%#v", task, candidate)
+				}
+			}
+		}
+	}
+	if !foundPOST {
+		t.Fatalf("explicitly authorized POST marker target missing: %#v", withConsent)
+	}
+
+	deniedDiscovery := discovery
+	deniedDiscovery.AuthorizedScope.Policy.AllowPost = false
+	denied, deniedWarnings := buildAdaptiveWebValidationTasks(scanner.Plan{ProfileID: "blackbox-full", PostConsentGranted: true, PostRouteApprovals: []string{"/feedback"}, Tasks: []scanner.Task{deniedDiscovery}}, results)
+	if len(denied) != 1 || len(deniedWarnings) == 0 || !strings.Contains(strings.Join(deniedWarnings, " "), "scope") {
+		t.Fatalf("scope-denied POST marker tasks=%#v warnings=%#v; want GET only and an explicit scope note", denied, deniedWarnings)
+	}
+}
+
+func TestValidatePOSTRouteApprovalsForInvocation(t *testing.T) {
+	tests := []struct {
+		name       string
+		profile    string
+		consent    bool
+		routes     []string
+		wantRoutes []string
+		wantError  string
+	}{
+		{name: "exact reviewed paths", profile: "blackbox-full", consent: true, routes: []string{"/reviews/", "/feedback", "/feedback"}, wantRoutes: []string{"/feedback", "/reviews"}},
+		{name: "flag requires exact route", profile: "blackbox-full", consent: true, wantError: "exact --allow-post-route"},
+		{name: "route requires POST flag", profile: "blackbox-full", routes: []string{"/feedback"}, wantError: "requires --allow-post"},
+		{name: "only full profile supports route review", profile: "web-application", consent: true, routes: []string{"/feedback"}, wantError: "only by the blackbox-full"},
+		{name: "unsafe path rejected", profile: "blackbox-full", consent: true, routes: []string{"https://app.example.test/feedback"}, wantError: "safe exact path"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := validatePOSTRouteApprovalsForInvocation(test.profile, test.consent, test.routes)
+			if test.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), test.wantError) {
+					t.Fatalf("validation error = %v; want containing %q", err, test.wantError)
+				}
+				return
+			}
+			if err != nil || !reflect.DeepEqual(got, test.wantRoutes) {
+				t.Fatalf("validated routes=%#v err=%v; want %#v", got, err, test.wantRoutes)
+			}
+		})
+	}
+}
+
+func TestScheduleAndPersistStageWritesPOSTIntentBeforeAdapterContinues(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	scoped := scope.Scope{
+		Engagement: scope.Engagement{Name: "local durable POST fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AllowPost: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "POST"}, AllowedCategories: []string{"http"}},
+	}
+	task := scanner.Task{ID: "post-intent-task", ModuleID: "web-parameter-validation", ProfileID: "blackbox-full", Target: parsed[0], Port: 443,
+		Action: scope.ActionActive, Method: "GET", PostConsent: true, Category: "http", Rate: 1, Concurrency: 1, HostsRequested: 1,
+		Timeout: time.Minute, AuthorizedScope: scoped,
+		WebProbeTargets: []scanner.WebProbeTarget{{URL: "https://app.example.test/comments", Method: "POST", Parameter: "message", CheckXSS: true, MarkerAllowed: true}},
+	}
+	store := &scanPersistenceProbe{}
+	budget := newScanFinalizationBudget(context.Background())
+	defer budget.Close()
+	postCalls := 0
+	adapter := scannerAdapterFunc(func(ctx context.Context, got scanner.Task) scanner.ModuleResult {
+		postCalls++
+		attempt := requestgate.POSTMarkerAttempt{TaskID: got.ID, Method: "POST", URL: got.WebProbeTargets[0].URL, Parameter: got.WebProbeTargets[0].Parameter, MarkerID: "marker-fixture-01"}
+		if err := requestgate.RecordPOSTMarkerAttempt(ctx, attempt); err != nil {
+			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "durable intent callback failed"}
+		}
+		store.mu.Lock()
+		if len(store.attemptWrites) == 0 {
+			store.mu.Unlock()
+			t.Errorf("adapter continued after POST intent callback without a durable task write")
+			return scanner.ModuleResult{Status: report.ExecutionFailedStart}
+		}
+		intent := store.attemptWrites[0]
+		store.mu.Unlock()
+		var persisted scanner.TaskResult
+		if err := json.Unmarshal(intent.ResultJSON, &persisted); err != nil {
+			return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "durable intent checkpoint was invalid"}
+		}
+		if intent.Status != string(report.ExecutionPartial) || len(persisted.Evidence) != 1 || persisted.Evidence[0].Kind != "web_post_marker_attempt" || !strings.Contains(persisted.Evidence[0].Content, "submission_outcome_unknown") {
+			t.Errorf("durable pre-send checkpoint omitted ambiguity metadata: %#v %#v", intent, persisted)
+		}
+		return scanner.ModuleResult{Status: report.ExecutionCompleted}
+	})
+	plan := scanner.Plan{ProfileID: "blackbox-full", MaxRate: 1, MaxConcurrency: 1, Tasks: []scanner.Task{task}}
+	_, err = scheduleAndPersistStage(context.Background(), budget, store, "scan-post-intent", "eng-post-intent", 1, plan, plan,
+		map[string]scanner.Adapter{"web-parameter-validation": adapter}, scanner.SchedulerLimits{Rate: 1, Concurrency: 1}, map[string]scanner.TaskResult{}, "test")
+	if err != nil || postCalls != 1 || len(store.attemptWrites) != 2 {
+		t.Fatalf("scheduleAndPersistStage() err=%v adapter calls=%d durable task writes=%d", err, postCalls, len(store.attemptWrites))
+	}
+}
+
 func TestAdaptiveWebStagesPersistBeforeRunningAndPassRouteParameters(t *testing.T) {
 	parsedTargets, err := target.Parse("https://app.example.test")
 	if err != nil {
@@ -881,6 +1024,84 @@ func TestScanCommandRunsAdaptiveWebStagesAndPersistsExpandedPlan(t *testing.T) {
 		if result.Status != report.ExecutionCompleted {
 			t.Errorf("adaptive execution %s status=%s reason=%s", result.ModuleID, result.Status, result.Reason)
 		}
+	}
+}
+
+func TestScanCommandSchedulesPOSTMarkerOnlyWithCurrentConsent(t *testing.T) {
+	for _, consent := range []bool{false, true} {
+		name := "without-consent"
+		if consent {
+			name = "with-consent"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Setenv("PENTA_ROOT", root)
+			scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+			if err := os.WriteFile(scopePath, []byte("engagement:\n  name: local POST pipeline fixture\n  authorized: true\ntargets:\n  domains: [app.example.test]\npolicy:\n  active_scanning: true\n  allow_post: true\n  max_rate: 2\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [443]\n  allowed_methods: [HEAD, GET, POST]\n  allowed_categories: [http]\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			var markerTasks []scanner.Task
+			dependencies := scanDependencies{
+				Adapters: func(string) (map[string]scanner.Adapter, error) {
+					return map[string]scanner.Adapter{
+						"http-analysis": scannerAdapterFunc(func(_ context.Context, _ scanner.Task) scanner.ModuleResult {
+							return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+						}),
+						"web-route-discovery": scannerAdapterFunc(func(_ context.Context, _ scanner.Task) scanner.ModuleResult {
+							return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "feedback-form", Type: "web_form", Metadata: map[string]any{
+								"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "textarea"}},
+							}}}}
+						}),
+						"web-parameter-validation": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+							if taskHasPOSTMarker(task) {
+								markerTasks = append(markerTasks, task)
+							}
+							return scanner.ModuleResult{Status: report.ExecutionCompleted}
+						}),
+					}, nil
+				},
+				OpenStore: storage.Open,
+				NewScanID: func() (string, error) {
+					if consent {
+						return "scan-post-consent-fixture", nil
+					}
+					return "scan-post-no-consent-fixture", nil
+				},
+				AppVersion: "adaptive-post-test",
+			}
+			command := newScanCommandWithDependencies(dependencies)
+			var output strings.Builder
+			command.SetOut(&output)
+			command.SetErr(&output)
+			args := []string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--json"}
+			if consent {
+				args = append(args, "--allow-post", "--allow-post-route", "/feedback")
+			}
+			command.SetArgs(args)
+			err := command.Execute()
+			if consent {
+				if err == nil || !strings.Contains(err.Error(), "POST confirmation is available only through resume after route discovery") {
+					t.Fatalf("initial scan should reject pre-discovery POST consent, got %v; output=%s", err, output.String())
+				}
+				if len(markerTasks) != 0 {
+					t.Fatalf("initial scan scheduled POST marker work before route review: %#v", markerTasks)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("adaptive POST scan: %v; output=%s", err, output.String())
+			}
+			if len(markerTasks) != 0 {
+				t.Fatalf("POST marker task reached the adapter without current consent: %#v", markerTasks)
+			}
+			var finalReport report.Report
+			if err := json.Unmarshal([]byte(output.String()), &finalReport); err != nil {
+				t.Fatalf("decode scan report: %v", err)
+			}
+			if finalReport.Scope.Restrictions == nil || finalReport.Scope.Restrictions.PostConsent || finalReport.Scope.Restrictions.AllowPost != true {
+				t.Fatalf("report did not record scope permission and current-run consent separately: %#v", finalReport.Scope.Restrictions)
+			}
+		})
 	}
 }
 
@@ -1051,6 +1272,112 @@ func TestResumeScanContinuesAdaptiveWebStageWithoutRepeatingCompletedWork(t *tes
 	}
 	if resumed.ExecutionStatus != report.ExecutionCompleted {
 		t.Fatalf("resumed status = %s, want completed", resumed.ExecutionStatus)
+	}
+}
+
+func TestResumeDoesNotReplayPOSTMarkerWithUnknownPriorOutcome(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(t.TempDir(), "scope.yaml")
+	if err := os.WriteFile(scopePath, []byte("engagement:\n  name: local POST resume fixture\n  authorized: true\ntargets:\n  domains: [app.example.test]\npolicy:\n  active_scanning: true\n  allow_post: true\n  max_rate: 2\n  max_concurrency: 1\n  max_hosts: 1\n  allowed_ports: [443]\n  allowed_methods: [HEAD, GET, POST]\n  allowed_categories: [http]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var httpCalls, routeCalls, ambiguousMarkerCalls, pendingMarkerCalls int
+	dependencies := scanDependencies{
+		Adapters: func(string) (map[string]scanner.Adapter, error) {
+			return map[string]scanner.Adapter{
+				"http-analysis": scannerAdapterFunc(func(_ context.Context, _ scanner.Task) scanner.ModuleResult {
+					httpCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+				}),
+				"web-route-discovery": scannerAdapterFunc(func(_ context.Context, _ scanner.Task) scanner.ModuleResult {
+					routeCalls++
+					return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{
+						{ID: "feedback", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/feedback", "fields": []map[string]any{{"name": "message", "type": "textarea"}}}},
+						{ID: "review", Type: "web_form", Metadata: map[string]any{"method": "POST", "path": "/reviews", "fields": []map[string]any{{"name": "comment", "type": "text"}}}},
+					}}
+				}),
+				"web-parameter-validation": scannerAdapterFunc(func(ctx context.Context, task scanner.Task) scanner.ModuleResult {
+					if !taskHasPOSTMarker(task) {
+						return scanner.ModuleResult{Status: report.ExecutionCompleted}
+					}
+					candidate := task.WebProbeTargets[0]
+					if strings.HasSuffix(candidate.URL, "/feedback") {
+						ambiguousMarkerCalls++
+						attempt := requestgate.POSTMarkerAttempt{TaskID: task.ID, Method: "POST", URL: candidate.URL, Parameter: candidate.Parameter, MarkerID: "marker-unknown-outcome"}
+						if err := requestgate.RecordPOSTMarkerAttempt(ctx, attempt); err != nil {
+							return scanner.ModuleResult{Status: report.ExecutionFailedStart, Reason: "durable POST marker checkpoint was unavailable"}
+						}
+						return scanner.ModuleResult{Status: report.ExecutionPartial, Reason: "synthetic response failure after request attempt"}
+					}
+					pendingMarkerCalls++
+					if pendingMarkerCalls == 1 {
+						return scanner.ModuleResult{Status: report.ExecutionCancelled, Reason: "synthetic interruption before this marker was sent"}
+					}
+					return scanner.ModuleResult{Status: report.ExecutionCompleted}
+				}),
+			}, nil
+		},
+		OpenStore:  storage.Open,
+		NewScanID:  func() (string, error) { return "scan-20261228-post-resume-0123456789abcdef", nil },
+		AppVersion: "post-resume-test",
+	}
+	scanCommand := newScanCommandWithDependencies(dependencies)
+	var scanOutput strings.Builder
+	scanCommand.SetOut(&scanOutput)
+	scanCommand.SetErr(&scanOutput)
+	scanCommand.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://app.example.test", "--modules", "http-analysis", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := scanCommand.Execute(); err != nil {
+		t.Fatalf("initial POST marker audit: %v; output=%s", err, scanOutput.String())
+	}
+	if httpCalls != 1 || routeCalls != 1 || ambiguousMarkerCalls != 0 || pendingMarkerCalls != 0 {
+		t.Fatalf("initial call counts = http:%d route:%d ambiguous:%d pending:%d; want each candidate scheduled once", httpCalls, routeCalls, ambiguousMarkerCalls, pendingMarkerCalls)
+	}
+
+	resumeCommand := newResumeCommandWithDependencies(dependencies)
+	var resumeOutput strings.Builder
+	resumeCommand.SetOut(&resumeOutput)
+	resumeCommand.SetErr(&resumeOutput)
+	resumeCommand.SetArgs([]string{"scan-20261228-post-resume-0123456789abcdef", "--scope", scopePath, "--ack-authorized", "--allow-post", "--allow-post-route", "/feedback", "--allow-post-route", "/reviews", "--json"})
+	if err := resumeCommand.Execute(); err != nil {
+		t.Fatalf("resume POST marker audit: %v; output=%s", err, resumeOutput.String())
+	}
+	if httpCalls != 1 || routeCalls != 1 || ambiguousMarkerCalls != 1 || pendingMarkerCalls != 1 {
+		t.Fatalf("first resume call counts = http:%d route:%d ambiguous:%d pending:%d; want one attempt per reviewed route", httpCalls, routeCalls, ambiguousMarkerCalls, pendingMarkerCalls)
+	}
+
+	resumeWithoutPOST := newResumeCommandWithDependencies(dependencies)
+	var resumeWithoutPOSTOutput strings.Builder
+	resumeWithoutPOST.SetOut(&resumeWithoutPOSTOutput)
+	resumeWithoutPOST.SetErr(&resumeWithoutPOSTOutput)
+	resumeWithoutPOST.SetArgs([]string{"scan-20261228-post-resume-0123456789abcdef", "--scope", scopePath, "--ack-authorized", "--json"})
+	if err := resumeWithoutPOST.Execute(); err != nil {
+		t.Fatalf("resume without fresh POST consent should preserve pending work: %v; output=%s", err, resumeWithoutPOSTOutput.String())
+	}
+	if httpCalls != 1 || routeCalls != 1 || ambiguousMarkerCalls != 1 || pendingMarkerCalls != 1 {
+		t.Fatalf("resume without POST consent sent or repeated work: http:%d route:%d ambiguous:%d pending:%d", httpCalls, routeCalls, ambiguousMarkerCalls, pendingMarkerCalls)
+	}
+
+	resumeAgain := newResumeCommandWithDependencies(dependencies)
+	var resumeAgainOutput strings.Builder
+	resumeAgain.SetOut(&resumeAgainOutput)
+	resumeAgain.SetErr(&resumeAgainOutput)
+	resumeAgain.SetArgs([]string{"scan-20261228-post-resume-0123456789abcdef", "--scope", scopePath, "--ack-authorized", "--allow-post", "--allow-post-route", "/feedback", "--allow-post-route", "/reviews", "--json"})
+	if err := resumeAgain.Execute(); err != nil {
+		t.Fatalf("second resume POST marker audit: %v; output=%s", err, resumeAgainOutput.String())
+	}
+	var resumed report.Report
+	if err := json.Unmarshal([]byte(resumeAgainOutput.String()), &resumed); err != nil {
+		t.Fatalf("decode resumed report: %v", err)
+	}
+	if err := resumed.Validate(); err != nil {
+		t.Fatalf("resumed report validation: %v", err)
+	}
+	if resumed.ExecutionStatus != report.ExecutionPartial {
+		t.Fatalf("resumed status = %s; want partial because the earlier marker outcome remains unknown", resumed.ExecutionStatus)
+	}
+	if httpCalls != 1 || routeCalls != 1 || ambiguousMarkerCalls != 1 || pendingMarkerCalls != 2 {
+		t.Fatalf("resume replayed the ambiguous marker or skipped pending form work: http:%d route:%d ambiguous:%d pending:%d", httpCalls, routeCalls, ambiguousMarkerCalls, pendingMarkerCalls)
 	}
 }
 

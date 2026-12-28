@@ -194,7 +194,7 @@ func clampSchedulerLimits(plan Plan, requested SchedulerLimits) SchedulerLimits 
 	if requested.Rate > 0 && requested.Rate < rate {
 		rate = requested.Rate
 	}
-	return SchedulerLimits{Concurrency: concurrency, Rate: rate}
+	return SchedulerLimits{Concurrency: concurrency, Rate: rate, POSTAttemptRecorder: requested.POSTAttemptRecorder}
 }
 
 func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, limits SchedulerLimits, rateGate *rateGate, moduleRateGates map[string]*rateGate, onResult func(TaskResult)) {
@@ -219,7 +219,7 @@ func runWave(ctx context.Context, tasks []Task, adapters map[string]Adapter, lim
 			for task := range jobs {
 				task.Concurrency = capTaskLimit(task.Concurrency, limits.Concurrency)
 				task.Rate = capTaskLimit(task.Rate, limits.Rate)
-				results <- runTask(ctx, task, adapters[task.ModuleID], rateGate, moduleRateGates[task.ModuleID])
+				results <- runTask(ctx, task, adapters[task.ModuleID], rateGate, moduleRateGates[task.ModuleID], limits.POSTAttemptRecorder)
 			}
 		}()
 	}
@@ -242,7 +242,7 @@ func capTaskLimit(taskLimit, schedulerLimit int) int {
 	return taskLimit
 }
 
-func runTask(parent context.Context, task Task, adapter Adapter, rateGate, moduleRateGate *rateGate) (result TaskResult) {
+func runTask(parent context.Context, task Task, adapter Adapter, rateGate, moduleRateGate *rateGate, postAttemptRecorder requestgate.POSTMarkerAttemptRecorder) (result TaskResult) {
 	startedAt := time.Now()
 	started := startedAt.UTC()
 	result = taskResult(task, report.ExecutionFailedStart, "adapter did not return a task result", started)
@@ -290,6 +290,7 @@ func runTask(parent context.Context, task Task, adapter Adapter, rateGate, modul
 		}
 	}()
 	ctx = requestgate.With(ctx, schedulerRateGates{scan: rateGate, module: moduleRateGate})
+	ctx = requestgate.WithPOSTMarkerAttemptRecorder(ctx, postAttemptRecorder)
 	moduleResult := adapter.Run(ctx, task)
 	if parent.Err() != nil {
 		reason := moduleResult.Reason
