@@ -2,6 +2,7 @@ package webdiscovery
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -150,6 +151,231 @@ actors:
 			t.Fatalf("authenticated route asset lost actor attribution: %#v", asset)
 		}
 	}
+}
+
+func TestAuthenticatedObjectAccessReportsOnlyRedactedSameRoleCandidate(t *testing.T) {
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor := r.Header.Get("Authorization")
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.Path+" "+actor)
+		mu.Unlock()
+		if r.Method != http.MethodGet {
+			t.Errorf("request method = %q, want GET only", r.Method)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/orders" && actor == "Bearer owner-fixture-token":
+			_, _ = fmt.Fprint(w, `[{"id":"order-secret-id-7","owner":"user_a"}]`)
+		case r.URL.Path == "/api/orders" && actor == "Bearer peer-fixture-token":
+			_, _ = fmt.Fprint(w, `[]`)
+		case r.URL.Path == "/api/orders/order-secret-id-7":
+			_, _ = fmt.Fprint(w, `{"id":"order-secret-id-7","owner":"user_a","private_note":"fixture-private-body"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	profile, err := authprofile.Parse(strings.NewReader(fmt.Sprintf(`
+version: 1
+id: fixture-accounts
+origin: %s
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_A_TOKEN
+  - id: user_b
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_B_TOKEN
+`, server.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := discoveryTask(t, server.URL)
+	task.ID = "authenticated-object-access-fixture"
+	task.ModuleID = "authenticated-object-access"
+	task.ProfileID = "blackbox-full"
+	task.AuthProfileID = profile.ID
+	task.AuthActorID = "user_a"
+	task.AuthActorRole = "user"
+	task.AuthActorType = "bearer-env"
+	task.Action = scope.ActionAuthenticated
+	task.AuthorizedScope.Policy.AuthenticatedAudit = true
+	task.AuthObjectProbes = []scanner.AuthObjectProbe{{
+		ObjectSet: "orders", CollectionPath: "/api/orders", ObjectPathTemplate: "/api/orders/{order_id}", PathParameter: "order_id",
+	}}
+	gate := &countingGate{}
+	ctx := requestgate.With(context.Background(), gate)
+	adapter := Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+		switch name {
+		case "PENTA_USER_A_TOKEN":
+			return "owner-fixture-token", true
+		case "PENTA_USER_B_TOKEN":
+			return "peer-fixture-token", true
+		default:
+			return "", false
+		}
+	}}
+	result := adapter.Run(ctx, task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 1 {
+		t.Fatalf("Run status=%s reason=%q findings=%#v requests=%v; want one candidate", result.Status, result.Reason, result.Findings, requests)
+	}
+	finding := result.Findings[0]
+	if finding.Classification != report.FindingPotentialIssue || finding.VerificationStatus != report.VerificationUnverified || finding.CWE != "CWE-639" || finding.Severity != "low" {
+		t.Fatalf("finding classification = %#v; want low unverified CWE-639 candidate", finding)
+	}
+	mu.Lock()
+	gotRequests := append([]string(nil), requests...)
+	mu.Unlock()
+	if len(gotRequests) != 4 || gate.calls != len(gotRequests) {
+		t.Fatalf("requests=%v shared gate calls=%d; want four paced GETs", gotRequests, gate.calls)
+	}
+	encoded := fmt.Sprintf("%#v", result)
+	for _, secret := range []string{"order-secret-id-7", "fixture-private-body", "owner-fixture-token", "peer-fixture-token"} {
+		if strings.Contains(encoded, secret) {
+			t.Fatalf("result leaked raw object data or credentials %q: %s", secret, encoded)
+		}
+	}
+	if !strings.Contains(encoded, "user_a") || !strings.Contains(encoded, "user_b") || !strings.Contains(encoded, "/api/orders/{order_id}") {
+		t.Fatalf("finding lacks actor attribution or route template: %s", encoded)
+	}
+	if len(result.Evidence) == 0 {
+		t.Fatal("result has no comparison evidence")
+	}
+	var first, second objectAccessOutcome
+	if err := json.Unmarshal([]byte(result.Evidence[0].Content), &first); err != nil {
+		t.Fatalf("decode first comparison evidence: %v", err)
+	}
+	secondResult := adapter.Run(ctx, task)
+	if len(secondResult.Evidence) == 0 {
+		t.Fatal("second run has no comparison evidence")
+	}
+	if err := json.Unmarshal([]byte(secondResult.Evidence[0].Content), &second); err != nil {
+		t.Fatalf("decode second comparison evidence: %v", err)
+	}
+	if first.ObjectReference == "" || first.ObjectReference == second.ObjectReference {
+		t.Fatalf("object references must be opaque and fresh per run: first=%q second=%q", first.ObjectReference, second.ObjectReference)
+	}
+}
+
+func TestAuthenticatedObjectAccessSkipsObjectAlreadyListedForPeer(t *testing.T) {
+	var paths []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/orders" {
+			_, _ = fmt.Fprint(w, `[{"id":"order-1"}]`)
+			return
+		}
+		_, _ = fmt.Fprint(w, `{"id":"order-1","status":"shared"}`)
+	}))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "same-fixture-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 0 {
+		t.Fatalf("shared object result = status:%s findings:%#v; listed peer object must not be a BOLA candidate", result.Status, result.Findings)
+	}
+	if strings.Join(paths, ",") != "/api/orders,/api/orders/order-1,/api/orders" {
+		t.Fatalf("GET routes = %v; peer detail must not be requested for an object already in its collection", paths)
+	}
+}
+
+func TestAuthenticatedObjectAccessRecordsPeerAuthorizationDenialWithoutCandidate(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		actor := r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.URL.Path == "/api/orders" && actor == "Bearer owner-fixture-token":
+			_, _ = fmt.Fprint(w, `[{"id":"order-1"}]`)
+		case r.URL.Path == "/api/orders" && actor == "Bearer peer-fixture-token":
+			_, _ = fmt.Fprint(w, `[]`)
+		case r.URL.Path == "/api/orders/order-1" && actor == "Bearer owner-fixture-token":
+			_, _ = fmt.Fprint(w, `{"id":"order-1","status":"private"}`)
+		case r.URL.Path == "/api/orders/order-1" && actor == "Bearer peer-fixture-token":
+			w.WriteHeader(http.StatusForbidden)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
+		if name == "PENTA_USER_A_TOKEN" {
+			return "owner-fixture-token", true
+		}
+		if name == "PENTA_USER_B_TOKEN" {
+			return "peer-fixture-token", true
+		}
+		return "", false
+	}}).Run(context.Background(), task)
+	if result.Status != report.ExecutionCompleted || len(result.Findings) != 0 {
+		t.Fatalf("forbidden peer response = status:%s reason:%q findings:%#v; want completed comparison without candidate", result.Status, result.Reason, result.Findings)
+	}
+	if len(result.Checks) != 1 || result.Checks[0].Status != report.CheckCompleted || !strings.Contains(fmt.Sprintf("%#v", result.Evidence), "403") {
+		t.Fatalf("authorization denial was not preserved as comparison evidence: checks=%#v evidence=%#v", result.Checks, result.Evidence)
+	}
+}
+
+func TestAuthenticatedObjectAccessRejectsUnsafeProbeBeforeNetwork(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { requests++ }))
+	defer server.Close()
+	profile := objectAccessFixtureProfile(t, server.URL)
+	task := objectAccessFixtureTask(t, server.URL, profile)
+	task.AuthObjectProbes[0].ObjectPathTemplate = "/api/orders/{order_id}/delete"
+	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || requests != 0 {
+		t.Fatalf("unsafe object probe = status:%s requests:%d reason:%q; want denial before network", result.Status, requests, result.Reason)
+	}
+}
+
+func objectAccessFixtureProfile(t *testing.T, origin string) authprofile.Profile {
+	t.Helper()
+	profile, err := authprofile.Parse(strings.NewReader(fmt.Sprintf(`
+version: 1
+id: fixture-accounts
+origin: %s
+actors:
+  - id: user_a
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_A_TOKEN
+  - id: user_b
+    role: user
+    auth:
+      type: bearer-env
+      token_env: PENTA_USER_B_TOKEN
+`, origin)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return profile
+}
+
+func objectAccessFixtureTask(t *testing.T, origin string, profile authprofile.Profile) scanner.Task {
+	t.Helper()
+	task := discoveryTask(t, origin)
+	task.ID = "authenticated-object-access-fixture"
+	task.ModuleID = "authenticated-object-access"
+	task.ProfileID = "blackbox-full"
+	task.AuthProfileID = profile.ID
+	task.AuthActorID = "user_a"
+	task.AuthActorRole = "user"
+	task.AuthActorType = "bearer-env"
+	task.Action = scope.ActionAuthenticated
+	task.AuthorizedScope.Policy.AuthenticatedAudit = true
+	task.AuthObjectProbes = []scanner.AuthObjectProbe{{
+		ObjectSet: "orders", CollectionPath: "/api/orders", ObjectPathTemplate: "/api/orders/{order_id}", PathParameter: "order_id",
+	}}
+	return task
 }
 
 func TestAuthenticatedObservationDoesNotFollowCrossOriginRedirect(t *testing.T) {

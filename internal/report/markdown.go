@@ -1004,7 +1004,7 @@ func writeTechnicalReport(out *strings.Builder, report Report, text markdownDict
 	localizedSection(out, text["detailed_findings"])
 	writeLocalizedFindings(out, report.Findings, text, language, true)
 	localizedSection(out, text["technical_details"])
-	writeLocalizedEvidence(out, report.Evidence, text)
+	writeLocalizedEvidence(out, report.Evidence, text, language)
 	writeSensitiveSummary(out, report.SensitiveEvidence, text, language, true)
 	localizedSection(out, text["tools"])
 	writeLocalizedTools(out, report.ToolVersions, report.Tools, text, language)
@@ -1192,23 +1192,23 @@ func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markd
 			evidenceIDs = append(evidenceIDs, finding.EvidenceID)
 		}
 		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n",
-			escapeMarkdown(finding.ID), escapeMarkdown(finding.Title), escapeMarkdown(localizedStatus(finding.Severity, text)),
+			escapeMarkdown(finding.ID), escapeMarkdown(localizedGeneratedText(finding.Title, language)), escapeMarkdown(localizedStatus(finding.Severity, text)),
 			escapeMarkdown(localizedStatus(string(finding.Classification), text)), escapeMarkdown(finding.Asset), escapeMarkdown(strings.Join(uniqueStrings(evidenceIDs), ", ")))
 	}
 	out.WriteString("\n")
 	for _, finding := range findings {
-		fmt.Fprintf(out, "### %s — %s\n\n", escapeMarkdown(finding.ID), escapeMarkdown(finding.Title))
+		fmt.Fprintf(out, "### %s — %s\n\n", escapeMarkdown(finding.ID), escapeMarkdown(localizedGeneratedText(finding.Title, language)))
 		if finding.Description != "" {
-			fmt.Fprintf(out, "**%s:** %s\n\n", text["description"], escapeMarkdown(finding.Description))
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["description"], escapeMarkdown(localizedGeneratedText(finding.Description, language)))
 		}
 		if finding.Category != "" {
-			fmt.Fprintf(out, "**%s:** %s\n\n", text["category"], escapeMarkdown(finding.Category))
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["category"], escapeMarkdown(localizedGeneratedText(finding.Category, language)))
 		}
 		if finding.Impact != "" {
-			fmt.Fprintf(out, "**%s:** %s\n\n", text["impact"], escapeMarkdown(finding.Impact))
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["impact"], escapeMarkdown(localizedGeneratedText(finding.Impact, language)))
 		}
 		if finding.Remediation != "" {
-			fmt.Fprintf(out, "**%s:** %s\n\n", text["remediation"], escapeMarkdown(finding.Remediation))
+			fmt.Fprintf(out, "**%s:** %s\n\n", text["remediation"], escapeMarkdown(localizedGeneratedText(finding.Remediation, language)))
 		}
 		if technical {
 			if identifiers := findingIdentifiers(finding); identifiers != "" {
@@ -1225,16 +1225,15 @@ func writeLocalizedFindings(out *strings.Builder, findings []Finding, text markd
 				fmt.Fprintf(out, "**%s:** %s\n\n", text["verification"], escapeMarkdown(localizedStatus(string(finding.VerificationStatus), text)))
 			}
 			if finding.Reproducibility != "" {
-				fmt.Fprintf(out, "**%s:** %s\n\n", text["reproduction"], escapeMarkdown(finding.Reproducibility))
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["reproduction"], escapeMarkdown(localizedGeneratedText(finding.Reproducibility, language)))
 			}
 			if finding.Rationale != "" {
-				fmt.Fprintf(out, "**%s:** %s\n\n", text["rationale"], escapeMarkdown(finding.Rationale))
+				fmt.Fprintf(out, "**%s:** %s\n\n", text["rationale"], escapeMarkdown(localizedGeneratedText(finding.Rationale, language)))
 			}
 			if finding.Status != "" {
 				fmt.Fprintf(out, "**%s:** %s\n\n", text["lifecycle"], escapeMarkdown(localizedStatus(finding.Status, text)))
 			}
 		}
-		_ = language
 	}
 }
 
@@ -1252,7 +1251,7 @@ func findingIdentifiers(finding Finding) string {
 	return strings.Join(parts, ", ")
 }
 
-func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text markdownDictionary) {
+func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text markdownDictionary, language ReportLanguage) {
 	if len(evidence) == 0 {
 		fmt.Fprintf(out, "%s\n\n", text["not_recorded"])
 		return
@@ -1264,12 +1263,12 @@ func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text mark
 		if label == "" {
 			label = item.Kind
 		}
-		summary := item.Summary
+		summary := localizedGeneratedText(item.Summary, language)
 		if item.ObservedValue != "" {
-			summary = appendStatusDetail(summary, item.ObservedValue)
+			summary = appendStatusDetail(summary, localizedGeneratedText(item.ObservedValue, language))
 		}
 		if item.Interpretation != "" {
-			summary = appendStatusDetail(summary, item.Interpretation)
+			summary = appendStatusDetail(summary, localizedGeneratedText(item.Interpretation, language))
 		}
 		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
 			escapeMarkdown(label), escapeMarkdown(item.SourceTool), escapeMarkdown(item.Kind), escapeMarkdown(formatEvidenceTime(item.CollectedAt)),
@@ -1512,16 +1511,25 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 		"The claim is supported by multiple independent evidence sources.":                            "Утверждение подтверждено несколькими независимыми источниками свидетельств.",
 		"The claim was confirmed by an explicit verification method.":                                 "Утверждение подтверждено явным методом проверки.",
 		"There is not enough evidence to assign a confidence classification.":                         "Недостаточно свидетельств для определения уровня уверенности.",
-		"module was explicitly excluded":                                                              "Модуль явно исключён.",
-		"active dependency is omitted by the passive preset":                                          "Активная зависимость пропущена в пассивном профиле.",
-		"scope max_hosts leaves no budget for discovered subdomains":                                  "Ограничение scope max_hosts не оставляет бюджета для обнаруженных поддоменов.",
-		"email DNS policy checks require a domain target":                                             "Проверки DNS-политики электронной почты требуют доменную цель.",
-		"service API checks require one explicitly selected domain or IP address":                     "Проверки API сервисов требуют одну явно выбранную цель: домен или IP-адрес.",
-		"task is no longer included in the current authorization scope":                               "Задача больше не входит в текущую область разрешения.",
-		"AXFR zone is outside the current authorization scope":                                        "Зона AXFR находится за пределами текущей разрешённой области.",
-		"AXFR zone is outside the authorized scope":                                                   "Зона AXFR находится за пределами разрешённой области.",
-		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only when scope allows POST, the current run uses --allow-post, and an exact discovered route is supplied with --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.":                         "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями используется инертный маркер только при разрешении POST в scope, флаге --allow-post текущего запуска и точном подтверждении обнаруженного маршрута через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
-		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.": "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями инертный маркер используется после read-only обнаружения и проверки маршрута, если POST разрешён в scope и при возобновлении переданы --allow-post и точный обнаруженный путь через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
+		"Cross-account object access needs manual review":                                             "Проверка межаккаунтного доступа к объекту требует ручного анализа.",
+		"A same-role peer actor fetched an object absent from its own collection, and the bounded detail response matched the owner's response. This is a candidate only: the application may intentionally expose shared objects, and PENTAGRA cannot infer ownership policy from these responses.": "Одинаковая по роли соседняя учётная запись получила объект, которого нет в её собственной коллекции, а ограниченный ответ детализации совпал с ответом исходной учётной записи. Это только кандидат: приложение может намеренно открывать общие объекты, и PENTAGRA не может определить политику владения по этим ответам.",
+		"peer detail returned the same object identifier and canonical response; ownership policy needs manual confirmation":                                                                                                                                                                         "Ответ детализации для соседней учётной записи содержал тот же идентификатор объекта и совпал с каноническим ответом; политику владения нужно проверить вручную.",
+		"peer detail did not return the same canonical object response":                                                                      "Ответ детализации для соседней учётной записи не совпал с каноническим ответом объекта.",
+		"object is present in the peer collection":                                                                                           "Объект присутствует в коллекции соседней учётной записи.",
+		"Bounded same-role authenticated GET comparison; response bodies and raw object identifiers were not retained":                       "Ограниченное аутентифицированное GET-сравнение учётных записей одной роли; тела ответов и исходные идентификаторы объектов не сохранены.",
+		"If the resource is intended to be private to its owner, another authenticated account may be able to read it by object identifier.": "Если ресурс должен быть доступен только владельцу, другая аутентифицированная учётная запись может прочитать его по идентификатору объекта.",
+		"Confirm the intended sharing policy and enforce object ownership or explicit authorization on every object-level read.":             "Проверьте ожидаемую политику общего доступа и контролируйте владение объектом либо явное разрешение при каждом чтении объекта.",
+		"module was explicitly excluded":                                          "Модуль явно исключён.",
+		"active dependency is omitted by the passive preset":                      "Активная зависимость пропущена в пассивном профиле.",
+		"scope max_hosts leaves no budget for discovered subdomains":              "Ограничение scope max_hosts не оставляет бюджета для обнаруженных поддоменов.",
+		"email DNS policy checks require a domain target":                         "Проверки DNS-политики электронной почты требуют доменную цель.",
+		"service API checks require one explicitly selected domain or IP address": "Проверки API сервисов требуют одну явно выбранную цель: домен или IP-адрес.",
+		"task is no longer included in the current authorization scope":           "Задача больше не входит в текущую область разрешения.",
+		"AXFR zone is outside the current authorization scope":                    "Зона AXFR находится за пределами текущей разрешённой области.",
+		"AXFR zone is outside the authorized scope":                               "Зона AXFR находится за пределами разрешённой области.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only when scope allows POST, the current run uses --allow-post, and an exact discovered route is supplied with --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.":                                                                                                                                                                                                                       "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями используется инертный маркер только при разрешении POST в scope, флаге --allow-post текущего запуска и точном подтверждении обнаруженного маршрута через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
+		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.":                                                                                                                                                                                               "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями инертный маркер используется после read-only обнаружения и проверки маршрута, если POST разрешён в scope и при возобновлении переданы --allow-post и точный обнаруженный путь через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались.",
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.": "Профиль выполняет проверки DNS/TLS/HTTP, адаптивное обнаружение маршрутов через GET и read-only SQLi/XSS. Одобренные POST-маркеры требуют отдельного разрешения scope и повторного согласия при возобновлении. Если --auth-profile содержит как минимум двух поддерживаемых учётных записей одной роли и обнаружена поддерживаемая OpenAPI GET-пара коллекции и объекта, PENTAGRA выполняет ограниченные сравнения между учётными записями и сообщает только неподтверждённые кандидаты BOLA, когда объект отсутствует в коллекции соседней учётной записи, но возвращается с тем же идентификатором и каноническим ответом. Политику владения нельзя вывести из ответов; BFLA не проверяется. Активные правила ZAP и профильные проверки не-веб протоколов пока не тестировались.",
 		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.":                             "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались.",
 		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.":                                          "Проверка параметров не запускалась: безопасные параметры GET не обнаружены.",
 		"Web parameter validation could not be planned because discovery controls were invalid.":                                                  "Проверку параметров не удалось спланировать: параметры обнаружения некорректны.",

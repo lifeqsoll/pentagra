@@ -61,6 +61,7 @@ type Task struct {
 	AuthActorID          string                 `json:"auth_actor_id,omitempty"`
 	AuthActorRole        string                 `json:"auth_actor_role,omitempty"`
 	AuthActorType        string                 `json:"auth_actor_type,omitempty"`
+	AuthObjectProbes     []AuthObjectProbe      `json:"auth_object_probes,omitempty"`
 	AXFRZone             string                 `json:"axfr_zone,omitempty"`
 	Preset               string                 `json:"preset"`
 	Timeout              time.Duration          `json:"timeout"`
@@ -76,6 +77,16 @@ type AuthActor struct {
 	ID   string `json:"id"`
 	Role string `json:"role"`
 	Type string `json:"type"`
+}
+
+// AuthObjectProbe is a route pair for an in-memory owner/cross-actor GET
+// comparison. It contains only route templates; discovered object IDs remain
+// transient inside the adapter and are never stored in the scan plan.
+type AuthObjectProbe struct {
+	ObjectSet          string `json:"object_set"`
+	CollectionPath     string `json:"collection_path"`
+	ObjectPathTemplate string `json:"object_path_template"`
+	PathParameter      string `json:"path_parameter"`
 }
 
 // WebProbeTarget describes a route/parameter discovered in an authorized web

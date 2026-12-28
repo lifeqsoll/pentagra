@@ -285,6 +285,86 @@ func TestRestoreAdaptiveWebTasksRebuildsAuthenticatedActorTasksAndReauthorizesTh
 	}
 }
 
+func TestRestoreAdaptiveWebTasksRebuildsAuthenticatedObjectAccessFromRouteEvidence(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "object-access resume fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	httpTask := scanner.Task{ID: "object-resume-http", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsed[0], Port: 443,
+		Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: savedScope}
+	httpResult := scanner.TaskResult{TaskID: httpTask.ID, ModuleID: httpTask.ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted,
+		Assets: []report.Asset{{ID: "object-resume-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 200}}}}
+	savedAuthorizationPlan := scanner.Plan{ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{
+		{ID: "user_a", Role: "user", Type: "bearer-env"}, {ID: "user_b", Role: "user", Type: "cookie-env"},
+	}, Tasks: []scanner.Task{httpTask}}
+	routeTasks := buildAdaptiveWebRouteTasks(savedAuthorizationPlan, map[string]scanner.TaskResult{httpTask.ID: httpResult})
+	if len(routeTasks) != 1 {
+		t.Fatalf("route tasks = %#v; want one", routeTasks)
+	}
+	routeResult := scanner.TaskResult{TaskID: routeTasks[0].ID, ModuleID: routeTasks[0].ModuleID, Target: httpTask.Target.Host, Port: httpTask.Port, Status: report.ExecutionCompleted,
+		Assets: []report.Asset{
+			{ID: "orders-collection", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders", "parameters": []string{}, "source": "openapi"}},
+			{ID: "order-detail", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders/{order_id}", "parameters": []string{"path:order_id"}, "source": "openapi"}},
+		}}
+	results := map[string]scanner.TaskResult{routeTasks[0].ID: routeResult}
+	adaptivePlan := savedAuthorizationPlan
+	adaptivePlan.Tasks = routeTasks
+	authTasks, authWarnings := buildAdaptiveAuthenticatedTasks(adaptivePlan, results)
+	objectTasks, objectWarnings := buildAdaptiveObjectAccessTasks(adaptivePlan, results)
+	if len(authTasks) != 2 || len(objectTasks) != 2 || len(authWarnings) != 0 || len(objectWarnings) != 0 {
+		t.Fatalf("authenticated tasks=%#v warnings=%#v object tasks=%#v warnings=%#v", authTasks, authWarnings, objectTasks, objectWarnings)
+	}
+	storedPlan := savedAuthorizationPlan
+	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, authTasks...)
+	storedPlan.Tasks = append(storedPlan.Tasks, objectTasks...)
+	storedPlan.ModuleVersions = map[string]string{
+		"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0", "authenticated-object-access": "0.1.0",
+	}
+	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
+		encoded, marshalErr := json.Marshal(result)
+		if marshalErr != nil {
+			t.Fatal(marshalErr)
+		}
+		return storage.StoredScanTask{TaskRecord: storage.TaskRecord{ID: result.TaskID, ModuleID: result.ModuleID, Status: string(result.Status), ResultJSON: encoded}}
+	}
+	currentScope := savedScope
+	currentScope.Policy.AuthenticatedAudit = false
+	restored, warnings, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, storedPlan, []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}, currentScope)
+	if err != nil {
+		t.Fatalf("restoreAdaptiveWebTasks(): %v", err)
+	}
+	foundObjectTasks := 0
+	for _, task := range restored {
+		if task.ModuleID == "authenticated-object-access" {
+			foundObjectTasks++
+			if task.InitialStatus != report.ExecutionDeniedScope || len(task.AuthObjectProbes) != 1 || task.AuthObjectProbes[0].ObjectPathTemplate != "/api/orders/{order_id}" {
+				t.Fatalf("object-access task was not rebuilt and reauthorized: %#v", task)
+			}
+		}
+	}
+	if foundObjectTasks != 2 || !strings.Contains(strings.Join(warnings, " "), "no eligible safe GET parameters") {
+		t.Fatalf("restored object task count=%d warnings=%#v tasks=%#v", foundObjectTasks, warnings, restored)
+	}
+	tampered := storedPlan
+	tampered.Tasks = append([]scanner.Task(nil), storedPlan.Tasks...)
+	for index := range tampered.Tasks {
+		if tampered.Tasks[index].ModuleID == "authenticated-object-access" {
+			tampered.Tasks[index].AuthObjectProbes = []scanner.AuthObjectProbe{{ObjectSet: "orders", CollectionPath: "/api/orders", ObjectPathTemplate: "/api/orders/{other_id}", PathParameter: "other_id"}}
+			break
+		}
+	}
+	if _, _, err := restoreAdaptiveWebTasks(savedAuthorizationPlan, tampered, []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}, savedScope); err == nil {
+		t.Fatal("resume accepted an object-access task that differed from rebuilt route evidence")
+	}
+}
+
 func TestRestoreAdaptiveWebTasksRebuildsPOSTMarkerWithoutCarryingConsent(t *testing.T) {
 	parsed, err := target.Parse("https://app.example.test")
 	if err != nil {

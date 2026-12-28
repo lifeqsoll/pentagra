@@ -431,3 +431,12 @@ Append one dated entry per completed block with changed files, commit, checks ru
 - Implementation, documentation, tests, and this ledger entry were pushed on `engineering/blackbox-reporting` as `266a79a`.
 - Ruling: route approval is accepted only during resume because a path supplied before discovery cannot satisfy the plan's required review of discovered routes; cost if wrong: CLI operators need two commands instead of one, but every POST is tied to visible saved discovery evidence before its per-route confirmation.
 - Block 4 remains PARTIAL: TUI post-discovery confirmation and cleanup are not implemented. The exact route gate is operator authorization of a discovered route; it does not claim that generic form metadata can prove a route has no business side effects.
+
+### 2026-12-28 — Block 6 same-role object-access candidate slice (partial)
+
+- Added adaptive `authenticated-object-access` planning for safe OpenAPI GET collection/detail pairs only. Route pairs stay bound to the exact route-discovery target, and tasks are generated per supported same-role bearer/cookie actor. Scope is rechecked on every request and the shared request gate paces each GET.
+- The adapter reads a bounded collection, samples up to three supported IDs, establishes a source-actor detail baseline, checks a peer collection, then issues a peer detail GET only when that collection omitted the object. A low-severity, unverified CWE-639 candidate requires the same object ID and canonical response; response status alone cannot produce a finding.
+- Raw IDs and response bodies stay in memory. Persisted plans contain route templates only; evidence records actor aliases, route templates, statuses, and an opaque reference. JSON parsing rejects duplicate object keys, unsafe dot-segment IDs, sensitive/camel-case ID parameter names, oversized bodies, and excessive nesting/node counts.
+- Adaptive tasks rebuild from saved route evidence and are reauthorized against current scope on resume. Russian, English, and bilingual Markdown use the requested language for generated candidate text.
+- Local synthetic tests cover candidate/no-candidate, peer collection membership, 403 denial, secret/body/ID non-persistence, unsafe route rejection, multi-target route binding, scope denial, adaptive stage integration, and resume rebuild/tamper detection.
+- Block 6 remains PARTIAL: BFLA, role-to-function expectations, ownership/expected-access seeds, and manual mapping are not implemented. Candidate matches still need human review; no ownership policy is inferred.

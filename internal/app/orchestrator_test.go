@@ -592,6 +592,63 @@ func TestWebParameterValidationIsRegisteredAndSelectableWithScopedGET(t *testing
 	}
 }
 
+func TestAuthenticatedObjectAccessIsRegisteredAndRequiresAuthenticatedScope(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	registry, err := modules.LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatalf("load module registry: %v", err)
+	}
+	module, ok := registry.Get("authenticated-object-access")
+	if !ok || module.Status != modules.StatusImplemented || !module.OptIn || len(module.RequiredTools) != 0 {
+		t.Fatalf("authenticated-object-access metadata = %#v found=%t; want implemented opt-in in-process module", module, ok)
+	}
+	adapters, err := buildScanAdapters(scanDependencies{}, t.TempDir())
+	if err != nil {
+		t.Fatalf("buildScanAdapters(): %v", err)
+	}
+	if _, ok := adapters["authenticated-object-access"].(webdiscoveryadapter.Adapter); !ok {
+		t.Fatalf("authenticated-object-access adapter = %T", adapters["authenticated-object-access"])
+	}
+	targets, err := target.Parse("https://127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	currentScope := scope.Scope{
+		Engagement: scope.Engagement{Name: "local authenticated object fixture", Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{
+			ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET"}, AllowedCategories: []string{"http"},
+		},
+	}
+	plan, err := scanner.BuildPlanWithPorts("blackbox-full", []string{"web-route-discovery", "authenticated-object-access"}, nil, "standard", targets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts(): %v", err)
+	}
+	found := false
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "authenticated-object-access" {
+			found = true
+			if task.Action != scope.ActionAuthenticated || task.Method != "GET" || task.Category != "http" {
+				t.Fatalf("authenticated object-access task escaped its contract: %#v", task)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("plan omitted explicitly selected authenticated-object-access: %#v", plan.Tasks)
+	}
+	currentScope.Policy.AuthenticatedAudit = false
+	deniedPlan, err := scanner.BuildPlanWithPorts("blackbox-full", []string{"web-route-discovery", "authenticated-object-access"}, nil, "standard", targets, currentScope, registry, []int{443})
+	if err != nil {
+		t.Fatalf("BuildPlanWithPorts() without authenticated grant: %v", err)
+	}
+	for _, task := range deniedPlan.Tasks {
+		if task.ModuleID == "authenticated-object-access" && task.InitialStatus != report.ExecutionDeniedScope {
+			t.Fatalf("authenticated object-access bypassed scope permission: %#v", task)
+		}
+	}
+}
+
 func TestAdaptiveWebRouteTasksRequireMatchingHTTPServiceEvidence(t *testing.T) {
 	parsedTargets, err := target.Parse("https://app.example.test")
 	if err != nil {
@@ -600,7 +657,7 @@ func TestAdaptiveWebRouteTasksRequireMatchingHTTPServiceEvidence(t *testing.T) {
 	currentScope := scope.Scope{
 		Engagement: scope.Engagement{Name: "local adaptive fixture", Authorized: true},
 		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
-		Policy:     scope.Policy{ActiveScanning: true, MaxRate: 3, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+		Policy:     scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 3, MaxConcurrency: 2, MaxHosts: 1, AllowedPorts: []int{443}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
 	}
 	seed := scanner.Task{ID: "scan-http-task", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: parsedTargets[0], Port: 443, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: 10 * time.Second, AuthorizedScope: currentScope}
 	result := scanner.TaskResult{TaskID: seed.ID, ModuleID: seed.ModuleID, Target: seed.Target.Host, Port: seed.Port, Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "web-service", Type: "web_service", Address: "app.example.test:443", Metadata: map[string]any{"status_code": 401}}}}
@@ -745,6 +802,114 @@ func TestBuildAdaptiveAuthenticatedTasksRequiresCompletedRoutesAndExplicitScope(
 	tasks, _ = buildAdaptiveAuthenticatedTasks(plan, results)
 	if len(tasks) != 2 || tasks[0].InitialStatus != report.ExecutionDeniedScope || tasks[1].InitialStatus != report.ExecutionDeniedScope {
 		t.Fatalf("ordinary active scope authorized authenticated tasks: %#v", tasks)
+	}
+}
+
+func TestBuildAdaptiveObjectAccessTasksPairsSameRoleActorsOnDiscoveredGETRoutes(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "BOLA planner fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http"}},
+	}
+	routeTask := scanner.Task{ID: "route-discovery", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsed[0], Port: 443,
+		Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: authorized}
+	routeResult := scanner.TaskResult{TaskID: routeTask.ID, ModuleID: routeTask.ModuleID, Target: routeTask.Target.Host, Port: routeTask.Port, Status: report.ExecutionCompleted,
+		Assets: []report.Asset{
+			{ID: "orders-collection", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders", "parameters": []string{}, "parameter_locations": []string{}, "source": "openapi"}},
+			{ID: "order-detail", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders/{order_id}", "parameters": []string{"path:order_id"}, "parameter_locations": []string{"path"}, "source": "openapi"}},
+			{ID: "order-update", Type: "api_operation", Metadata: map[string]any{"method": "PUT", "path": "/api/orders/{order_id}", "parameters": []string{"path:order_id"}, "parameter_locations": []string{"path"}, "source": "openapi"}},
+		},
+	}
+	plan := scanner.Plan{ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{
+		{ID: "user_a", Role: "user", Type: "bearer-env"}, {ID: "user_b", Role: "user", Type: "cookie-env"}, {ID: "admin", Role: "admin", Type: "bearer-env"},
+	}, Tasks: []scanner.Task{routeTask}}
+	tasks, warnings := buildAdaptiveObjectAccessTasks(plan, map[string]scanner.TaskResult{routeTask.ID: routeResult})
+	if len(tasks) != 2 || len(warnings) != 0 {
+		t.Fatalf("object access tasks=%#v warnings=%#v; want two same-role owner tasks and no warning", tasks, warnings)
+	}
+	owners := map[string]bool{}
+	for _, task := range tasks {
+		owners[task.AuthActorID] = true
+		if task.ModuleID != "authenticated-object-access" || task.Action != scope.ActionAuthenticated || task.Method != "GET" || task.Category != "http" || task.AuthProfileID != "fixture-accounts" || task.AuthActorRole != "user" {
+			t.Fatalf("unsafe or unbound access-check task: %#v", task)
+		}
+		if len(task.AuthObjectProbes) != 1 || task.AuthObjectProbes[0] != (scanner.AuthObjectProbe{
+			ObjectSet: "orders", CollectionPath: "/api/orders", ObjectPathTemplate: "/api/orders/{order_id}", PathParameter: "order_id",
+		}) {
+			t.Fatalf("object route probe = %#v; want exact discovered GET collection/detail pair", task.AuthObjectProbes)
+		}
+	}
+	if !owners["user_a"] || !owners["user_b"] || owners["admin"] {
+		t.Fatalf("same-role owner tasks = %#v; admin or one actor was incorrectly selected", owners)
+	}
+
+	unauthorized := authorized
+	unauthorized.Policy.AuthenticatedAudit = false
+	deniedRoute := routeTask
+	deniedRoute.AuthorizedScope = unauthorized
+	deniedPlan := plan
+	deniedPlan.Tasks = []scanner.Task{deniedRoute}
+	denied, _ := buildAdaptiveObjectAccessTasks(deniedPlan, map[string]scanner.TaskResult{routeTask.ID: routeResult})
+	for _, task := range denied {
+		if task.InitialStatus != report.ExecutionDeniedScope {
+			t.Fatalf("object check escaped the explicit authenticated scope: %#v", task)
+		}
+	}
+}
+
+func TestBuildAdaptiveObjectAccessTasksKeepsOpenAPIRoutesBoundToTheirTarget(t *testing.T) {
+	parsedOrders, err := target.Parse("https://orders.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedProjects, err := target.Parse("https://projects.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "target-bound object access fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"orders.example.test", "projects.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 2,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http"}},
+	}
+	first := scanner.Task{ID: "orders-route", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsedOrders[0], Port: 443,
+		Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 2, AuthorizedScope: authorized}
+	second := first
+	second.ID = "projects-route"
+	second.Target = parsedProjects[0]
+	apiAssets := func(collection, detail, parameter string) []report.Asset {
+		return []report.Asset{
+			{Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": collection, "parameters": []string{}, "source": "openapi"}},
+			{Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": detail, "parameters": []string{"path:" + parameter}, "source": "openapi"}},
+		}
+	}
+	results := map[string]scanner.TaskResult{
+		first.ID:  {TaskID: first.ID, ModuleID: first.ModuleID, Target: first.Target.Host, Port: 443, Status: report.ExecutionCompleted, Assets: apiAssets("/api/orders", "/api/orders/{order_id}", "order_id")},
+		second.ID: {TaskID: second.ID, ModuleID: second.ModuleID, Target: second.Target.Host, Port: 443, Status: report.ExecutionCompleted, Assets: apiAssets("/api/projects", "/api/projects/{project_id}", "project_id")},
+	}
+	plan := scanner.Plan{ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{
+		{ID: "user_a", Role: "user", Type: "bearer-env"}, {ID: "user_b", Role: "user", Type: "bearer-env"},
+	}, Tasks: []scanner.Task{first, second}}
+	tasks, warnings := buildAdaptiveObjectAccessTasks(plan, results)
+	if len(tasks) != 4 || len(warnings) != 0 {
+		t.Fatalf("object tasks=%#v warnings=%#v; want two actors scoped to each of two targets", tasks, warnings)
+	}
+	for _, task := range tasks {
+		wantPrefix := "/api/orders"
+		if task.Target.Host == "projects.example.test" {
+			wantPrefix = "/api/projects"
+		}
+		if task.Target.Host != "orders.example.test" && task.Target.Host != "projects.example.test" {
+			t.Fatalf("object task target escaped route inventory: %#v", task)
+		}
+		if len(task.AuthObjectProbes) != 1 || !strings.HasPrefix(task.AuthObjectProbes[0].CollectionPath, wantPrefix) {
+			t.Fatalf("route pair crossed target boundary: %#v expected prefix %q", task, wantPrefix)
+		}
 	}
 }
 
@@ -915,7 +1080,23 @@ func TestAdaptiveWebStagesPersistBeforeRunningAndPassRouteParameters(t *testing.
 			if task.Method != "GET" || task.Target.Host != seed.Target.Host {
 				t.Errorf("route-discovery task escaped the scoped GET origin: %#v", task)
 			}
-			return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q", "token"}}}}}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted, Assets: []report.Asset{
+				{ID: "search", Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/search", "query_parameters": []string{"q", "token"}}},
+				{ID: "orders-collection", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders", "parameters": []string{}, "source": "openapi"}},
+				{ID: "order-detail", Type: "api_operation", Metadata: map[string]any{"method": "GET", "path": "/api/orders/{order_id}", "parameters": []string{"path:order_id"}, "source": "openapi"}},
+			}}
+		}),
+		"authenticated-web-observation": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+			if task.Action != scope.ActionAuthenticated || task.AuthActorID == "" {
+				t.Errorf("authenticated route task lost actor/scope metadata: %#v", task)
+			}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
+		}),
+		"authenticated-object-access": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
+			if task.Action != scope.ActionAuthenticated || task.AuthActorID == "" || len(task.AuthObjectProbes) != 1 {
+				t.Errorf("object-access task lost actor/route/scope metadata: %#v", task)
+			}
+			return scanner.ModuleResult{Status: report.ExecutionCompleted}
 		}),
 		"web-parameter-validation": scannerAdapterFunc(func(_ context.Context, task scanner.Task) scanner.ModuleResult {
 			validationTargets = append([]scanner.WebProbeTarget(nil), task.WebProbeTargets...)
@@ -925,14 +1106,17 @@ func TestAdaptiveWebStagesPersistBeforeRunningAndPassRouteParameters(t *testing.
 	store := &scanPersistenceProbe{}
 	budget := newScanFinalizationBudget(context.Background())
 	defer budget.Close()
-	plan, _, err := runAdaptiveWebStages(context.Background(), budget, store, "scan-adaptive-fixture", "eng-adaptive-fixture", 1, scanner.Plan{ProfileID: "blackbox-full", Targets: parsedTargets, MaxRate: 2, MaxConcurrency: 1, Tasks: []scanner.Task{seed}}, adapters, scanner.SchedulerLimits{Rate: 2, Concurrency: 1}, results, "test")
+	plan, _, err := runAdaptiveWebStages(context.Background(), budget, store, "scan-adaptive-fixture", "eng-adaptive-fixture", 1, scanner.Plan{
+		ProfileID: "blackbox-full", AuthProfileID: "fixture-accounts", AuthActors: []scanner.AuthActor{{ID: "user_a", Role: "user", Type: "bearer-env"}, {ID: "user_b", Role: "user", Type: "cookie-env"}},
+		Targets: parsedTargets, MaxRate: 2, MaxConcurrency: 1, Tasks: []scanner.Task{seed},
+	}, adapters, scanner.SchedulerLimits{Rate: 2, Concurrency: 1}, results, "test")
 	if err != nil {
 		t.Fatalf("runAdaptiveWebStages(): %v", err)
 	}
-	if store.planUpdates != 2 || !json.Valid(store.lastPlanJSON) {
+	if store.planUpdates != 4 || !json.Valid(store.lastPlanJSON) {
 		t.Fatalf("dynamic stages were not persisted before execution: updates=%d last=%s", store.planUpdates, store.lastPlanJSON)
 	}
-	if len(plan.Tasks) != 3 || len(validationTargets) != 1 || validationTargets[0].Method != "GET" || validationTargets[0].Parameter != "q" || validationTargets[0].MarkerAllowed {
+	if len(plan.Tasks) != 7 || len(validationTargets) != 1 || validationTargets[0].Method != "GET" || validationTargets[0].Parameter != "q" || validationTargets[0].MarkerAllowed {
 		t.Fatalf("adaptive handoff did not execute a bounded GET validation: tasks=%#v targets=%#v", plan.Tasks, validationTargets)
 	}
 	if len(plan.Warnings) != 1 || !strings.Contains(plan.Warnings[0], "skipped 1 discovered candidate") || strings.Contains(plan.Warnings[0], "token") {
@@ -944,7 +1128,19 @@ func TestAdaptiveWebStagesPersistBeforeRunningAndPassRouteParameters(t *testing.
 	if _, ok := results[plan.Tasks[1].ID]; !ok {
 		t.Fatalf("route discovery result was not retained: results=%#v", results)
 	}
-	if _, ok := results[plan.Tasks[2].ID]; !ok {
+	objectAccessResults := 0
+	for _, task := range plan.Tasks {
+		if task.ModuleID == "authenticated-object-access" {
+			objectAccessResults++
+			if _, ok := results[task.ID]; !ok {
+				t.Fatalf("object-access result was not retained: task=%#v results=%#v", task, results)
+			}
+		}
+	}
+	if objectAccessResults != 2 {
+		t.Fatalf("adaptive object-access task count=%d; want one owner task per same-role actor", objectAccessResults)
+	}
+	if _, ok := results[plan.Tasks[len(plan.Tasks)-1].ID]; !ok {
 		t.Fatalf("parameter validation result was not retained: results=%#v", results)
 	}
 }

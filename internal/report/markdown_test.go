@@ -99,6 +99,44 @@ func TestMarkdownReportVariantsAndLanguages(t *testing.T) {
 	}
 }
 
+func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testing.T) {
+	input := sampleReport()
+	input.Findings = []Finding{{
+		ID: "object-candidate", Title: "Cross-account object access needs manual review",
+		Description: "A same-role peer actor fetched an object absent from its own collection, and the bounded detail response matched the owner's response. This is a candidate only: the application may intentionally expose shared objects, and PENTAGRA cannot infer ownership policy from these responses.",
+		Rationale:   "peer detail returned the same object identifier and canonical response; ownership policy needs manual confirmation",
+		Category:    "access-control", Severity: "low", CWE: "CWE-639", Asset: "https://app.example.test/api/orders/{order_id}",
+		EvidenceID: "object-evidence", EvidenceIDs: []string{"object-evidence"},
+		VerificationStatus: VerificationUnverified, Classification: FindingPotentialIssue,
+		Impact:      "If the resource is intended to be private to its owner, another authenticated account may be able to read it by object identifier.",
+		Remediation: "Confirm the intended sharing policy and enforce object ownership or explicit authorization on every object-level read.",
+	}}
+	input.Evidence = append(input.Evidence, Evidence{ID: "object-evidence", Kind: "authenticated_object_access_comparison", Summary: "Bounded same-role authenticated GET comparison; response bodies and raw object identifiers were not retained"})
+	var russian bytes.Buffer
+	if err := WriteMarkdownWithOptions(&russian, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageRussian}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(ru): %v", err)
+	}
+	for _, expected := range []string{
+		"Проверка межаккаунтного доступа к объекту требует ручного анализа",
+		"Это только кандидат: приложение может намеренно открывать общие объекты",
+		"Проверьте ожидаемую политику общего доступа и контролируйте владение объектом",
+	} {
+		if !strings.Contains(russian.String(), expected) {
+			t.Errorf("Russian technical report omitted localized object-access text %q: %s", expected, russian.String())
+		}
+	}
+	if strings.Contains(russian.String(), "Cross-account object access needs manual review") {
+		t.Fatalf("Russian report retained the generated English object-access title: %s", russian.String())
+	}
+	var bilingual bytes.Buffer
+	if err := WriteMarkdownWithOptions(&bilingual, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(all): %v", err)
+	}
+	if !strings.Contains(bilingual.String(), "Cross\\-account object access needs manual review") || !strings.Contains(bilingual.String(), "Проверка межаккаунтного доступа к объекту требует ручного анализа") {
+		t.Fatalf("bilingual report omitted one generated object-access language: %s", bilingual.String())
+	}
+}
+
 func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t *testing.T) {
 	input := sampleReport()
 	input.Coverage = &CoverageSummary{
@@ -110,7 +148,7 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		"Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw",
 	}
 	input.Warnings = []string{
-		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.",
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.",
 		"No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled.",
 		"web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies.",
 		"Web parameter validation was not scheduled because no eligible safe GET parameters were found.",
@@ -145,8 +183,8 @@ func TestLocalizedMarkdownTranslatesKnownGeneratedTextAndPreservesUnknownText(t 
 		englishCheckReason    = "execution prerequisite was unavailable"
 		russianCheckReason    = "Предварительное условие выполнения недоступно."
 		unknownTargetText     = "Target-provided note: module was explicitly excluded for https://target.example/path?mode=raw"
-		englishAdaptiveGap    = "This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested."
-		russianAdaptiveGap    = "Профиль выполняет проверки DNS/TLS/HTTP в scope, адаптивное обнаружение маршрутов через GET, дифференциальные SQLi-пробы и проверки отражения XSS. Для безопасных POST-форм с подходящими текстовыми полями инертный маркер используется после read-only обнаружения и проверки маршрута, если POST разрешён в scope и при возобновлении переданы --allow-post и точный обнаруженный путь через --allow-post-route. Активные правила ZAP, аутентифицированные проверки BOLA/BFLA и профильные проверки не-веб сервисов пока не тестировались."
+		englishAdaptiveGap    = "This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested."
+		russianAdaptiveGap    = "Профиль выполняет проверки DNS/TLS/HTTP, адаптивное обнаружение маршрутов через GET и read-only SQLi/XSS. Одобренные POST-маркеры требуют отдельного разрешения scope и повторного согласия при возобновлении. Если --auth-profile содержит как минимум двух поддерживаемых учётных записей одной роли и обнаружена поддерживаемая OpenAPI GET-пара коллекции и объекта, PENTAGRA выполняет ограниченные сравнения между учётными записями и сообщает только неподтверждённые кандидаты BOLA, когда объект отсутствует в коллекции соседней учётной записи, но возвращается с тем же идентификатором и каноническим ответом. Политику владения нельзя вывести из ответов; BFLA не проверяется. Активные правила ZAP и профильные проверки не-веб протоколов пока не тестировались."
 		englishNoHTTP         = "No scoped HTTP service evidence was available; route discovery and parameter validation were not scheduled."
 		russianNoHTTP         = "Нет свидетельств доступного HTTP-сервиса в scope; обнаружение маршрутов и проверка параметров не запускались."
 		englishSkipped        = "web parameter validation skipped 3 discovered candidate(s) by the GET-only, path-safety, scope, and candidate-limit policies."

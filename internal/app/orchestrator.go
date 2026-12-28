@@ -1011,9 +1011,6 @@ func registerAuthenticatedWebAdapter(adapters map[string]scanner.Adapter, depend
 	if adapters == nil {
 		adapters = make(map[string]scanner.Adapter)
 	}
-	if adapters["authenticated-web-observation"] != nil {
-		return adapters
-	}
 	adapter := webdiscoveryadapter.Adapter{AuthProfile: dependencies.AuthProfile, CredentialLookup: credentialLookup(dependencies)}
 	switch routeAdapter := adapters["web-route-discovery"].(type) {
 	case webdiscoveryadapter.Adapter:
@@ -1031,7 +1028,12 @@ func registerAuthenticatedWebAdapter(adapters map[string]scanner.Adapter, depend
 			adapter.ResponseHeaderWait = routeAdapter.ResponseHeaderWait
 		}
 	}
-	adapters["authenticated-web-observation"] = adapter
+	if adapters["authenticated-web-observation"] == nil {
+		adapters["authenticated-web-observation"] = adapter
+	}
+	if adapters["authenticated-object-access"] == nil {
+		adapters["authenticated-object-access"] = adapters["authenticated-web-observation"]
+	}
 	return adapters
 }
 
@@ -1595,6 +1597,7 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 			return buildAdaptiveWebRouteStage(plan, results)
 		}},
 		{name: "authenticated-web-observation", build: buildAdaptiveAuthenticatedTasks},
+		{name: "authenticated-object-access", build: buildAdaptiveObjectAccessTasks},
 		{name: "web-parameter-validation", build: buildAdaptiveWebValidationTasks},
 	} {
 		newTasks, warnings := stage.build(plan, results)
@@ -1645,7 +1648,7 @@ func buildAdaptiveAuthenticatedTasks(plan scanner.Plan, results map[string]scann
 	const maxAuthenticatedObservationTasks = 256
 	routeTasks := make([]scanner.Task, 0)
 	for _, task := range plan.Tasks {
-		if task.ModuleID != "web-route-discovery" {
+		if task.ModuleID != "web-route-discovery" || task.Action != scope.ActionActive || task.Category != "http" || !strings.EqualFold(task.Method, "GET") || !task.Target.Networkable() {
 			continue
 		}
 		result, ok := results[task.ID]
@@ -1701,12 +1704,254 @@ func buildAdaptiveAuthenticatedTasks(plan scanner.Plan, results map[string]scann
 	return tasks, warnings
 }
 
+func buildAdaptiveObjectAccessTasks(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
+	if plan.ProfileID != "blackbox-full" || plan.AuthProfileID == "" || len(plan.AuthActors) < 2 {
+		return nil, nil
+	}
+	const maxAuthenticatedObjectAccessTasks = 128
+	type apiRoute struct {
+		path   string
+		params map[string]struct{}
+	}
+	routesByTask := make(map[string]map[string]apiRoute)
+	routeTasks := make([]scanner.Task, 0)
+	for _, task := range plan.Tasks {
+		if task.ModuleID != "web-route-discovery" || task.Action != scope.ActionActive || task.Category != "http" || !strings.EqualFold(task.Method, "GET") || !task.Target.Networkable() {
+			continue
+		}
+		result, ok := results[task.ID]
+		if !ok || result.TaskID != task.ID || result.ModuleID != task.ModuleID || result.Target != task.Target.Host || (result.Port > 0 && result.Port != task.Port) || (result.Status != report.ExecutionCompleted && result.Status != report.ExecutionPartial) {
+			continue
+		}
+		routeTasks = append(routeTasks, task)
+		routes := make(map[string]apiRoute)
+		for _, asset := range result.Assets {
+			if asset.Type != "api_operation" {
+				continue
+			}
+			method, _ := asset.Metadata["method"].(string)
+			path, _ := asset.Metadata["path"].(string)
+			source, _ := asset.Metadata["source"].(string)
+			if source != "openapi" || !strings.EqualFold(strings.TrimSpace(method), "GET") || !safeAuthenticatedObjectPath(path, true) {
+				continue
+			}
+			parameters := make(map[string]struct{})
+			for _, parameter := range metadataStringList(asset.Metadata["parameters"]) {
+				place, name, found := strings.Cut(parameter, ":")
+				if found && strings.EqualFold(strings.TrimSpace(place), "path") {
+					parameters[strings.TrimSpace(name)] = struct{}{}
+				}
+			}
+			routes[path] = apiRoute{path: path, params: parameters}
+		}
+		routesByTask[task.ID] = routes
+	}
+	if len(routeTasks) == 0 {
+		return nil, []string{"No completed scoped web route inventory was available; authenticated object-access comparisons were not scheduled."}
+	}
+	actorsByRole := make(map[string][]scanner.AuthActor)
+	unsupportedActors := 0
+	for _, actor := range plan.AuthActors {
+		if actor.Type != "bearer-env" && actor.Type != "cookie-env" {
+			unsupportedActors++
+			continue
+		}
+		actorsByRole[actor.Role] = append(actorsByRole[actor.Role], actor)
+	}
+	roles := make([]string, 0, len(actorsByRole))
+	for role, actors := range actorsByRole {
+		if len(actors) > 1 {
+			sort.Slice(actors, func(i, j int) bool { return actors[i].ID < actors[j].ID })
+			actorsByRole[role] = actors
+			roles = append(roles, role)
+		}
+	}
+	sort.Strings(roles)
+	warnings := make([]string, 0, 3)
+	if unsupportedActors > 0 {
+		warnings = append(warnings, fmt.Sprintf("%d auth-profile actor(s) use an unsupported authentication type; object-access comparisons were not scheduled for them.", unsupportedActors))
+	}
+	if len(roles) == 0 {
+		warnings = append(warnings, "At least two supported actors with the same role are required for automatic BOLA comparison; this area was not tested.")
+		return nil, warnings
+	}
+
+	type objectRoute struct {
+		collection string
+		detail     string
+		parameter  string
+		objectSet  string
+	}
+	tasks := make([]scanner.Task, 0)
+	pairedRoutes := 0
+	pairedSources := 0
+	for _, source := range routeTasks {
+		routes := routesByTask[source.ID]
+		objectRoutes := make([]objectRoute, 0)
+		seenRoutes := make(map[string]struct{})
+		for _, detail := range routes {
+			collectionPath, parameter, ok := authenticatedObjectDetailRoute(detail.path)
+			if !ok {
+				continue
+			}
+			if _, exists := detail.params[parameter]; !exists {
+				continue
+			}
+			if _, exists := routes[collectionPath]; !exists {
+				continue
+			}
+			objectSet := strings.TrimPrefix(collectionPath[strings.LastIndex(collectionPath, "/"):], "/")
+			key := collectionPath + "\x00" + detail.path + "\x00" + parameter
+			if _, exists := seenRoutes[key]; exists {
+				continue
+			}
+			seenRoutes[key] = struct{}{}
+			objectRoutes = append(objectRoutes, objectRoute{collection: collectionPath, detail: detail.path, parameter: parameter, objectSet: objectSet})
+		}
+		sort.Slice(objectRoutes, func(i, j int) bool {
+			if objectRoutes[i].collection != objectRoutes[j].collection {
+				return objectRoutes[i].collection < objectRoutes[j].collection
+			}
+			return objectRoutes[i].detail < objectRoutes[j].detail
+		})
+		pairedRoutes += len(objectRoutes)
+		if len(objectRoutes) > 0 {
+			pairedSources++
+		}
+		for _, objectRoute := range objectRoutes {
+			for _, role := range roles {
+				for _, owner := range actorsByRole[role] {
+					if len(tasks) >= maxAuthenticatedObjectAccessTasks {
+						warnings = append(warnings, "Authenticated object-access task limit reached; remaining route/actor comparisons were not tested.")
+						return tasks, warnings
+					}
+					task := scanner.Task{
+						ID:       adaptiveTaskID("authenticated-object-access", source.ID, plan.AuthProfileID, owner.ID, objectRoute.collection, objectRoute.detail),
+						ModuleID: "authenticated-object-access", ModuleVersion: "0.1.0", ProfileID: plan.ProfileID,
+						Target: source.Target, Port: source.Port, Action: scope.ActionAuthenticated, Method: "GET", Category: "http",
+						Rate: source.Rate, Concurrency: source.Concurrency, HostsRequested: source.HostsRequested,
+						MaxDiscoveredHosts: source.MaxDiscoveredHosts, MaxResolvedAddresses: source.MaxResolvedAddresses,
+						AuthProfileID: plan.AuthProfileID, AuthActorID: owner.ID, AuthActorRole: owner.Role, AuthActorType: owner.Type,
+						AuthObjectProbes: []scanner.AuthObjectProbe{{ObjectSet: objectRoute.objectSet, CollectionPath: objectRoute.collection, ObjectPathTemplate: objectRoute.detail, PathParameter: objectRoute.parameter}},
+						Preset:           source.Preset, Timeout: source.Timeout, AuthorizedScope: source.AuthorizedScope,
+					}
+					if err := task.AuthorizedScope.Authorize(scope.Request{Host: task.Target.Host, Port: task.Port, Action: task.Action, Category: task.Category, Method: task.Method, Rate: task.Rate, Concurrency: task.Concurrency, HostsRequested: max(1, task.HostsRequested), At: time.Now()}); err != nil {
+						task.InitialStatus = report.ExecutionDeniedScope
+						task.InitialReason = "authenticated object-access comparison is outside the explicitly authorized scope"
+					}
+					tasks = append(tasks, task)
+				}
+			}
+		}
+	}
+	if pairedRoutes == 0 {
+		warnings = append(warnings, "No supported OpenAPI GET collection/detail route pairs were found; authenticated object-access comparisons were not tested.")
+	} else if pairedSources < len(routeTasks) {
+		warnings = append(warnings, "Some scoped web origins had no supported OpenAPI GET collection/detail pair; object-access comparisons were not scheduled for those origins.")
+	}
+	return tasks, warnings
+}
+
+func metadataStringList(value any) []string {
+	switch values := value.(type) {
+	case []string:
+		return append([]string(nil), values...)
+	case []any:
+		result := make([]string, 0, len(values))
+		for _, item := range values {
+			if text, ok := item.(string); ok {
+				result = append(result, text)
+			}
+		}
+		return result
+	default:
+		return nil
+	}
+}
+
+func safeAuthenticatedObjectPath(raw string, allowTemplate bool) bool {
+	path := strings.TrimSpace(raw)
+	if path == "" || len(path) > 512 || !strings.HasPrefix(path, "/") || strings.ContainsAny(path, "?#%\\") || strings.Contains(path, "//") || strings.Contains(path, "://") {
+		return false
+	}
+	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
+		if segment == "" || segment == "." || segment == ".." {
+			return false
+		}
+		if strings.HasPrefix(segment, "{") && strings.HasSuffix(segment, "}") {
+			parameter := segment[1 : len(segment)-1]
+			if !allowTemplate || len(segment) < 3 || strings.ContainsAny(parameter, "{}") || !validAuthObjectParameter(parameter) || isSensitiveAuthObjectPathSegment(parameter) {
+				return false
+			}
+			continue
+		}
+		for _, character := range segment {
+			if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || strings.ContainsRune("._~-", character)) {
+				return false
+			}
+		}
+		if isSensitiveAuthObjectPathSegment(segment) {
+			return false
+		}
+	}
+	return true
+}
+
+func validAuthObjectParameter(value string) bool {
+	if len(value) == 0 || len(value) > 64 || !(value[0] >= 'a' && value[0] <= 'z' || value[0] >= 'A' && value[0] <= 'Z') {
+		return false
+	}
+	for _, character := range value[1:] {
+		if !(character >= 'a' && character <= 'z' || character >= 'A' && character <= 'Z' || character >= '0' && character <= '9' || character == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isSensitiveAuthObjectPathSegment(segment string) bool {
+	var normalized strings.Builder
+	for index, character := range segment {
+		if index > 0 && character >= 'A' && character <= 'Z' {
+			previous := segment[index-1]
+			if previous >= 'a' && previous <= 'z' || previous >= '0' && previous <= '9' {
+				normalized.WriteByte('_')
+			}
+		}
+		normalized.WriteRune(character)
+	}
+	for _, part := range strings.FieldsFunc(strings.ToLower(normalized.String()), func(r rune) bool { return r == '_' || r == '-' }) {
+		switch part {
+		case "token", "secret", "password", "passwd", "session", "sid", "auth", "credential", "key", "checkout", "purchase", "payment", "transfer", "delete", "remove", "unsubscribe", "logout", "send", "invite", "confirm", "activate", "update", "edit", "create", "add", "cancel":
+			return true
+		}
+	}
+	return false
+}
+
+func authenticatedObjectDetailRoute(path string) (collectionPath, parameter string, ok bool) {
+	if !safeAuthenticatedObjectPath(path, true) {
+		return "", "", false
+	}
+	segments := strings.Split(strings.Trim(path, "/"), "/")
+	if len(segments) < 2 {
+		return "", "", false
+	}
+	last := segments[len(segments)-1]
+	if !strings.HasPrefix(last, "{") || !strings.HasSuffix(last, "}") {
+		return "", "", false
+	}
+	parameter = last[1 : len(last)-1]
+	collectionPath = "/" + strings.Join(segments[:len(segments)-1], "/")
+	return collectionPath, parameter, safeAuthenticatedObjectPath(collectionPath, false)
+}
+
 func applyProfileCoverageNotes(plan *scanner.Plan) {
 	if plan == nil || plan.ProfileID != "blackbox-full" {
 		return
 	}
 	plan.Warnings = appendUniqueStrings(plan.Warnings,
-		"This profile currently runs scoped DNS/TLS/HTTP checks, adaptive GET route, SQLi-differential, and XSS-reflection checks, plus an inert marker on one eligible text field per safe POST form only after read-only route discovery, when scope allows POST, and a resume supplies --allow-post and an exact discovered route through --allow-post-route. Active ZAP rules, authenticated BOLA/BFLA, and non-web protocol-specific audits remain not tested.")
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred and BFLA is not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.")
 }
 
 func buildAdaptiveWebRouteStage(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
@@ -1842,7 +2087,7 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 		if _, isStatic := staticIDs[task.ID]; isStatic {
 			continue
 		}
-		if task.ModuleID == "web-route-discovery" || task.ModuleID == "authenticated-web-observation" || task.ModuleID == "web-parameter-validation" {
+		if task.ModuleID == "web-route-discovery" || task.ModuleID == "authenticated-web-observation" || task.ModuleID == "authenticated-object-access" || task.ModuleID == "web-parameter-validation" {
 			persistedAdaptiveIDs[task.ID] = struct{}{}
 			hasSavedAdaptiveWork = true
 		}
@@ -1916,8 +2161,11 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 	authenticatedPlan.Tasks = routeTasks
 	authenticatedTasks, authenticatedWarnings := buildAdaptiveAuthenticatedTasks(authenticatedPlan, results)
 	warnings = appendUniqueStrings(warnings, authenticatedWarnings...)
+	objectAccessTasks, objectAccessWarnings := buildAdaptiveObjectAccessTasks(authenticatedPlan, results)
+	warnings = appendUniqueStrings(warnings, objectAccessWarnings...)
 	derived := append([]scanner.Task(nil), generatedRouteTasks...)
 	derived = append(derived, authenticatedTasks...)
+	derived = append(derived, objectAccessTasks...)
 	derived = append(derived, validationTasks...)
 	if legacyAdaptiveWork {
 		// Do not introduce new adaptive work while resuming a legacy profile.
@@ -2414,7 +2662,7 @@ func scanConfigurationDigest(plan scanner.Plan) string {
 
 func isAdaptiveBlackboxModule(moduleID string) bool {
 	switch moduleID {
-	case "web-route-discovery", "authenticated-web-observation", "web-parameter-validation":
+	case "web-route-discovery", "authenticated-web-observation", "authenticated-object-access", "web-parameter-validation":
 		return true
 	default:
 		return false

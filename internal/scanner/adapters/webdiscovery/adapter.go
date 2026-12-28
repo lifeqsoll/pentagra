@@ -33,21 +33,22 @@ import (
 )
 
 const (
-	moduleID                         = "web-route-discovery"
-	authenticatedObservationModuleID = "authenticated-web-observation"
-	methodGET                        = http.MethodGet
-	defaultMaxPages                  = 40
-	maxPagesHardLimit                = 250
-	defaultMaxDepth                  = 2
-	maxDepthHardLimit                = 8
-	defaultResponseBytes             = 1 << 20
-	maxResponseBytes                 = 4 << 20
-	maxOpenAPIOperations             = 2000
-	maxRedirects                     = 4
-	maxHTMLNodes                     = 12000
-	maxHTMLItems                     = 2000
-	maxOpenAPIPaths                  = 5000
-	maxResponseHeader                = 64 << 10
+	moduleID                          = "web-route-discovery"
+	authenticatedObservationModuleID  = "authenticated-web-observation"
+	authenticatedObjectAccessModuleID = "authenticated-object-access"
+	methodGET                         = http.MethodGet
+	defaultMaxPages                   = 40
+	maxPagesHardLimit                 = 250
+	defaultMaxDepth                   = 2
+	maxDepthHardLimit                 = 8
+	defaultResponseBytes              = 1 << 20
+	maxResponseBytes                  = 4 << 20
+	maxOpenAPIOperations              = 2000
+	maxRedirects                      = 4
+	maxHTMLNodes                      = 12000
+	maxHTMLItems                      = 2000
+	maxOpenAPIPaths                   = 5000
+	maxResponseHeader                 = 64 << 10
 )
 
 // Resolver is injectable so discovery can be tested with synthetic addresses.
@@ -94,9 +95,11 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 		ctx = context.Background()
 	}
 	result := scanner.ModuleResult{Status: report.ExecutionCompleted}
-	authenticated := task.ModuleID == authenticatedObservationModuleID
+	authenticated := task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID
+	objectAccess := task.ModuleID == authenticatedObjectAccessModuleID
 	validAction := task.Action == scope.ActionActive && !authenticated || task.Action == scope.ActionAuthenticated && authenticated
-	if task.ModuleID != moduleID && !authenticated || !validAction || task.Category != "http" || !strings.EqualFold(task.Method, methodGET) || !task.Target.Networkable() {
+	validModule := task.ModuleID == moduleID || task.ModuleID == authenticatedObservationModuleID || objectAccess
+	if !validModule || !validAction || task.Category != "http" || !strings.EqualFold(task.Method, methodGET) || !task.Target.Networkable() {
 		return scanner.ModuleResult{Status: report.ExecutionDeniedScope, Reason: "route discovery requires a scoped active HTTP GET task"}
 	}
 	if authenticated && (adapter.AuthProfile == nil || adapter.AuthProfile.ID != task.AuthProfileID || adapter.CredentialLookup == nil || !hasActor(*adapter.AuthProfile, task.AuthActorID, task.AuthActorRole, task.AuthActorType)) {
@@ -133,6 +136,9 @@ func (adapter Adapter) Run(ctx context.Context, task scanner.Task) scanner.Modul
 	addresses, status, reason := adapter.authorizedAddresses(probeCtx, task, task.Target.Host, port)
 	if status != "" {
 		return scanner.ModuleResult{Status: status, Reason: reason}
+	}
+	if objectAccess {
+		return adapter.runAuthenticatedObjectAccess(probeCtx, task, base, addresses, maxBody)
 	}
 	origin := normalizedOrigin(base)
 	queue := []crawlItem{{url: base, depth: 0}}
@@ -432,7 +438,7 @@ func (adapter Adapter) doPinnedGET(ctx context.Context, task scanner.Task, endpo
 	request.Header.Set("Accept", "text/html, application/json, application/yaml, text/yaml;q=0.9, */*;q=0.1")
 	request.Header.Set("Accept-Encoding", "identity")
 	request.Header.Set("User-Agent", "PENTAGRA-route-discovery")
-	if task.ModuleID == authenticatedObservationModuleID {
+	if task.ModuleID == authenticatedObservationModuleID || task.ModuleID == authenticatedObjectAccessModuleID {
 		if err := adapter.AuthProfile.ApplyReadOnlyCredentials(task.AuthActorID, request, adapter.CredentialLookup); err != nil {
 			return safeResponse{}, errors.New("auth-profile credentials could not be applied to the scoped request")
 		}

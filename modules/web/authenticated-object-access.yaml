@@ -1,0 +1,27 @@
+id: authenticated-object-access
+version: 0.1.0
+description: Bounded same-role GET object-access comparison from discovered OpenAPI collection/detail pairs; reports candidates only and does not infer ownership policy.
+status: implemented
+opt_in: true
+dependencies: [web-route-discovery]
+applicable_profiles: [blackbox-full]
+required_tools: []
+permissions: [network:authenticated, scope:explicit]
+risk_level: medium
+activity: active
+timeout: 5m
+rate_limit: 4
+input_schema:
+  type: object
+  required: [target, port, actor_id, object_route_pairs]
+  properties:
+    target: {type: string}
+    port: {type: integer}
+    actor_id: {type: string}
+    object_route_pairs: {type: array}
+output_schema:
+  type: object
+  properties:
+    comparisons: {type: array}
+    findings: {type: array}
+    evidence: {type: array}
