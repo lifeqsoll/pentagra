@@ -658,6 +658,9 @@ func TestReportCommandExportsArchivedAuditAttempt(t *testing.T) {
 	if attempt, err := db.BeginScanAttempt(ctx, scan.ID, "scope-fixture", "config-fixture", report.ReportSchemaVersion); err != nil || attempt != 2 {
 		t.Fatalf("begin next audit attempt = %d, %v", attempt, err)
 	}
+	if out, err := runCommand(t, "report", "--scan-id", scan.ID, "--list-attempts"); err != nil || !strings.Contains(out, "| 1 | paused | archived |") || !strings.Contains(out, "| 2 | running | missing |") {
+		t.Fatalf("list before the next report = %q, %v", out, err)
+	}
 	second := report.Report{ID: scan.ID, GeneratedAt: time.Now().UTC(), Title: "Completed snapshot", ExecutionStatus: report.ExecutionCompleted, Reproducibility: report.Reproducibility{AttemptNumber: 2}}
 	if err := db.PersistScanReport(ctx, scan.ID, scan.EngagementID, second); err != nil {
 		t.Fatal(err)
@@ -665,6 +668,14 @@ func TestReportCommandExportsArchivedAuditAttempt(t *testing.T) {
 	first.Title = "Stale write"
 	if err := db.PersistScanReport(ctx, scan.ID, scan.EngagementID, first); err == nil {
 		t.Fatal("an older attempt replaced the current report")
+	}
+	if err := db.UpdateScanStatus(ctx, scan.ID, "completed", time.Now().UTC(), []byte(`{}`)); err != nil {
+		t.Fatal(err)
+	}
+	other := scan
+	other.ID, other.Status = "scan-history-other", "running"
+	if err := db.CreateScan(ctx, other); err != nil {
+		t.Fatal(err)
 	}
 	for _, tc := range []struct {
 		args []string
@@ -685,6 +696,25 @@ func TestReportCommandExportsArchivedAuditAttempt(t *testing.T) {
 	}
 	if _, err := runCommand(t, "report", "--scan-id", scan.ID, "--attempt", "3"); err == nil || !strings.Contains(err.Error(), "no saved report for attempt 3") {
 		t.Fatalf("missing attempt error = %v", err)
+	}
+	out, err := runCommand(t, "report", "--scan-id", scan.ID, "--list-attempts", "--format", "json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entries []struct {
+		AttemptNumber int        `json:"attempt_number"`
+		Report        string     `json:"report"`
+		Status        string     `json:"status"`
+		CompletedAt   *time.Time `json:"completed_at"`
+	}
+	if err := json.Unmarshal([]byte(out), &entries); err != nil || len(entries) != 2 || entries[0].AttemptNumber != 1 || entries[0].Report != "archived" || entries[1].AttemptNumber != 2 || entries[1].Report != "current" || entries[1].Status != "completed" || entries[1].CompletedAt == nil {
+		t.Fatalf("list after saving the next report = %q, %v", out, err)
+	}
+	if _, err := runCommand(t, "report", "--scan-id", scan.ID, "--list-attempts", "--attempt", "1"); err == nil || !strings.Contains(err.Error(), "cannot be used with --attempt") {
+		t.Fatalf("conflicting list and attempt error = %v", err)
+	}
+	if out, err := runCommand(t, "report", "--scan-id", other.ID, "--list-attempts"); err != nil || !strings.Contains(out, "| 1 | running | missing |") || strings.Contains(out, "archived") {
+		t.Fatalf("list for the other scan = %q, %v", out, err)
 	}
 }
 

@@ -32,6 +32,9 @@ func TestAttemptReportSurvivesUpgradeAndArchivesAtomically(t *testing.T) {
 	if saved, err := store.GetScanAttemptReport(ctx, scan.ID, 1); err != nil || saved.Title != first.Title {
 		t.Fatalf("read current attempt from v7 schema = %q, %v", saved.Title, err)
 	}
+	if entries, err := store.ListAttemptReports(ctx, scan.ID); err != nil || len(entries) != 1 || entries[0].AttemptNumber != 1 || entries[0].Report != "current" {
+		t.Fatalf("list reports before v8 = %#v, %v", entries, err)
+	}
 	if err := applyMigrations(db, schemaMigrations); err != nil {
 		t.Fatal(err)
 	}
@@ -53,5 +56,8 @@ func TestAttemptReportSurvivesUpgradeAndArchivesAtomically(t *testing.T) {
 	}
 	if err := db.QueryRow(`SELECT COUNT(*) FROM scan_attempt_reports WHERE scan_id=? AND attempt_number=1`, scan.ID).Scan(&archived); err != nil || archived != 1 {
 		t.Fatalf("expected one previous snapshot, got %d, error %v", archived, err)
+	}
+	if entries, err := store.ListAttemptReports(ctx, scan.ID); err != nil || len(entries) != 2 || entries[0].Report != "archived" || entries[1].Report != "missing" {
+		t.Fatalf("list archived and missing reports = %#v, %v", entries, err)
 	}
 }

@@ -489,3 +489,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - Localized technical Markdown joins repeated check IDs to their specific module execution. Module and tool versions are separate. Evidence rows include the recorded collector and structured rule identifiers when present, along with the existing evidence ID and timestamp.
 - Bilingual fixtures cover repeated check IDs, distinct module versions, linked evidence, and table column counts. A sensitive-evidence fixture covers rule and template fields so their display retains the existing redaction boundary.
+
+### 2026-12-29 — Block 8 read-only attempt list
+
+- `report --scan-id SCAN_ID --list-attempts` lists attempt state, timestamps, and whether its report is current, archived, or missing. The attempt list and snapshot locations come from a single read-only SQLite transaction. The CLI renders Markdown or JSON.
+- Fixtures verify archived and missing entries while a later attempt runs, its current snapshot after completion, and current-report discovery before migration 8. This adds archive navigation from the CLI. Starting a linked pass and the full terminal workflow remain open.

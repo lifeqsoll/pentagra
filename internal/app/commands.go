@@ -540,13 +540,20 @@ func newAuthProfileCommand() *cobra.Command {
 func newReportCommand() *cobra.Command {
 	var input, scanID, outputPath, format, variant, language string
 	var attempt int
+	var listAttempts bool
 	command := &cobra.Command{
 		Use:   "report",
-		Short: "Export a saved audit or validate and export a JSON report",
+		Short: "List audit attempts or export a report",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if (input == "") == (scanID == "") {
 				return errors.New("report requires exactly one of --input or --scan-id")
+			}
+			if listAttempts {
+				if scanID == "" || cmd.Flags().Changed("attempt") || outputPath != "" || variant != "" || language != "" {
+					return errors.New("--list-attempts requires --scan-id and cannot be used with --attempt, --output, --variant, or --language")
+				}
+				return writeAuditAttemptList(cmd, scanID, strings.ToLower(format))
 			}
 			if cmd.Flags().Changed("attempt") && (scanID == "" || attempt < 1) {
 				return errors.New("--attempt requires --scan-id and a positive attempt number")
@@ -611,11 +618,47 @@ func newReportCommand() *cobra.Command {
 	command.Flags().StringVar(&input, "input", "", "Path to the existing JSON report")
 	command.Flags().StringVar(&scanID, "scan-id", "", "Read a saved report by scan ID")
 	command.Flags().IntVar(&attempt, "attempt", 0, "Attempt number to export (default: latest saved report)")
+	command.Flags().BoolVar(&listAttempts, "list-attempts", false, "List attempts and report availability for the selected scan")
 	command.Flags().StringVarP(&outputPath, "output", "o", "", "Output path; existing files are never overwritten")
 	command.Flags().StringVar(&format, "format", "markdown", "Output format: markdown or json")
 	command.Flags().StringVar(&variant, "variant", "", "Markdown report variant: client, technical, or both")
 	command.Flags().StringVar(&language, "language", "", "Markdown report language: ru, en, or all")
 	return command
+}
+
+func writeAuditAttemptList(cmd *cobra.Command, scanID, format string) error {
+	if format != "json" && format != "markdown" && format != "md" {
+		return fmt.Errorf("unsupported attempt list format %q; use markdown or json", format)
+	}
+	store, err := openSavedDatabase(storage.OpenReadOnly)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	entries, err := store.ListAttemptReports(cmd.Context(), scanID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("no saved attempts for that scan")
+	}
+	if err != nil {
+		return err
+	}
+	out := cmd.OutOrStdout()
+	if format == "json" {
+		return writeJSON(out, entries)
+	}
+	if _, err := fmt.Fprintln(out, "| Attempt | Status | Report | Started (UTC) | Finished (UTC) |\n|---:|---|---|---|---|"); err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		completed := "—"
+		if entry.CompletedAt != nil {
+			completed = entry.CompletedAt.UTC().Format(time.RFC3339)
+		}
+		if _, err := fmt.Fprintf(out, "| %d | %s | %s | %s | %s |\n", entry.AttemptNumber, entry.Status, entry.Report, entry.StartedAt.UTC().Format(time.RFC3339), completed); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func readImportedReport(input string) (report.Report, error) {

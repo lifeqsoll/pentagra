@@ -243,10 +243,16 @@ func (store *Store) BeginScanAttempt(ctx context.Context, scanID, scopeReference
 }
 
 func (store *Store) ListScanAttempts(ctx context.Context, scanID string) ([]ScanAttempt, error) {
+	return listScanAttempts(ctx, store.db, scanID)
+}
+
+func listScanAttempts(ctx context.Context, queryer interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, scanID string) ([]ScanAttempt, error) {
 	if !stableIDPattern.MatchString(scanID) {
 		return nil, sql.ErrNoRows
 	}
-	rows, err := store.db.QueryContext(ctx, `SELECT scan_id, attempt_number, status, started_at, completed_at, scope_reference, configuration_digest, schema_version, summary FROM scan_attempts WHERE scan_id=? ORDER BY attempt_number`, scanID)
+	rows, err := queryer.QueryContext(ctx, `SELECT scan_id, attempt_number, status, started_at, completed_at, scope_reference, configuration_digest, schema_version, summary FROM scan_attempts WHERE scan_id=? ORDER BY attempt_number`, scanID)
 	if err != nil {
 		return nil, fmt.Errorf("list scan attempts: %w", err)
 	}
