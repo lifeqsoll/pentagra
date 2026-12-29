@@ -73,6 +73,13 @@ func sanitize(report Report) Report {
 	report.Scope.Targets = redactStrings(report.Scope.Targets)
 	report.Scope.Exclusions = redactStrings(report.Scope.Exclusions)
 	report.Scope.Restrictions = sanitizeScopeRestrictions(report.Scope.Restrictions)
+	report.Scope.Grants = sanitizeScopeGrants(report.Scope.Grants)
+	if resumed := report.Scope.ResumeScope; resumed != nil {
+		report.Scope.ResumeScope = &ScopeAuthorization{
+			Grants: sanitizeScopeGrants(resumed.Grants), Exclusions: redactStrings(resumed.Exclusions),
+			Restrictions: sanitizeScopeRestrictions(resumed.Restrictions),
+		}
+	}
 	report.Methodology = redactStrings(report.Methodology)
 	report.Recommendations = redactStrings(report.Recommendations)
 	report.Appendix = redactStrings(report.Appendix)
@@ -500,6 +507,19 @@ func omitImportedRouteMetadataValue(value any) any {
 	default:
 		return value
 	}
+}
+
+func sanitizeScopeGrants(input *ScopeGrants) *ScopeGrants {
+	if input == nil {
+		return nil
+	}
+	result := *input
+	result.ExactDomains = redactStrings(input.ExactDomains)
+	result.WildcardDomains = redactStrings(input.WildcardDomains)
+	result.IPs = redactStrings(input.IPs)
+	result.CIDRs = redactStrings(input.CIDRs)
+	result.ExpiresAt = security.Redact(input.ExpiresAt)
+	return &result
 }
 
 func sanitizeScopeRestrictions(input *ScopeRestrictions) *ScopeRestrictions {

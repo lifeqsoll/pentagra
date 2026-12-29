@@ -243,7 +243,7 @@ func appendStatusDetail(message, detail string) string {
 }
 
 func writeScope(out *strings.Builder, scope AuditScope) {
-	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil {
+	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil && scope.Grants == nil && scope.ResumeScope == nil {
 		out.WriteString("No scope details recorded.\n\n")
 		return
 	}
@@ -251,6 +251,11 @@ func writeScope(out *strings.Builder, scope AuditScope) {
 		out.WriteString("Targets:\n")
 		writeList(out, scope.Targets)
 	}
+	text := labelsFor(ReportLanguageEnglish)
+	if scope.ResumeScope != nil {
+		fmt.Fprintf(out, "### %s\n\n", text["original_scope"])
+	}
+	writeScopeGrants(out, scope.Grants, text)
 	if len(scope.Exclusions) > 0 {
 		out.WriteString("Exclusions:\n")
 		writeList(out, scope.Exclusions)
@@ -281,6 +286,9 @@ func writeScope(out *strings.Builder, scope AuditScope) {
 		}
 	}
 	out.WriteString("\n")
+	if resumed := scope.ResumeScope; resumed != nil {
+		writeResumedScope(out, resumed, text, ReportLanguageEnglish)
+	}
 }
 
 func writeAssets(out *strings.Builder, assets []Asset) {
@@ -846,6 +854,9 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 			"adapter_volume_unknown": "Число запросов внутри адаптеров неизвестно.", "additional_work_unknown": "Дополнительные задачи, которые могут появиться при продолжении, неизвестны.",
 			"generated": "Создано", "report_id": "ID отчёта", "executive_summary": "Резюме", "scope": "Объём и разрешение",
 			"targets": "Указанная цель", "exclusions": "Исключения",
+			"original_scope": "Исходная область разрешения", "resume_scope": "Область разрешения при возобновлении",
+			"grant": "Разрешение", "declared_authorized": "Разрешение заявлено", "exact_domains": "Точные домены", "wildcard_domains": "Маски поддоменов",
+			"ip_grants": "Разрешённые IP", "cidr_grants": "Разрешённые сети CIDR", "scope_expires": "Действует до",
 			"exclusion": "Исключение", "reason": "Причина", "restrictions": "Ограничение", "value": "Значение",
 			"methodology": "Методология", "timeline": "Хронология", "time_utc": "Время (UTC)", "event": "Событие",
 			"outcome": "Результат", "details": "Подробности", "coverage": "Покрытие", "coverage_state": "Состояние",
@@ -900,6 +911,9 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		"adapter_volume_unknown": "Adapter request counts are unknown.", "additional_work_unknown": "Additional tasks that may be added during continuation are unknown.",
 		"generated": "Generated", "report_id": "Report ID", "executive_summary": "Executive Summary", "scope": "Scope and Authorization",
 		"targets": "Listed target", "exclusions": "Exclusions",
+		"original_scope": "Original scope", "resume_scope": "Scope supplied on resume",
+		"grant": "Grant", "declared_authorized": "Authorization declared", "exact_domains": "Exact domains", "wildcard_domains": "Wildcard domains",
+		"ip_grants": "Allowed IPs", "cidr_grants": "Allowed CIDRs", "scope_expires": "Expires at",
 		"exclusion": "Exclusion", "reason": "Reason", "restrictions": "Restriction", "value": "Value", "methodology": "Methodology",
 		"timeline": "Timeline", "time_utc": "Time (UTC)", "event": "Event", "outcome": "Outcome", "details": "Details",
 		"coverage": "Coverage", "coverage_state": "State", "total": "Total", "required": "Required", "completed_required": "Required complete",
@@ -1058,7 +1072,7 @@ func writeTechnicalReport(out *strings.Builder, report Report, text markdownDict
 }
 
 func writeLocalizedScope(out *strings.Builder, scope AuditScope, text markdownDictionary, language ReportLanguage) {
-	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil {
+	if len(scope.Targets) == 0 && len(scope.Exclusions) == 0 && scope.Restrictions == nil && scope.Grants == nil && scope.ResumeScope == nil {
 		fmt.Fprintf(out, "%s.\n\n", text["not_recorded"])
 		return
 	}
@@ -1069,14 +1083,52 @@ func writeLocalizedScope(out *strings.Builder, scope AuditScope, text markdownDi
 		}
 		out.WriteString("\n")
 	}
-	if len(scope.Exclusions) > 0 {
+	if scope.ResumeScope != nil {
+		fmt.Fprintf(out, "### %s\n\n", text["original_scope"])
+	}
+	writeScopeGrants(out, scope.Grants, text)
+	writeLocalizedScopePolicy(out, scope.Exclusions, scope.Restrictions, text, language)
+	if resumed := scope.ResumeScope; resumed != nil {
+		writeResumedScope(out, resumed, text, language)
+	}
+}
+
+func writeResumedScope(out *strings.Builder, resume *ScopeAuthorization, text markdownDictionary, language ReportLanguage) {
+	fmt.Fprintf(out, "### %s\n\n", text["resume_scope"])
+	writeScopeGrants(out, resume.Grants, text)
+	writeLocalizedScopePolicy(out, resume.Exclusions, resume.Restrictions, text, language)
+}
+
+func writeScopeGrants(out *strings.Builder, grants *ScopeGrants, text markdownDictionary) {
+	if grants == nil {
+		return
+	}
+	fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["grant"], text["value"])
+	rows := [][2]string{
+		{"declared_authorized", localizedBool(grants.DeclaredAuthorized, text)},
+		{"exact_domains", strings.Join(grants.ExactDomains, ", ")},
+		{"wildcard_domains", strings.Join(grants.WildcardDomains, ", ")},
+		{"ip_grants", strings.Join(grants.IPs, ", ")},
+		{"cidr_grants", strings.Join(grants.CIDRs, ", ")},
+		{"scope_expires", grants.ExpiresAt},
+	}
+	for _, row := range rows {
+		if row[1] != "" {
+			fmt.Fprintf(out, "| %s | %s |\n", text[row[0]], escapeMarkdown(row[1]))
+		}
+	}
+	out.WriteString("\n")
+}
+
+func writeLocalizedScopePolicy(out *strings.Builder, exclusions []string, restrictions *ScopeRestrictions, text markdownDictionary, language ReportLanguage) {
+	if len(exclusions) > 0 {
 		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["exclusion"], text["reason"])
-		for _, exclusion := range scope.Exclusions {
+		for _, exclusion := range exclusions {
 			fmt.Fprintf(out, "| %s | %s |\n", escapeMarkdown(exclusion), localizedValue("excluded", language))
 		}
 		out.WriteString("\n")
 	}
-	if restrictions := scope.Restrictions; restrictions != nil {
+	if restrictions != nil {
 		fmt.Fprintf(out, "| %s | %s |\n|---|---|\n", text["restrictions"], text["value"])
 		rows := [][2]string{
 			{localizedValue("passive discovery", language), localizedBool(restrictions.Passive, text)},

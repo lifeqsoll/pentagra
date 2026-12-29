@@ -92,10 +92,44 @@ type Reproducibility struct {
 }
 
 type AuditScope struct {
-	Engagement   string             `json:"engagement,omitempty"`
-	Targets      []string           `json:"targets,omitempty"`
+	Engagement   string              `json:"engagement,omitempty"`
+	Targets      []string            `json:"targets,omitempty"`
+	Exclusions   []string            `json:"exclusions,omitempty"`
+	Restrictions *ScopeRestrictions  `json:"restrictions,omitempty"`
+	Grants       *ScopeGrants        `json:"grants,omitempty"`
+	ResumeScope  *ScopeAuthorization `json:"resume_scope,omitempty"`
+}
+
+// ScopeGrants records the declarations in a scope document separately from
+// the targets selected by the operator.
+type ScopeGrants struct {
+	DeclaredAuthorized bool     `json:"declared_authorized"`
+	ExactDomains       []string `json:"exact_domains,omitempty"`
+	WildcardDomains    []string `json:"wildcard_domains,omitempty"`
+	IPs                []string `json:"ips,omitempty"`
+	CIDRs              []string `json:"cidrs,omitempty"`
+	ExpiresAt          string   `json:"expires_at,omitempty"`
+}
+
+type ScopeAuthorization struct {
+	Grants       *ScopeGrants       `json:"grants,omitempty"`
 	Exclusions   []string           `json:"exclusions,omitempty"`
 	Restrictions *ScopeRestrictions `json:"restrictions,omitempty"`
+}
+
+func ScopeGrantsFromDocument(input scope.Scope) *ScopeGrants {
+	grants := &ScopeGrants{
+		DeclaredAuthorized: input.Engagement.Authorized, ExpiresAt: input.Engagement.ExpiresAt,
+		IPs: append([]string(nil), input.Targets.IPs...), CIDRs: append([]string(nil), input.Targets.CIDRs...),
+	}
+	for _, domain := range input.Targets.Domains {
+		if strings.HasPrefix(domain, "*.") {
+			grants.WildcardDomains = append(grants.WildcardDomains, domain)
+		} else {
+			grants.ExactDomains = append(grants.ExactDomains, domain)
+		}
+	}
+	return grants
 }
 
 // ScopeRestrictions snapshots the authorization policy that bounded a scan.
@@ -438,6 +472,17 @@ func (r Report) validate() error {
 	if err := validateScopeRestrictions(r.Scope.Restrictions); err != nil {
 		return err
 	}
+	if err := validateScopeGrants(r.Scope.Grants); err != nil {
+		return fmt.Errorf("scope.grants: %w", err)
+	}
+	if resumed := r.Scope.ResumeScope; resumed != nil {
+		if err := validateScopeGrants(resumed.Grants); err != nil {
+			return fmt.Errorf("scope.resume_scope.grants: %w", err)
+		}
+		if err := validateScopeRestrictions(resumed.Restrictions); err != nil {
+			return fmt.Errorf("invalid resume scope: %w", err)
+		}
+	}
 	if err := validateCoverageSummary("coverage", r.Coverage); err != nil {
 		return err
 	}
@@ -777,6 +822,16 @@ func validRelationType(value RelationType) bool {
 	default:
 		return false
 	}
+}
+
+func validateScopeGrants(grants *ScopeGrants) error {
+	if grants == nil || grants.ExpiresAt == "" {
+		return nil
+	}
+	if _, err := time.Parse(time.RFC3339, grants.ExpiresAt); err != nil {
+		return fmt.Errorf("expires_at must be an RFC3339 timestamp")
+	}
+	return nil
 }
 
 func validateScopeRestrictions(value *ScopeRestrictions) error {

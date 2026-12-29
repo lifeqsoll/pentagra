@@ -145,6 +145,7 @@ func BuildPlanWithPortsAndConsent(profileID string, include, exclude []string, p
 		IncludeModules: append([]string(nil), include...), ExcludeModules: append([]string(nil), exclude...), Ports: append([]int(nil), selectedPorts...),
 		ScopeExclusions: scopeExclusionLabels(authorized.Exclusions), ModuleVersions: make(map[string]string, len(moduleList)),
 		ScopeRestrictions: report.ScopeRestrictionsFromPolicy(authorized.Policy),
+		ScopeGrants:       report.ScopeGrantsFromDocument(authorized),
 	}
 	discoveryBudgets := discoveredHostBudgets(selectedTargets, max(0, authorized.Policy.MaxHosts-totalHosts))
 	addressBudgets := resolvedAddressBudgets(selectedTargets, totalHosts, authorized.Policy.MaxHosts)

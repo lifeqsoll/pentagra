@@ -2030,6 +2030,16 @@ func TestResumeReauthorizesAgainstCurrentScopeBeforeRetry(t *testing.T) {
 	if calls.Load() != 1 || len(resumed.ModuleExecutions) != 1 || resumed.ModuleExecutions[0].Status != report.ExecutionDeniedScope || len(resumed.Assets) != 0 || len(resumed.Evidence) != 0 {
 		t.Fatalf("resume must deny the removed target and exclude prior-scope observations from the current report: calls=%d executions=%#v assets=%#v evidence=%#v", calls.Load(), resumed.ModuleExecutions, resumed.Assets, resumed.Evidence)
 	}
+	if resumed.Scope.Grants == nil || resumed.Scope.ResumeScope == nil || resumed.Scope.ResumeScope.Grants == nil || strings.Join(resumed.Scope.Grants.IPs, ",") != "127.0.0.1" || strings.Join(resumed.Scope.ResumeScope.Grants.IPs, ",") != "127.0.0.2" {
+		t.Fatalf("report omitted the distinct original and resumed grants: %#v", resumed.Scope)
+	}
+	archive, err := readReportFromArchive(context.Background(), initial.ID, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if archive.Scope.Grants == nil || archive.Scope.ResumeScope != nil || strings.Join(archive.Scope.Grants.IPs, ",") != "127.0.0.1" {
+		t.Fatalf("resuming changed the original authorization in the archived report: %#v", archive.Scope)
+	}
 }
 
 func TestResumeDoesNotRetainRemovedImplicitPortAuthorization(t *testing.T) {

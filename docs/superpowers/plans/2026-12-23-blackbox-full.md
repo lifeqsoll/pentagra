@@ -499,3 +499,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - JSON dry runs show validated scope grants separately from the tasks and targets selected for that run. Exact domains, wildcard grants, IPs, CIDRs, expiry, and the normalized scope reference are available for review. The starting plan records the configured budget and explicitly flags adaptive work that is absent from the preview.
 - The preview uses existing policy limits and task authorization outcomes. Its POST consent flag is consistent with the plan. The focused fixture covers distinct grants and selection, a denied port, lower requested limits, and the absence of adapter initialization. Acknowledgement requirements and authorization behavior remain in force.
+
+### 2026-12-29 — Blocks 1 and 7 scope declarations in archived reports
+
+- The canonical report retains the original scope grants and expiry, separate from selected targets. A resume records the scope document supplied for that attempt with its grants, policy, and exclusions. These declarations are distinct from individual execution outcomes. The default and localized Markdown display both documents when available.
+- The removed-target fixture verifies denial on resume, separate original and current scope declarations, and preservation of the original report in SQLite. The new fields are optional for historical reports and are not part of the persisted execution plan or its compatibility digest.

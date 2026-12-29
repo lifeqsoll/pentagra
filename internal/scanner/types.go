@@ -37,6 +37,9 @@ type Plan struct {
 	Ports                  []int                     `json:"ports,omitempty"`
 	ScopeExclusions        []string                  `json:"scope_exclusions,omitempty"`
 	ScopeRestrictions      *report.ScopeRestrictions `json:"scope_restrictions,omitempty"`
+
+	ScopeGrants *report.ScopeGrants        `json:"-"`
+	ResumeScope *report.ScopeAuthorization `json:"-"`
 }
 
 type Task struct {

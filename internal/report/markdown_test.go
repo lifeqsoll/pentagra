@@ -156,6 +156,42 @@ func TestMarkdownReportsRenderSavedContinuation(t *testing.T) {
 	}
 }
 
+func TestMarkdownReportsDistinguishOriginalAndResumeScope(t *testing.T) {
+	input := Report{GeneratedAt: testTime(), Scope: AuditScope{
+		Targets: []string{"app.example.test"},
+		Grants:  &ScopeGrants{DeclaredAuthorized: true, ExactDomains: []string{"app.example.test"}, WildcardDomains: []string{"*.example.test"}},
+		ResumeScope: &ScopeAuthorization{
+			Grants:       &ScopeGrants{DeclaredAuthorized: true, ExactDomains: []string{"other.example.test"}, ExpiresAt: "2099-01-02T03:00:00Z"},
+			Exclusions:   []string{"domain:private.example.test"},
+			Restrictions: &ScopeRestrictions{AllowedPorts: []int{8443}, AllowedMethods: []string{"HEAD"}},
+		},
+	}}
+	var output bytes.Buffer
+	for _, render := range []func() error{
+		func() error { return WriteMarkdown(&output, input) },
+		func() error {
+			return WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantBoth, Language: ReportLanguageAll})
+		},
+	} {
+		output.Reset()
+		if err := render(); err != nil {
+			t.Fatal(err)
+		}
+		original, current, found := strings.Cut(output.String(), "### Scope supplied on resume\n")
+		if !found || !strings.Contains(original, "### Original scope\n") || !markdownReportContains(original, "*.example.test") {
+			t.Error("original scope or wildcard grant missing")
+		}
+		for _, expected := range []string{"other.example.test", "2099-01-02T03:00:00Z", "private.example.test", "| allowed ports | 8443 |", "| allowed methods | HEAD |"} {
+			if !markdownReportContains(current, expected) {
+				t.Errorf("resume scope omitted %q", expected)
+			}
+		}
+	}
+	if !strings.Contains(output.String(), "### Исходная область разрешения\n") || !strings.Contains(output.String(), "### Область разрешения при возобновлении\n") {
+		t.Error("Russian report did not label the scope snapshots")
+	}
+}
+
 func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testing.T) {
 	input := sampleReport()
 	input.Findings = []Finding{{

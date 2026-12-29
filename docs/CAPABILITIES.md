@@ -53,6 +53,8 @@ The read-only terminal archive loads up to 100 entries at a time. Entries with i
 
 The technical Markdown uses the execution ID to link the module and check tables, even when multiple executions reuse a check ID. It lists module and tool versions separately and includes collector and rule identifiers where the evidence records them.
 
+Orchestrated reports list the selected targets and retain the original scope declarations, including wildcard grants and expiry. Reports produced by resume also show the separate scope document supplied for that attempt, including its exclusions and policy limits. Task outcomes record individual denials. Existing reports without the added fields remain readable.
+
 JSON and Markdown omit raw content, observed values, subject identifiers, free-text summaries, and content digests for evidence linked to a sensitive summary or marked `secret_observation`. The confidence calculation uses the remaining data. The client Markdown identifies the responsible module and experiment, severity, and recommended action. Standard and technical Markdown also show the structured fingerprint and service origin when available. These summaries omit URL paths, parameters, and fragments. Keep secrets out of identifiers and descriptive labels. The exporter cannot identify arbitrary secrets in unmarked text.
 
 ## Scan path

@@ -416,7 +416,7 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	applyRequestedTimeout(&plan, timeout)
 	applyRequestedLimits(&plan, threads, rate)
 	if dryRun {
-		return writeScanScopePreview(cmd.OutOrStdout(), plan, currentScope, safeScopeYAML, runBudget)
+		return writeScanScopePreview(cmd.OutOrStdout(), plan, safeScopeYAML, runBudget)
 	}
 	root, err := workspaceRoot()
 	if err != nil {
@@ -676,6 +676,11 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 		return fmt.Errorf("revalidate current authorization: %w", err)
 	}
 	applyProfileCoverageNotes(&currentPlan)
+	resumedRestrictions := cloneScopeRestrictions(currentPlan.ScopeRestrictions)
+	resumedRestrictions.PostConsent = postConsent
+	basePlan.ResumeScope = &report.ScopeAuthorization{
+		Grants: currentPlan.ScopeGrants, Exclusions: currentPlan.ScopeExclusions, Restrictions: resumedRestrictions,
+	}
 	basePlan.MaxRate = minPositive(basePlan.MaxRate, currentPlan.MaxRate, storedPlan.MaxRate)
 	basePlan.MaxConcurrency = minPositive(basePlan.MaxConcurrency, currentPlan.MaxConcurrency, storedPlan.MaxConcurrency)
 	basePlan.PostConsentGranted = postConsent
@@ -2377,7 +2382,11 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 	}
 	result := report.Report{
 		ID: scanID, Title: "PENTAGRA Audit Report", Summary: fmt.Sprintf("Orchestrated scan for profile %s", profileID),
-		GeneratedAt: time.Now().UTC(), Scope: report.AuditScope{Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...), Restrictions: restrictions},
+		GeneratedAt: time.Now().UTC(),
+		Scope: report.AuditScope{
+			Engagement: security.Redact(plan.EngagementName), Targets: targetLabels(plan.Targets), Exclusions: append([]string(nil), plan.ScopeExclusions...),
+			Restrictions: restrictions, Grants: plan.ScopeGrants, ResumeScope: plan.ResumeScope,
+		},
 		Methodology:     []string{"Selected modules were executed through the PENTA Tool Manager with the saved authorization scope."},
 		ExecutionStatus: scanExecutionOutcome(len(plan.Tasks), resultList),
 		ToolVersions:    toolVersions, Tools: toolSnapshots,
