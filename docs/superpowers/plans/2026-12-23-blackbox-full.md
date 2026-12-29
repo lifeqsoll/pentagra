@@ -484,3 +484,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - Explicitly sensitive evidence drops the subject identifier and observation payload before confidence assessment. Both a sensitive summary reference and a `secret_observation` marker apply the same rule.
 - Standard Markdown includes the existing technical summary with module, experiment, service origin, field, evidence ID, severity, fingerprint, and recommendation. The client summary includes the responsible module and experiment with localized severity. JSON and Markdown continue to use the same canonical report.
+
+### 2026-12-29 — Block 7 technical report provenance
+
+- Localized technical Markdown joins repeated check IDs to their specific module execution. Module and tool versions are separate. Evidence rows include the recorded collector and structured rule identifiers when present, along with the existing evidence ID and timestamp.
+- Bilingual fixtures cover repeated check IDs, distinct module versions, linked evidence, and table column counts. A sensitive-evidence fixture covers rule and template fields so their display retains the existing redaction boundary.

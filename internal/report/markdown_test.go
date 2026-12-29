@@ -358,18 +358,56 @@ func TestMarkdownTablesExposeScopeModulesCoverageFindingsAndTools(t *testing.T) 
 	}
 	got := output.String()
 	for _, expected := range []string{
-		"| Listed target |", "| Exclusion | Reason |", "| Module | Tool | Status | Version | Reason |",
-		"| Check ID | Check | Module | Status | Required | Budget (ms) | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
-		"| http\\-root | GET / | http\\-analysis | completed | yes | 2500 |",
-		"| http\\-private | GET /private | http\\-analysis | not supported | yes | — |",
+		"| Listed target |", "| Exclusion | Reason |", "| Execution ID | Module | Module version | Tool | Tool version | Status | Reason |",
+		"| Execution ID | Check ID | Check | Module | Status | Required | Budget (ms) | Started (UTC) | Finished (UTC) | Evidence IDs | Reason |",
+		"| execution\\-http | http\\-root | GET / | http\\-analysis | completed | yes | 2500 |",
+		"| execution\\-http | http\\-private | GET /private | http\\-analysis | not supported | yes | — |",
 		"| Finding ID | Title | Severity | Classification | Affected asset | Evidence IDs |",
 		"| Tool | Version | Availability | Use |", "| Time (UTC) | Event | Outcome | Details |",
-		"| http\\-analysis | fixture\\-http | partial | 2\\.1\\.0 | one route was not tested |",
+		"| execution\\-http | http\\-analysis | unknown | fixture\\-http | 2\\.1\\.0 | partial | one route was not tested |",
 		"app.example.test", "admin.example.test", "http-root", "http-private", "finding-1", "fixture-http", "subdomain discovery", "POST authorization", "POST operator consent",
 		checkStarted.Format(time.RFC3339), checkFinished.Format(time.RFC3339),
 	} {
 		if !markdownReportContains(got, expected) {
 			t.Errorf("report omitted structured table content %q: %s", expected, got)
+		}
+	}
+}
+
+func TestTechnicalMarkdownLinksRepeatedChecksToExactExecutions(t *testing.T) {
+	input := Report{GeneratedAt: testTime()}
+	for i, suffix := range []string{"primary", "secondary"} {
+		evidenceID := "evidence-" + suffix
+		input.Evidence = append(input.Evidence, Evidence{ID: evidenceID, Kind: "fixture", SourceTool: "fixture-source", CollectorID: "collector-" + suffix, CollectedAt: testTime().Add(time.Duration(i) * time.Second), Metadata: map[string]any{"rule_id": "configured-rule-" + suffix}})
+		input.ModuleExecutions = append(input.ModuleExecutions, ModuleExecution{
+			ID: "execution-" + suffix, ModuleID: "http-analysis", ModuleVersion: []string{"1.0.0", "2.0.0"}[i], Status: ExecutionCompleted,
+			Checks: []CheckResult{{ID: "metadata", Name: "Response metadata", ModuleID: "http-analysis", Required: true, Status: CheckCompleted, EvidenceIDs: []string{evidenceID}}},
+		})
+	}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantTechnical, Language: ReportLanguageAll}); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"| execution\\-primary | http\\-analysis | 1\\.0\\.0 |",
+		"| execution\\-secondary | http\\-analysis | 2\\.0\\.0 |",
+		"| execution\\-primary | metadata | Response metadata | http\\-analysis | completed | yes | — | unknown | unknown | evidence\\-primary |",
+		"| execution\\-secondary | metadata | Response metadata | http\\-analysis | completed | yes | — | unknown | unknown | evidence\\-secondary |",
+		"| ID выполнения | ID проверки |",
+	} {
+		if !strings.Contains(output.String(), line) {
+			t.Errorf("missing report row %q", line)
+		}
+	}
+	for _, value := range []string{"collector-primary", "collector-secondary", "rule_id=configured-rule-primary", "rule_id=configured-rule-secondary", testTime().Add(time.Second).Format(time.RFC3339)} {
+		if !markdownReportContains(output.String(), value) {
+			t.Errorf("missing evidence provenance %q", value)
+		}
+	}
+	lines := strings.Split(output.String(), "\n")
+	for i := 1; i < len(lines); i++ {
+		if strings.HasPrefix(lines[i], "|---") && strings.Count(lines[i], "|") != strings.Count(lines[i-1], "|") {
+			t.Errorf("table header and delimiter disagree: %q and %q", lines[i-1], lines[i])
 		}
 	}
 }

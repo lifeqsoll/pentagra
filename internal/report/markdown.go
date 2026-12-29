@@ -862,6 +862,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 			"technical_details": "Технические детали", "modules": "Выполнение модулей", "module": "Модуль", "tool": "Инструмент",
 			"status": "Статус", "version": "Версия", "module_reason": "Причина", "check_outcomes": "Выполнение проверок",
 			"check_id": "ID проверки", "check": "Проверка", "evidence": "Свидетельства", "check_reason": "Причина ошибки / пропуска",
+			"execution_id": "ID выполнения", "module_version": "Версия модуля", "tool_version": "Версия инструмента", "collector": "Источник сбора",
 			"start": "Начало (UTC)", "finish": "Завершение (UTC)", "check_budget": "Лимит времени (мс)",
 			"no_modules": "Статусы выполнения модулей не сохранены.", "no_checks": "План отдельных проверок неизвестен.",
 			"detailed_findings": "Подробные находки", "confidence": "Уверенность", "verification": "Проверка результата",
@@ -915,6 +916,7 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		"technical_details": "Technical Evidence", "modules": "Module Executions", "module": "Module", "tool": "Tool",
 		"status": "Status", "version": "Version", "module_reason": "Reason", "check_outcomes": "Check Outcomes",
 		"check_id": "Check ID", "check": "Check", "evidence": "Evidence IDs", "check_reason": "Reason",
+		"execution_id": "Execution ID", "module_version": "Module version", "tool_version": "Tool version", "collector": "Collector",
 		"start": "Started (UTC)", "finish": "Finished (UTC)", "check_budget": "Budget (ms)",
 		"no_modules": "No module execution statuses recorded.", "no_checks": "The individual check plan is unknown.",
 		"detailed_findings": "Detailed Findings", "confidence": "Confidence", "verification": "Verification status",
@@ -1118,25 +1120,30 @@ func writeLocalizedModules(out *strings.Builder, report Report, text markdownDic
 		fmt.Fprintf(out, "%s\n\n", text["no_modules"])
 		return
 	}
-	fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n|---|---|---|---|---|\n", text["module"], text["tool"], text["status"], text["version"], text["module_reason"])
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---|\n",
+		text["execution_id"], text["module"], text["module_version"], text["tool"], text["tool_version"], text["status"], text["module_reason"])
 	for _, execution := range report.ModuleExecutions {
-		version := execution.ModuleVersion
-		if version == "" {
-			version = report.Reproducibility.ModuleVersions[execution.ModuleID]
+		moduleVersion := execution.ModuleVersion
+		if moduleVersion == "" {
+			moduleVersion = report.Reproducibility.ModuleVersions[execution.ModuleID]
 		}
-		if version == "" {
-			version = report.ToolVersions[execution.ToolID]
+		if moduleVersion == "" {
+			moduleVersion = text["unknown"]
 		}
-		if version == "" {
-			for _, tool := range report.Tools {
-				if tool.ToolID == execution.ToolID {
-					version = tool.DetectedVersion
-					break
+		toolVersion := "—"
+		if execution.ToolID != "" {
+			toolVersion = report.ToolVersions[execution.ToolID]
+			if toolVersion == "" {
+				for _, tool := range report.Tools {
+					if tool.ToolID == execution.ToolID {
+						toolVersion = tool.DetectedVersion
+						break
+					}
 				}
 			}
-		}
-		if version == "" {
-			version = text["unknown"]
+			if toolVersion == "" {
+				toolVersion = text["unknown"]
+			}
 		}
 		reason := localizedGeneratedText(execution.Reason, language)
 		if execution.Failure != nil {
@@ -1147,8 +1154,9 @@ func writeLocalizedModules(out *strings.Builder, report Report, text markdownDic
 				reason += " [" + failure + "]"
 			}
 		}
-		fmt.Fprintf(out, "| %s | %s | %s | %s | %s |\n", escapeMarkdown(execution.ModuleID), escapeMarkdown(execution.ToolID),
-			escapeMarkdown(localizedStatus(string(execution.Status), text)), escapeMarkdown(version), escapeMarkdown(reason))
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
+			escapeMarkdown(execution.ID), escapeMarkdown(execution.ModuleID), escapeMarkdown(moduleVersion), escapeMarkdown(execution.ToolID),
+			escapeMarkdown(toolVersion), escapeMarkdown(localizedStatus(string(execution.Status), text)), escapeMarkdown(reason))
 	}
 	out.WriteString("\n")
 }
@@ -1189,8 +1197,8 @@ func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecut
 		fmt.Fprintf(out, "%s\n\n", text["no_checks"])
 		return
 	}
-	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---:|---|---|---|---|\n",
-		text["check_id"], text["check"], text["module"], text["status"], text["required"], text["check_budget"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
+	fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|---:|---|---|---|---|\n",
+		text["execution_id"], text["check_id"], text["check"], text["module"], text["status"], text["required"], text["check_budget"], text["start"], text["finish"], text["evidence_ids"], text["check_reason"])
 	for _, execution := range executions {
 		for _, check := range execution.Checks {
 			reason := localizedGeneratedText(strings.TrimSpace(check.ErrorMessage), language)
@@ -1204,8 +1212,8 @@ func writeLocalizedCheckOutcomes(out *strings.Builder, executions []ModuleExecut
 			if check.ConfiguredBudgetMS > 0 {
 				budget = fmt.Sprint(check.ConfiguredBudgetMS)
 			}
-			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
-				escapeMarkdown(check.ID), escapeMarkdown(localizedGeneratedText(check.Name, language)), escapeMarkdown(check.ModuleID),
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |\n",
+				escapeMarkdown(execution.ID), escapeMarkdown(check.ID), escapeMarkdown(localizedGeneratedText(check.Name, language)), escapeMarkdown(check.ModuleID),
 				escapeMarkdown(localizedStatus(string(check.Status), text)), localizedBool(check.Required, text), budget,
 				escapeMarkdown(localizedOptionalTime(check.StartedAt, text)), escapeMarkdown(localizedOptionalTime(check.FinishedAt, text)),
 				escapeMarkdown(strings.Join(check.EvidenceIDs, ", ")), escapeMarkdown(reason))
@@ -1305,8 +1313,12 @@ func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text mark
 		if item.Interpretation != "" {
 			summary = appendStatusDetail(summary, localizedGeneratedText(item.Interpretation, language))
 		}
+		source := item.SourceTool
+		if item.CollectorID != "" && item.CollectorID != item.SourceTool {
+			source = appendStatusDetail(source, text["collector"]+": "+item.CollectorID)
+		}
 		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s | %s |\n",
-			escapeMarkdown(label), escapeMarkdown(item.SourceTool), escapeMarkdown(item.Kind), escapeMarkdown(formatEvidenceTime(item.CollectedAt)),
+			escapeMarkdown(label), escapeMarkdown(source), escapeMarkdown(item.Kind), escapeMarkdown(formatEvidenceTime(item.CollectedAt)),
 			escapeMarkdown(summary), escapeMarkdown(technicalEvidenceMetadata(item.Metadata)),
 			escapeMarkdown(strings.Trim(strings.Join([]string{localizedStatus(string(item.ConfidenceClass), text), localizedStatus(string(item.VerificationStatus), text)}, " / "), " /")))
 	}
@@ -1314,7 +1326,7 @@ func writeLocalizedEvidence(out *strings.Builder, evidence []Evidence, text mark
 }
 
 func technicalEvidenceMetadata(metadata map[string]any) string {
-	keys := []string{"route", "parameter", "method", "probe_class", "request_summary", "response_summary", "reproduction_notes", "skip_reason", "blocked_reason"}
+	keys := []string{"rule_id", "rule_version", "template_id", "template_set_version", "route", "parameter", "method", "probe_class", "request_summary", "response_summary", "reproduction_notes", "skip_reason", "blocked_reason"}
 	parts := make([]string, 0, len(keys))
 	for _, key := range keys {
 		value, exists := metadata[key]

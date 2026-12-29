@@ -907,7 +907,7 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 		}},
 		Evidence: []Evidence{
 			{ID: "ev1", Kind: "http", SourceType: EvidenceSourceSelfReported, SubjectID: raw, ObservationType: "form", Content: raw, ObservedValue: raw, Summary: raw, Interpretation: raw,
-				Metadata: map[string]any{"body": raw, "route": "/login/" + raw + "?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET"}},
+				Metadata: map[string]any{"body": raw, "route": "/login/" + raw + "?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET", "rule_id": raw, "template_id": raw}},
 			{ID: "ev2", Kind: "secret_observation", Content: raw, ObservedValue: raw, SubjectID: raw},
 			{ID: "ev3", Kind: "http", Content: "ordinary fixture"},
 		},
