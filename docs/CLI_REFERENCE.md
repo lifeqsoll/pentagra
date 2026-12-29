@@ -160,7 +160,7 @@ Every scan profile creates resumable SQLite task records. For exact profile/modu
 | `--target TARGET` | Add a domain, URL, IP, or CIDR. May be repeated where supported. |
 | `--target-file PATH` | Read one target per line where supported. |
 | `--modules ID` | Include a module; may be repeated. Opt-in modules such as `dns-zone-transfer` run only when explicitly selected. |
-| `--exclude ID` | Exclude a module; may be repeated. |
+| `--exclude ID` | Exclude a module from the initial plan and adaptive stages. May be repeated. Resume retains the saved exclusions. |
 | `--ports LIST` | Select TCP ports or ranges, such as `80,443,8000-8010`. |
 | `--preset NAME` | Select `passive`, `standard`, or `deep`. |
 | `--threads N` | Set concurrency without exceeding scope limits. |

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1631,7 +1632,13 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 		{name: "authenticated-object-access", build: buildAdaptiveObjectAccessTasks},
 		{name: "web-parameter-validation", build: buildAdaptiveWebValidationTasks},
 	} {
-		newTasks, warnings := stage.build(plan, results)
+		var newTasks []scanner.Task
+		var warnings []string
+		if slices.Contains(plan.ExcludeModules, stage.name) {
+			warnings = []string{adaptiveModuleExclusionReason(stage.name)}
+		} else {
+			newTasks, warnings = stage.build(plan, results)
+		}
 		previousWarningCount := len(plan.Warnings)
 		plan.Warnings = appendUniqueStrings(plan.Warnings, warnings...)
 		newTasks = tasksNotInPlan(plan.Tasks, newTasks)
@@ -1670,6 +1677,10 @@ func runAdaptiveWebStages(ctx context.Context, budget *scanFinalizationBudget, s
 		}
 	}
 	return plan, persistenceDuration, nil
+}
+
+func adaptiveModuleExclusionReason(moduleID string) string {
+	return fmt.Sprintf("Adaptive module %s was explicitly excluded.", moduleID)
 }
 
 func buildAdaptiveAuthenticatedTasks(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
@@ -2242,11 +2253,20 @@ func restoreAdaptiveWebTasks(savedPlan, storedPlan scanner.Plan, storedTasks []s
 			return nil, nil, fmt.Errorf("saved adaptive task %q does not match its rebuilt safe request plan", stored.ID)
 		}
 	}
+	derived = slices.DeleteFunc(derived, func(task scanner.Task) bool {
+		_, recorded := persistedAdaptiveIDs[task.ID]
+		return !recorded && slices.Contains(savedPlan.ExcludeModules, task.ModuleID)
+	})
 	for index := range derived {
 		derived[index].Rate = minPositive(derived[index].Rate, currentScope.Policy.MaxRate)
 		derived[index].Concurrency = minPositive(derived[index].Concurrency, currentScope.Policy.MaxConcurrency)
 		derived[index].InitialStatus = ""
 		derived[index].InitialReason = ""
+		if slices.Contains(savedPlan.ExcludeModules, derived[index].ModuleID) {
+			derived[index].InitialStatus = report.ExecutionDeniedScope
+			derived[index].InitialReason = adaptiveModuleExclusionReason(derived[index].ModuleID)
+			continue
+		}
 		if taskHasPOSTMarker(derived[index]) {
 			postPath := postMarkerTaskPath(derived[index])
 			if !savedPlan.PostConsentGranted || !postRouteApproved(savedPlan.PostRouteApprovals, postPath) {

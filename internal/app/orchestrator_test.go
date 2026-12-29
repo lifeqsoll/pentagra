@@ -761,6 +761,53 @@ func TestAdaptiveWebRouteTasksRequireMatchingHTTPServiceEvidence(t *testing.T) {
 	}
 }
 
+func TestAdaptiveWebStagesRespectExplicitModuleExclusion(t *testing.T) {
+	endpoints, err := target.Parse("http://127.0.0.1:8080")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Authorized: true},
+		Targets:    scope.Targets{IPs: []string{"127.0.0.1"}},
+		Policy: scope.Policy{ActiveScanning: true, MaxRate: 1, MaxConcurrency: 1, MaxHosts: 1,
+			AllowedPorts: []int{8080}, AllowedMethods: []string{"HEAD", "GET"}, AllowedCategories: []string{"http"}},
+	}
+	source := scanner.Task{ID: "http-task", ModuleID: "http-analysis", ProfileID: "blackbox-full", Target: endpoints[0],
+		Port: 8080, Action: scope.ActionActive, Method: "HEAD", Category: "http", Rate: 1, Concurrency: 1,
+		HostsRequested: 1, Timeout: time.Second, AuthorizedScope: authorized}
+	result := scanner.TaskResult{TaskID: source.ID, ModuleID: source.ModuleID, Status: report.ExecutionCompleted,
+		Assets: []report.Asset{{ID: "web", Type: "web_service", Address: "127.0.0.1:8080", Metadata: map[string]any{"status_code": 200}}}}
+	plan := scanner.Plan{ProfileID: source.ProfileID, Tasks: []scanner.Task{source}, ExcludeModules: []string{"web-route-discovery"}}
+	results := map[string]scanner.TaskResult{source.ID: result}
+	budget := newScanFinalizationBudget(context.Background())
+	defer budget.Close()
+	updated, _, err := runAdaptiveWebStages(context.Background(), budget, &scanPersistenceProbe{}, "scan-local", "eng-local", 1,
+		plan, nil, scanner.SchedulerLimits{Rate: 1, Concurrency: 1}, results, "test")
+	if err != nil || len(updated.Tasks) != 1 {
+		t.Fatalf("excluded discovery was appended to the current plan: tasks=%v error=%v", len(updated.Tasks), err)
+	}
+
+	encoded, err := json.Marshal(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records := []storage.StoredScanTask{{TaskRecord: storage.TaskRecord{
+		ID: source.ID, ModuleID: source.ModuleID, Status: string(result.Status), ResultJSON: encoded,
+	}}}
+	restored, _, err := restoreAdaptiveWebTasks(plan, plan, records, authorized)
+	if err != nil || len(restored) != 0 {
+		t.Fatalf("excluded discovery was appended on resume: tasks=%v error=%v", len(restored), err)
+	}
+
+	// Older binaries could persist a task even when its module was excluded.
+	legacy := plan
+	legacy.Tasks = append(append([]scanner.Task(nil), plan.Tasks...), buildAdaptiveWebRouteTasks(plan, results)...)
+	restored, _, err = restoreAdaptiveWebTasks(plan, legacy, records, authorized)
+	if err != nil || len(restored) != 1 || restored[0].InitialStatus != report.ExecutionDeniedScope {
+		t.Fatalf("resume did not deny the previously persisted excluded task: tasks=%#v error=%v", restored, err)
+	}
+}
+
 func TestAdaptiveWebStagesDoNotRunForOtherProfiles(t *testing.T) {
 	parsedTargets, err := target.Parse("https://app.example.test")
 	if err != nil {
