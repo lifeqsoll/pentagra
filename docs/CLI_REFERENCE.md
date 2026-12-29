@@ -232,6 +232,8 @@ With `--scan-id`, `penta report` reads the latest saved report from the workspac
 
 `--json` prints JSON; `--markdown` prints a Markdown summary with comparability warnings. These flags cannot be combined. `--output` writes the selected format as a private mode-0600 artifact inside the workspace and never overwrites an existing file. `--fail-on-change` returns exit status 2 for added/removed/changed entities, not-observed entities, or indeterminate comparisons; other command errors exit 1. This supports basic CI gating, but there is no severity threshold, SARIF conversion, or CI-specific scan policy yet.
 
+Comparison uses the recorded original and resume scope declarations when available. Reordering grants or restating the same expiration in another timezone keeps them comparable. For older reports without the resume scope details, a changed or unavailable scope reference prevents conclusions about additions and removals.
+
 Executable plugins are not loaded. Before any plugin support is enabled, the project requires a versioned manifest, signature verification, process isolation, Tool Manager-only executable resolution, explicit scope/action declarations, bounded output/resources, deadlines/cancellation, strict structured-output validation, and secret-redaction tests. The dashboard provides interactive graph filters and exports, but PENTAGRA has no general-purpose graph query language or analytics CLI.
 
 ## Tool installation

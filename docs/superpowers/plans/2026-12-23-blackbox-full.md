@@ -504,3 +504,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - The canonical report retains the original scope grants and expiry, separate from selected targets. A resume records the scope document supplied for that attempt with its grants, policy, and exclusions. These declarations are distinct from individual execution outcomes. The default and localized Markdown display both documents when available.
 - The removed-target fixture verifies denial on resume, separate original and current scope declarations, and preservation of the original report in SQLite. The new fields are optional for historical reports and are not part of the persisted execution plan or its compatibility digest.
+
+### 2026-12-29 — Blocks 7 and 9 scope comparability
+
+- Report comparison treats equivalent scope grant ordering and equivalent expiration timestamps consistently. A repeated copy of the original scope on resume does not create a scope change. A changed resume declaration remains a comparison boundary.
+- Older reports without resume declarations use the available scope references. When a reference is missing for comparison with a legacy resumed report, additions and removals are indeterminate. Fixtures cover both failure modes even when both reports show full check coverage.

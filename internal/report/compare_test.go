@@ -241,6 +241,59 @@ func TestCompareReportsTreatsAuthorizedRestrictionChangesAsScopeChanges(t *testi
 	}
 }
 
+func TestCompareReportsDoesNotInferRemovalFromLegacyResumedScope(t *testing.T) {
+	for _, tc := range []struct {
+		name, currentRef, warning string
+	}{
+		{"different reference", "sha256:scope-new", "Scope differs"},
+		{"missing reference", "", "resume scope is unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := compareCoverageReport("older-scope", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old observation"}})
+			current := compareCoverageReport("resumed-scope", CoverageFull, nil)
+			base.Reproducibility = Reproducibility{AttemptNumber: 1, ScopeReference: "sha256:scope-original"}
+			current.Reproducibility = Reproducibility{AttemptNumber: 2, ScopeReference: tc.currentRef}
+			comparison, err := CompareReports(base.ID, current.ID, base, current)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+			if len(comparison.Removed) != 0 || !strings.Contains(strings.Join(comparison.Warnings, "\n"), tc.warning) {
+				t.Fatalf("outcome ignored the incomplete resume scope: %#v", comparison)
+			}
+		})
+	}
+}
+
+func TestCompareReportsTreatsEquivalentRecordedScopesAsComparable(t *testing.T) {
+	base := compareCoverageReport("equivalent-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old observation"}})
+	current := compareCoverageReport("equivalent-current", CoverageFull, nil)
+	base.Scope.Grants = &ScopeGrants{DeclaredAuthorized: true, IPs: []string{"127.0.0.1", "127.0.0.2"}, ExpiresAt: "2099-01-02T03:00:00Z"}
+	current.Scope.Grants = &ScopeGrants{DeclaredAuthorized: true, IPs: []string{"127.0.0.2", "127.0.0.1"}, ExpiresAt: "2099-01-02T04:00:00+01:00"}
+	base.Scope.Restrictions = &ScopeRestrictions{Passive: true, AllowedPorts: []int{53}}
+	current.Scope.Restrictions = &ScopeRestrictions{Passive: true, AllowedPorts: []int{53}}
+	current.Scope.ResumeScope = &ScopeAuthorization{Grants: current.Scope.Grants, Restrictions: current.Scope.Restrictions}
+	base.Reproducibility = Reproducibility{AttemptNumber: 1, ScopeReference: "sha256:original-order"}
+	current.Reproducibility = Reproducibility{AttemptNumber: 2, ScopeReference: "sha256:different-order"}
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Removed, "asset", "host-old")
+	if len(comparison.Indeterminate) != 0 || len(comparison.Warnings) != 0 {
+		t.Fatalf("equivalent scopes produced a discrepancy: %#v", comparison)
+	}
+	current.Scope.ResumeScope.Exclusions = []string{"ip:127.0.0.2"}
+	comparison, err = CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+	if len(comparison.Removed) != 0 || !strings.Contains(strings.Join(comparison.Warnings, "\n"), "Scope differs") {
+		t.Fatal("an added exclusion in the resume scope was ignored")
+	}
+}
+
 func TestCompareReportsComparesToolAndModuleVersionSnapshots(t *testing.T) {
 	base := compareCoverageReport("versions-base", CoverageFull, nil)
 	current := compareCoverageReport("versions-current", CoverageFull, nil)

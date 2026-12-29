@@ -99,7 +99,7 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		Added: []ComparisonChange{}, Removed: []ComparisonChange{}, Changed: []ComparisonChange{},
 		Unchanged: []ComparisonChange{}, NotObserved: []ComparisonChange{}, Indeterminate: []ComparisonChange{},
 	}
-	sameScope := equivalentScope(safeBase.Scope, safeCurrent.Scope)
+	sameScope, scopeUnknown := equivalentReportScope(safeBase, safeCurrent)
 	samePlan := equivalentScanContext(baseContext, currentContext)
 	baseCoverage := coverageState(safeBase)
 	currentCoverage := coverageState(safeCurrent)
@@ -112,7 +112,9 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 		comparableAbsence = false
 		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("The current report predates attempt %d; additions and removals cannot be established from these snapshots.", latest))
 	}
-	if !sameScope {
+	if scopeUnknown {
+		comparison.Warnings = append(comparison.Warnings, "The resume scope is unknown in at least one report; additions and removals cannot be established from these snapshots.")
+	} else if !sameScope {
 		comparison.Warnings = append(comparison.Warnings, "Scope differs between scans; additions and removals may not be directly comparable.")
 	}
 	if !samePlan {
@@ -170,12 +172,56 @@ func coverageState(input Report) CoverageState {
 	return CoverageUnknown
 }
 
-func equivalentScope(left, right AuditScope) bool {
-	left.Targets = sortedCopy(left.Targets)
-	left.Exclusions = sortedCopy(left.Exclusions)
-	right.Targets = sortedCopy(right.Targets)
-	right.Exclusions = sortedCopy(right.Exclusions)
-	return equivalentJSON(left, right)
+func equivalentReportScope(left, right Report) (same, unknown bool) {
+	if !equivalentJSON(scopeForComparison(left.Scope), scopeForComparison(right.Scope)) {
+		return false, false
+	}
+	leftRef, rightRef := left.Reproducibility.ScopeReference, right.Reproducibility.ScopeReference
+	missingResumeScope := resumeScopeMissing(left) || resumeScopeMissing(right)
+	if missingResumeScope && (leftRef == "" || rightRef == "") {
+		return false, true
+	}
+	if (missingResumeScope || left.Scope.Grants == nil || right.Scope.Grants == nil) && leftRef != "" && rightRef != "" {
+		return leftRef == rightRef, false
+	}
+	return true, false
+}
+
+func resumeScopeMissing(input Report) bool {
+	return input.Reproducibility.AttemptNumber > 1 && (input.Scope.ResumeScope == nil || input.Scope.ResumeScope.Grants == nil || input.Scope.ResumeScope.Restrictions == nil)
+}
+
+func scopeForComparison(input AuditScope) AuditScope {
+	input.Targets = sortedCopy(input.Targets)
+	input.Exclusions = sortedCopy(input.Exclusions)
+	input.Grants = scopeGrantsForComparison(input.Grants)
+	if input.ResumeScope != nil {
+		resumed := *input.ResumeScope
+		resumed.Exclusions = sortedCopy(resumed.Exclusions)
+		resumed.Grants = scopeGrantsForComparison(resumed.Grants)
+		original := ScopeAuthorization{Grants: input.Grants, Exclusions: input.Exclusions, Restrictions: input.Restrictions}
+		if resumed.Grants != nil && resumed.Restrictions != nil && equivalentJSON(original, resumed) {
+			input.ResumeScope = nil
+		} else {
+			input.ResumeScope = &resumed
+		}
+	}
+	return input
+}
+
+func scopeGrantsForComparison(input *ScopeGrants) *ScopeGrants {
+	if input == nil {
+		return nil
+	}
+	grants := *input
+	grants.ExactDomains = sortedCopy(input.ExactDomains)
+	grants.WildcardDomains = sortedCopy(input.WildcardDomains)
+	grants.IPs = sortedCopy(input.IPs)
+	grants.CIDRs = sortedCopy(input.CIDRs)
+	if expires, err := time.Parse(time.RFC3339, input.ExpiresAt); err == nil {
+		grants.ExpiresAt = expires.UTC().Format(time.RFC3339Nano)
+	}
+	return &grants
 }
 
 func equivalentScanContext(left, right ScanContext) bool {
