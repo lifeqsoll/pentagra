@@ -169,6 +169,72 @@ func TestCompareReportsDoesNotCallMissingPartialResultsRemoved(t *testing.T) {
 	}
 }
 
+func TestCompareReportsMarksAbsenceIndeterminateWhenDeclaredChecksDiffer(t *testing.T) {
+	base := compareCoverageReport("plan-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}})
+	current := compareCoverageReport("plan-current", CoverageFull, []Asset{{ID: "host-new", Type: "host", Name: "new"}})
+	current.ModuleExecutions[0].Checks[1].ID = "http-metadata"
+	context := ScanContext{Modules: []string{"http-analysis"}, Targets: []string{"127.0.0.1"}, Ports: []int{443}}
+
+	comparison, err := CompareReportsWithContext(base.ID, current.ID, base, current, context, context)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-new")
+	if len(comparison.Added) != 0 || len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 {
+		t.Fatalf("added=%d removed=%d warnings=%v", len(comparison.Added), len(comparison.Removed), comparison.Warnings)
+	}
+}
+
+func TestCompareReportsMarksAbsenceIndeterminateWhenOptionalCoverageDiffers(t *testing.T) {
+	base := compareCoverageReport("optional-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}})
+	current := compareCoverageReport("optional-current", CoverageFull, nil)
+	base.ModuleExecutions[0].Checks[1].Required = false
+	optional := &current.ModuleExecutions[0].Checks[1]
+	optional.Required = false
+	optional.Status = CheckSkipped
+	optional.SkipReason = "fixture check disabled"
+	// Keep the totals equal while completing the optional check in a different execution.
+	for _, input := range []*Report{&base, &current} {
+		other := input.ModuleExecutions[0]
+		other.ID = "module-http-other"
+		other.Checks = append([]CheckResult(nil), other.Checks...)
+		if input == &base {
+			other.Checks[1].Status = CheckSkipped
+			other.Checks[1].SkipReason = "fixture check disabled"
+		} else {
+			other.Checks[1].Status = CheckCompleted
+			other.Checks[1].SkipReason = ""
+		}
+		input.ModuleExecutions = append(input.ModuleExecutions, other)
+	}
+
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Indeterminate, "asset", "host-old")
+	if len(comparison.Removed) != 0 || len(comparison.Warnings) == 0 {
+		t.Fatalf("removed=%d warnings=%v", len(comparison.Removed), comparison.Warnings)
+	}
+}
+
+func TestCompareReportsTreatsReorderedChecksAsEquivalent(t *testing.T) {
+	base := compareCoverageReport("reordered-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}})
+	current := compareCoverageReport("reordered-current", CoverageFull, nil)
+	execution := &current.ModuleExecutions[0]
+	execution.Checks[0], execution.Checks[1] = execution.Checks[1], execution.Checks[0]
+
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Removed, "asset", "host-old")
+	if len(comparison.Warnings) != 0 {
+		t.Fatalf("reordered checks produced comparability warnings: %v", comparison.Warnings)
+	}
+}
+
 func TestCompareReportsDoesNotInferAbsenceFromOlderSnapshots(t *testing.T) {
 	for _, side := range []string{"base", "current"} {
 		t.Run(side, func(t *testing.T) {

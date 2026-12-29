@@ -101,9 +101,10 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 	}
 	sameScope, scopeUnknown := equivalentReportScope(safeBase, safeCurrent)
 	samePlan := equivalentScanContext(baseContext, currentContext)
+	sameChecks, sameOptionalCoverage := equivalentReportChecks(safeBase, safeCurrent)
 	baseCoverage := coverageState(safeBase)
 	currentCoverage := coverageState(safeCurrent)
-	comparableAbsence := sameScope && samePlan
+	comparableAbsence := sameScope && samePlan && sameChecks && sameOptionalCoverage
 	if latest := safeBase.Reproducibility.LatestAttemptNumber; latest > 0 {
 		comparableAbsence = false
 		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("The base report predates attempt %d; additions and removals cannot be established from these snapshots.", latest))
@@ -119,6 +120,11 @@ func CompareReportsWithContext(baseScanID, currentScanID string, base, current R
 	}
 	if !samePlan {
 		comparison.Warnings = append(comparison.Warnings, "Scan plan differs between scans; results may cover different modules, targets, or ports.")
+	}
+	if !sameChecks {
+		comparison.Warnings = append(comparison.Warnings, "Recorded checks differ between scans. Additions and removals are indeterminate.")
+	} else if !sameOptionalCoverage {
+		comparison.Warnings = append(comparison.Warnings, "Different optional checks completed in the two scans. Additions and removals are indeterminate.")
 	}
 	if baseCoverage != CoverageFull || currentCoverage != CoverageFull {
 		comparison.Warnings = append(comparison.Warnings, fmt.Sprintf("Coverage is incomplete or unknown (base=%s, current=%s); absence is not treated as removal.", baseCoverage, currentCoverage))
@@ -170,6 +176,46 @@ func coverageState(input Report) CoverageState {
 		return input.Coverage.State
 	}
 	return CoverageUnknown
+}
+
+type checkIdentity struct {
+	executionID string
+	moduleID    string
+	checkID     string
+	required    bool
+}
+
+func comparableChecks(input Report) map[checkIdentity]bool {
+	checks := make(map[checkIdentity]bool)
+	for _, execution := range input.ModuleExecutions {
+		for _, check := range execution.Checks {
+			id := checkIdentity{
+				executionID: execution.ID, moduleID: execution.ModuleID,
+				checkID: check.ID, required: check.Required,
+			}
+			// Required outcomes are already reflected in the coverage state.
+			checks[id] = !check.Required && check.Status == CheckCompleted
+		}
+	}
+	return checks
+}
+
+func equivalentReportChecks(left, right Report) (sameChecks, sameOptionalCoverage bool) {
+	leftChecks, rightChecks := comparableChecks(left), comparableChecks(right)
+	if len(leftChecks) != len(rightChecks) {
+		return false, false
+	}
+	sameOptionalCoverage = true
+	for id, leftCompleted := range leftChecks {
+		rightCompleted, exists := rightChecks[id]
+		if !exists {
+			return false, false
+		}
+		if leftCompleted != rightCompleted {
+			sameOptionalCoverage = false
+		}
+	}
+	return true, sameOptionalCoverage
 }
 
 func equivalentReportScope(left, right Report) (same, unknown bool) {

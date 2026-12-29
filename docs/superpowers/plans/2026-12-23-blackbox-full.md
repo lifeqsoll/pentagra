@@ -509,3 +509,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - Report comparison treats equivalent scope grant ordering and equivalent expiration timestamps consistently. A repeated copy of the original scope on resume does not create a scope change. A changed resume declaration remains a comparison boundary.
 - Older reports without resume declarations use the available scope references. When a reference is missing for comparison with a legacy resumed report, additions and removals are indeterminate. Fixtures cover both failure modes even when both reports show full check coverage.
+
+### 2026-12-29 — Blocks 7 and 9 check coverage comparability
+
+- Saved report comparison verifies the recorded check IDs and required flags per stable module execution. Changing which optional checks completed also makes additions and removals indeterminate, even if aggregate coverage remains full in both snapshots.
+- Fixtures reproduce a replacement check with unchanged coverage totals and an optional check completed for a different execution. Reordered declarations remain comparable. The output schema is unchanged.
