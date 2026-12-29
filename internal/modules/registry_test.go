@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 	"testing/fstest"
+	"time"
 
 	builtinmodules "penta/modules"
 )
@@ -100,6 +101,20 @@ func TestBuiltInModuleMetadataLoadsAndResolves(t *testing.T) {
 	want := []string{"http-analysis"}
 	if !reflect.DeepEqual(ids, want) {
 		t.Fatalf("Resolve(builtins) IDs = %v, want %v", ids, want)
+	}
+}
+
+func TestHTTPAnalysisBudgetCoversItsBoundedCheckSequence(t *testing.T) {
+	registry, err := LoadFS(builtinmodules.Builtins)
+	if err != nil {
+		t.Fatal(err)
+	}
+	module, ok := registry.Get("http-analysis")
+	if !ok {
+		t.Fatal("http-analysis module is missing")
+	}
+	if timeout := time.Duration(module.Timeout); timeout < 60*time.Second {
+		t.Fatalf("http-analysis timeout = %s, want at least 60s for bounded HEAD, OPTIONS, and diagnostic GET checks at the module rate", timeout)
 	}
 }
 

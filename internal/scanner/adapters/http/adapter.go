@@ -828,7 +828,7 @@ func safeHeaders(raw json.RawMessage) map[string]string {
 				}
 				text = strings.Join(multi, ", ")
 			}
-			addSafeHeader(result, allowed, key, text)
+			addSafeHeader(result, allowed, strings.ReplaceAll(key, "_", "-"), text)
 		}
 		return result
 	}

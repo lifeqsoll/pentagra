@@ -3,6 +3,7 @@ package report
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -232,6 +233,32 @@ func TestCompareReportsTreatsReorderedChecksAsEquivalent(t *testing.T) {
 	assertComparisonChange(t, comparison.Removed, "asset", "host-old")
 	if len(comparison.Warnings) != 0 {
 		t.Fatalf("reordered checks produced comparability warnings: %v", comparison.Warnings)
+	}
+}
+
+func TestCompareReportsMatchesEquivalentChecksAcrossScanScopedIDs(t *testing.T) {
+	base := compareCoverageReport("stable-check-base", CoverageFull, []Asset{{ID: "host-old", Type: "host", Name: "old"}})
+	current := compareCoverageReport("stable-check-current", CoverageFull, nil)
+	base.ModuleExecutions[0].ID = "stable-check-base-module-http-dynamic"
+	current.ModuleExecutions[0].ID = "stable-check-current-module-http-dynamic"
+	for i, input := range []*Report{&base, &current} {
+		input.Evidence = []Evidence{{ID: "root-route-evidence", Kind: "web_route_metadata", Summary: "Root route"}}
+		input.ModuleExecutions = append(input.ModuleExecutions, ModuleExecution{
+			ID: fmt.Sprintf("web-route-discovery-%d", i), ModuleID: "web-route-discovery", Status: ExecutionCompleted,
+			Checks: []CheckResult{{
+				ID: fmt.Sprintf("route-check-%d", i), Name: "GET /", ModuleID: "web-route-discovery",
+				Status: CheckCompleted, Required: true, EvidenceIDs: []string{"root-route-evidence"},
+			}},
+		})
+	}
+
+	comparison, err := CompareReports(base.ID, current.ID, base, current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertComparisonChange(t, comparison.Removed, "asset", "host-old")
+	if len(comparison.Warnings) != 0 {
+		t.Fatalf("equivalent checks with scan-scoped IDs produced warnings: %v", comparison.Warnings)
 	}
 }
 

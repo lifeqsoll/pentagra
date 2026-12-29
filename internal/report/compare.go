@@ -185,16 +185,34 @@ type checkIdentity struct {
 	required    bool
 }
 
-func comparableChecks(input Report) map[checkIdentity]bool {
-	checks := make(map[checkIdentity]bool)
+type checkCounts struct {
+	total             int
+	optionalCompleted int
+}
+
+func comparableChecks(input Report) map[checkIdentity]checkCounts {
+	checks := make(map[checkIdentity]checkCounts)
 	for _, execution := range input.ModuleExecutions {
+		executionID := execution.ID
+		if input.ID != "" {
+			executionID = strings.TrimPrefix(executionID, input.ID+"-")
+		}
 		for _, check := range execution.Checks {
 			id := checkIdentity{
-				executionID: execution.ID, moduleID: execution.ModuleID,
+				executionID: executionID, moduleID: execution.ModuleID,
 				checkID: check.ID, required: check.Required,
 			}
-			// Required outcomes are already reflected in the coverage state.
-			checks[id] = !check.Required && check.Status == CheckCompleted
+			// Completed route checks reference stable evidence for the origin and route.
+			if execution.ModuleID == "web-route-discovery" && check.Required && check.Status == CheckCompleted && len(check.EvidenceIDs) > 0 {
+				id.executionID = ""
+				id.checkID = strings.Join(sortedCopy(check.EvidenceIDs), "\x00")
+			}
+			count := checks[id]
+			count.total++
+			if !check.Required && check.Status == CheckCompleted {
+				count.optionalCompleted++
+			}
+			checks[id] = count
 		}
 	}
 	return checks
@@ -206,12 +224,12 @@ func equivalentReportChecks(left, right Report) (sameChecks, sameOptionalCoverag
 		return false, false
 	}
 	sameOptionalCoverage = true
-	for id, leftCompleted := range leftChecks {
-		rightCompleted, exists := rightChecks[id]
-		if !exists {
+	for id, left := range leftChecks {
+		right, exists := rightChecks[id]
+		if !exists || left.total != right.total {
 			return false, false
 		}
-		if leftCompleted != rightCompleted {
+		if left.optionalCompleted != right.optionalCompleted {
 			sameOptionalCoverage = false
 		}
 	}

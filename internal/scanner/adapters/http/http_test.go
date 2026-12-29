@@ -70,6 +70,27 @@ func TestParseHTTPXJSONLRetainsValidLinesAndRedactsHeaders(t *testing.T) {
 	}
 }
 
+func TestParseHTTPXJSONLRestoresHeaderNamesFromHTTPXJSON(t *testing.T) {
+	input := []byte(`{"url":"http://127.0.0.1/","host":"127.0.0.1","scheme":"http","port":"80","path":"/","method":"HEAD","status_code":200,"header":{"content_security_policy":"default-src 'none'; frame-ancestors 'none'","x_frame_options":"DENY","x_content_type_options":"nosniff","referrer_policy":"no-referrer"}}`)
+	records, err := ParseJSONL(input)
+	if err != nil {
+		t.Fatalf("ParseJSONL() error = %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("ParseJSONL() returned %d records, want 1", len(records))
+	}
+	for key, want := range map[string]string{
+		"Content-Security-Policy": "default-src 'none'; frame-ancestors 'none'",
+		"X-Frame-Options":         "DENY",
+		"X-Content-Type-Options":  "nosniff",
+		"Referrer-Policy":         "no-referrer",
+	} {
+		if got := records[0].Header[key]; got != want {
+			t.Errorf("header %q = %q, want %q; headers=%#v", key, got, want, records[0].Header)
+		}
+	}
+}
+
 func TestParseHTTPXGETDropsBodyDerivedSummaryFields(t *testing.T) {
 	input := `{"url":"https://example.org/metrics","host":"example.org","scheme":"https","port":"443","path":"/metrics","method":"GET","status_code":200,"title":"Private page title","webserver":"nginx/1.25","location":"https://example.org/private?token=private-token","tech":["PrivateFramework:9.9"],"words":12,"lines":4,"header":{"Content-Type":"text/plain; charset=utf-8","Server":"nginx/1.25","Set-Cookie":"session=private-token"},"body":"private-response-body"}`
 	records, err := ParseJSONL([]byte(input))

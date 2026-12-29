@@ -234,6 +234,8 @@ With `--scan-id`, `penta report` reads the latest saved report from the workspac
 
 Comparison uses the recorded original and resume scope declarations when available. Reordering grants or restating the same expiration in another timezone keeps them comparable. For older reports without the resume scope details, a changed or unavailable scope reference prevents conclusions about additions and removals.
 
+Comparison removes the scan ID prefix from module execution IDs before matching checks. Completed route discovery checks match by stable route evidence references.
+
 Executable plugins are not loaded. Before any plugin support is enabled, the project requires a versioned manifest, signature verification, process isolation, Tool Manager-only executable resolution, explicit scope/action declarations, bounded output/resources, deadlines/cancellation, strict structured-output validation, and secret-redaction tests. The dashboard provides interactive graph filters and exports, but PENTAGRA has no general-purpose graph query language or analytics CLI.
 
 ## Tool installation
