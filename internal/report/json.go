@@ -48,6 +48,7 @@ func CanonicalizeReport(report Report) Report {
 
 func sanitize(report Report) Report {
 	report.SchemaVersion = ReportSchemaVersion
+	report.Evidence = redactSensitiveEvidencePayloads(report.Evidence, report.SensitiveEvidence)
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	report.Coverage = AggregateCoverage(report.ModuleExecutions)
 	if report.Continuation != nil {
@@ -246,10 +247,6 @@ func sanitize(report Report) Report {
 		coverage := SummarizeCoverage(execution.Checks)
 		execution.Coverage = &coverage
 	}
-	sensitiveIDs := make(map[string]bool, len(report.SensitiveEvidence))
-	for _, summary := range report.SensitiveEvidence {
-		sensitiveIDs[summary.EvidenceID] = true
-	}
 	reservedEvidenceIDs := make(map[string]struct{}, len(report.Evidence))
 	for _, evidence := range report.Evidence {
 		reservedEvidenceIDs[security.Redact(evidence.ID)] = struct{}{}
@@ -259,14 +256,6 @@ func sanitize(report Report) Report {
 	report.Evidence = append([]Evidence(nil), report.Evidence...)
 	for i := range report.Evidence {
 		evidence := &report.Evidence[i]
-		if sensitiveIDs[evidence.ID] || strings.EqualFold(strings.TrimSpace(evidence.Kind), "secret_observation") {
-			evidence.Content = ""
-			evidence.ObservedValue = ""
-			evidence.Summary = ""
-			evidence.Interpretation = ""
-			evidence.UpstreamConfidence = ""
-			evidence.Metadata = sensitiveEvidenceMetadata(evidence.Metadata)
-		}
 		normalizeAssessment(&evidence.ConfidenceClass, &evidence.ConfidenceRationale, &evidence.VerificationStatus)
 		evidence.ID = security.Redact(evidence.ID)
 		if evidence.Imported {
@@ -580,6 +569,32 @@ func stringMapAsAny(input map[string]string) map[string]any {
 }
 
 var evidenceLabel = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,80}$`)
+
+func redactSensitiveEvidencePayloads(evidence []Evidence, summaries []SensitiveEvidenceSummary) []Evidence {
+	sensitiveIDs := make(map[string]bool, len(summaries))
+	for _, summary := range summaries {
+		sensitiveIDs[summary.EvidenceID] = true
+	}
+	var copied bool
+	for i, item := range evidence {
+		if !sensitiveIDs[item.ID] && !strings.EqualFold(strings.TrimSpace(item.Kind), "secret_observation") {
+			continue
+		}
+		if !copied {
+			evidence = append([]Evidence(nil), evidence...)
+			copied = true
+		}
+		item.SubjectID = ""
+		item.Content = ""
+		item.ObservedValue = ""
+		item.Summary = ""
+		item.Interpretation = ""
+		item.UpstreamConfidence = ""
+		item.Metadata = sensitiveEvidenceMetadata(item.Metadata)
+		evidence[i] = item
+	}
+	return evidence
+}
 
 func sensitiveEvidenceOrigin(raw string) string {
 	if strings.TrimSpace(raw) == "" {

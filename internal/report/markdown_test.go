@@ -415,6 +415,27 @@ func TestMarkdownSensitiveSummaryUsesFingerprintAndRedactsSecrets(t *testing.T) 
 			t.Fatalf("technical report leaked a secret or raw response body %q: %s", secret, got)
 		}
 	}
+	output.Reset()
+	if err := WriteMarkdown(&output, input); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(output.String(), "### Sensitive Evidence Summary\n") {
+		t.Error("default Markdown omitted the sensitive evidence section")
+	}
+	for _, value := range []string{"http-form-check", "Rotate the exposed credential", strings.Repeat("a", 64)} {
+		if !markdownReportContains(output.String(), value) {
+			t.Errorf("default Markdown omitted %q", value)
+		}
+	}
+	output.Reset()
+	if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: ReportVariantClient, Language: ReportLanguageRussian}); err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []string{"http-analysis", "http-form-check", "высокая"} {
+		if !markdownReportContains(output.String(), value) {
+			t.Errorf("Russian client report omitted %q", value)
+		}
+	}
 }
 
 func TestMarkdownRejectsInvalidSensitiveSummaryFingerprint(t *testing.T) {

@@ -906,9 +906,9 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 			FingerprintSHA256: strings.Repeat("a", 64), Recommendation: "Rotate.",
 		}},
 		Evidence: []Evidence{
-			{ID: "ev1", Kind: "http", SourceType: EvidenceSourceSelfReported, SubjectID: "fixture", ObservationType: "form", Content: raw, ObservedValue: raw, Summary: raw, Interpretation: raw,
+			{ID: "ev1", Kind: "http", SourceType: EvidenceSourceSelfReported, SubjectID: raw, ObservationType: "form", Content: raw, ObservedValue: raw, Summary: raw, Interpretation: raw,
 				Metadata: map[string]any{"body": raw, "route": "/login/" + raw + "?code=" + raw, "parameter": "field=" + raw, "probe_class": "form " + raw, "response_summary": "200 OK " + raw, "request_summary": raw, "method": "GET"}},
-			{ID: "ev2", Kind: "secret_observation", Content: raw, ObservedValue: raw},
+			{ID: "ev2", Kind: "secret_observation", Content: raw, ObservedValue: raw, SubjectID: raw},
 			{ID: "ev3", Kind: "http", Content: "ordinary fixture"},
 		},
 	}
@@ -946,8 +946,8 @@ func TestSensitiveEvidenceExcludesOpaquePayloads(t *testing.T) {
 		t.Error("opaque secret in default Markdown")
 	}
 	for _, e := range safe.Evidence[:2] {
-		if e.Content != "" || e.SHA256 != "" {
-			t.Errorf("retained payload or digest for %s", e.ID)
+		if e.Content != "" || e.SHA256 != "" || e.SubjectID != "" || e.ConfidenceClass != ConfidenceUnknown {
+			t.Errorf("retained subject, payload, digest or derived confidence for %s", e.ID)
 		}
 	}
 	if safe.Evidence[0].Metadata["method"] != "GET" || safe.Evidence[2].Content != "ordinary fixture" {

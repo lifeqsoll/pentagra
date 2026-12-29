@@ -62,6 +62,9 @@ func WriteMarkdown(w io.Writer, report Report) error {
 			writeFindings(&out, safe.Findings, len(safe.Limitations) > 0)
 		case "Evidence References":
 			writeEvidence(&out, safe.Evidence)
+			if len(safe.SensitiveEvidence) > 0 {
+				writeSensitiveSummary(&out, safe.SensitiveEvidence, labelsFor(ReportLanguageEnglish), "###", true)
+			}
 			writeRelations(&out, safe.Relations)
 		case "Remediation Recommendations":
 			writeListOrEmpty(&out, safe.Recommendations, "No recommendations recorded.")
@@ -1009,7 +1012,7 @@ func writeClientReport(out *strings.Builder, report Report, text markdownDiction
 	writeLocalizedCoverageSummary(out, report, text, language)
 	localizedSection(out, text["findings"])
 	writeLocalizedFindings(out, report.Findings, text, language, false)
-	writeSensitiveSummary(out, report.SensitiveEvidence, text, language, false)
+	writeSensitiveSummary(out, report.SensitiveEvidence, text, "##", false)
 	localizedSection(out, text["recommendations"])
 	writeListOrEmpty(out, report.Recommendations, text["not_recorded"])
 	localizedSection(out, text["limitations"])
@@ -1037,7 +1040,7 @@ func writeTechnicalReport(out *strings.Builder, report Report, text markdownDict
 	writeLocalizedFindings(out, report.Findings, text, language, true)
 	localizedSection(out, text["technical_details"])
 	writeLocalizedEvidence(out, report.Evidence, text, language)
-	writeSensitiveSummary(out, report.SensitiveEvidence, text, language, true)
+	writeSensitiveSummary(out, report.SensitiveEvidence, text, "##", true)
 	localizedSection(out, text["tools"])
 	writeLocalizedTools(out, report.ToolVersions, report.Tools, text, language)
 	localizedSection(out, text["timeline"])
@@ -1327,8 +1330,8 @@ func technicalEvidenceMetadata(metadata map[string]any) string {
 	return strings.Join(parts, "; ")
 }
 
-func writeSensitiveSummary(out *strings.Builder, summaries []SensitiveEvidenceSummary, text markdownDictionary, language ReportLanguage, technical bool) {
-	localizedSection(out, text["sensitive_evidence"])
+func writeSensitiveSummary(out *strings.Builder, summaries []SensitiveEvidenceSummary, text markdownDictionary, heading string, technical bool) {
+	fmt.Fprintf(out, "%s %s\n\n", heading, text["sensitive_evidence"])
 	if len(summaries) == 0 {
 		fmt.Fprintf(out, "%s\n\n", text["no_sensitive"])
 		return
@@ -1342,13 +1345,14 @@ func writeSensitiveSummary(out *strings.Builder, summaries []SensitiveEvidenceSu
 				escapeMarkdown(summary.Category), escapeMarkdown(localizedStatus(summary.Severity, text)), escapeMarkdown(summary.FingerprintSHA256), escapeMarkdown(summary.Recommendation))
 		}
 	} else {
-		fmt.Fprintf(out, "| %s | %s | %s | %s |\n|---|---|---|---|\n", text["evidence_ids"], text["category"], text["severity"], text["urgent_recommendation"])
+		fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n|---|---|---|---|---|---|\n",
+			text["evidence_ids"], text["module"], text["experiment"], text["category"], text["severity"], text["urgent_recommendation"])
 		for _, summary := range summaries {
-			fmt.Fprintf(out, "| %s | %s | %s | %s |\n", escapeMarkdown(summary.EvidenceID), escapeMarkdown(summary.Category), escapeMarkdown(summary.Severity), escapeMarkdown(summary.Recommendation))
+			fmt.Fprintf(out, "| %s | %s | %s | %s | %s | %s |\n", escapeMarkdown(summary.EvidenceID), escapeMarkdown(summary.ModuleID), escapeMarkdown(summary.Experiment),
+				escapeMarkdown(summary.Category), escapeMarkdown(localizedStatus(summary.Severity, text)), escapeMarkdown(summary.Recommendation))
 		}
 	}
 	out.WriteString("\n")
-	_ = language
 }
 
 func writeLocalizedTools(out *strings.Builder, versions map[string]string, tools []ToolSnapshot, text markdownDictionary, language ReportLanguage) {

@@ -479,3 +479,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - SQLite migration 8 adds one archived report per numbered attempt. The transition to a new attempt preserves the preceding report in the same transaction. A numbered write from an older attempt is rejected.
 - `report --scan-id SCAN_ID --attempt N` reads the exact snapshot through the existing read-only export path. The latest report remains the default for `--scan-id` alone. Existing report formats and `--input` remain supported. Earlier snapshots unavailable at migration time and old reports without an explicit attempt number are not reconstructed.
+
+### 2026-12-29 — Block 7 sensitive evidence in standard and localized reports
+
+- Explicitly sensitive evidence drops the subject identifier and observation payload before confidence assessment. Both a sensitive summary reference and a `secret_observation` marker apply the same rule.
+- Standard Markdown includes the existing technical summary with module, experiment, service origin, field, evidence ID, severity, fingerprint, and recommendation. The client summary includes the responsible module and experiment with localized severity. JSON and Markdown continue to use the same canonical report.
