@@ -56,7 +56,11 @@ func TestProcessRunnerChildHelper(t *testing.T) {
 			os.Exit(98)
 		}
 		if pidPath := os.Getenv("PENTA_PROCESS_CHILD_PID_FILE"); pidPath != "" {
-			if err := os.WriteFile(pidPath, []byte(fmt.Sprint(child.Process.Pid)), 0o600); err != nil {
+			tempPath := pidPath + ".tmp"
+			if err := os.WriteFile(tempPath, []byte(fmt.Sprint(child.Process.Pid)), 0o600); err != nil {
+				os.Exit(95)
+			}
+			if err := os.Rename(tempPath, pidPath); err != nil {
 				os.Exit(95)
 			}
 		}
