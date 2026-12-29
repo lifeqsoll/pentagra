@@ -967,6 +967,78 @@ func TestOrchestratedScanDryRunPrintsPlanWithoutOpeningDatabase(t *testing.T) {
 	}
 }
 
+func TestScanDryRunSeparatesScopeGrantsFromSelectedTargets(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	scopePath := filepath.Join(root, "review-scope.yaml")
+	contents := `engagement:
+  name: Scope preview fixture
+  authorized: true
+  expires_at: "2099-01-02T03:00:00Z"
+targets:
+  domains: [Example.test, "*.Example.test", other.example.test]
+  ips: [127.0.0.1]
+  cidrs: [192.0.2.0/24]
+exclusions:
+  domains: [private.example.test]
+  ports: [8443]
+policy:
+  active_scanning: true
+  subdomain_discovery: true
+  max_rate: 5
+  max_concurrency: 2
+  max_hosts: 4
+  allowed_ports: [443, 8443]
+  allowed_methods: [HEAD, GET]
+  allowed_categories: [http]
+`
+	if err := os.WriteFile(scopePath, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := newScanCommandWithDependencies(scanDependencies{Adapters: func(string) (map[string]scanner.Adapter, error) {
+		t.Fatal("dry run tried to load execution adapters")
+		return nil, nil
+	}})
+	var output bytes.Buffer
+	command.SetOut(&output)
+	command.SetArgs([]string{"--profile", "blackbox-full", "--target", "https://example.test", "--modules", "http-analysis", "--ports", "443,8443", "--rate", "2", "--threads", "1", "--scope", scopePath, "--ack-authorized", "--dry-run"})
+	if err := command.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var preview struct {
+		scanner.Plan
+		ScopePreview struct {
+			DeclaredAuthorized bool     `json:"declared_authorized"`
+			ExactDomains       []string `json:"exact_domains"`
+			WildcardDomains    []string `json:"wildcard_domains"`
+			IPs                []string `json:"ips"`
+			CIDRs              []string `json:"cidrs"`
+			ExpiresAt          string   `json:"expires_at"`
+		} `json:"scope_preview"`
+		RunBudget             time.Duration `json:"run_budget_ns"`
+		AdaptiveWorkUnplanned bool          `json:"adaptive_work_unplanned"`
+	}
+	if err := json.Unmarshal(output.Bytes(), &preview); err != nil {
+		t.Fatal(err)
+	}
+	grants := preview.ScopePreview
+	if !grants.DeclaredAuthorized || strings.Join(grants.ExactDomains, ",") != "example.test,other.example.test" || strings.Join(grants.WildcardDomains, ",") != "*.example.test" || strings.Join(grants.IPs, ",") != "127.0.0.1" || strings.Join(grants.CIDRs, ",") != "192.0.2.0/24" || grants.ExpiresAt != "2099-01-02T03:00:00Z" {
+		t.Fatalf("unexpected authorization grants: %#v", grants)
+	}
+	if len(preview.Targets) != 1 || preview.Targets[0].Host != "example.test" || preview.RunBudget != 90*time.Minute || !preview.AdaptiveWorkUnplanned || !strings.HasPrefix(preview.ScopeReference, "sha256:") {
+		t.Fatalf("unexpected preview selection, budget or reference: %#v", preview)
+	}
+	if preview.ScopeRestrictions == nil || !preview.ScopeRestrictions.SubdomainDiscovery || preview.ScopeRestrictions.MaxRate != 5 || preview.ScopeRestrictions.MaxConcurrency != 2 || strings.Join(preview.ScopeRestrictions.AllowedMethods, ",") != "HEAD,GET" || preview.MaxRate != 2 || preview.MaxConcurrency != 1 || strings.Join(preview.ScopeExclusions, ",") != "domain:private.example.test,port:8443" {
+		t.Fatalf("scope restrictions and selected limits differ from the fixture: %#v", preview)
+	}
+	if len(preview.Tasks) != 2 || preview.Tasks[0].Port != 443 || preview.Tasks[0].Method != "HEAD" || preview.Tasks[0].InitialStatus != "" || preview.Tasks[1].Port != 8443 || preview.Tasks[1].InitialStatus != report.ExecutionDeniedScope {
+		t.Fatalf("dry run changed selected tasks or lost the port denial: %#v", preview.Tasks)
+	}
+	if strings.Contains(output.String(), scopePath) {
+		t.Fatal("dry run exposed the local scope path")
+	}
+}
+
 func TestOrchestratedScanDryRunRecordsCurrentPOSTConsent(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PENTA_ROOT", root)
@@ -997,11 +1069,11 @@ policy:
 	if err := command.Execute(); err != nil {
 		t.Fatalf("dry-run with explicit POST confirmation: %v; output=%s", err, output.String())
 	}
-	var plan map[string]any
+	var plan scanner.Plan
 	if err := json.Unmarshal(output.Bytes(), &plan); err != nil {
 		t.Fatalf("decode dry-run plan: %v; output=%s", err, output.String())
 	}
-	if allowed, ok := plan["post_consent_granted"].(bool); !ok || !allowed {
+	if !plan.PostConsentGranted || plan.ScopeRestrictions == nil || !plan.ScopeRestrictions.PostConsent || !plan.ScopeRestrictions.AllowPost {
 		t.Fatalf("dry-run did not record per-run POST confirmation: %s", output.String())
 	}
 }

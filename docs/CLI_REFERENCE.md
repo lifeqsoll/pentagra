@@ -64,7 +64,7 @@ penta detect --target-file targets.txt --scope SCOPE.yaml \
 
 ## Scan
 
-A scan requires a built-in profile, an explicit scope file, and `--ack-authorized`. Use `--dry-run` to validate and print the plan without running adapters or creating a scan record.
+A scan requires a built-in profile, an explicit scope file, and `--ack-authorized`. Use `--dry-run` to validate and print the plan without running adapters or creating a scan record. `scope_preview` separates exact domain grants, wildcard domain grants, IPs, and CIDRs in the file from the targets selected for this plan. The preview also records scope expiry, the scope reference, exclusions, policy limits, and the selected run budget when applicable. Check each planned task for its method, port, and any scope denial. `adaptive_work_unplanned` indicates that later work depends on evidence from an actual run.
 
 ```sh
 penta scan --profile PROFILE --target AUTHORIZED_TARGET \

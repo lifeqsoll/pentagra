@@ -494,3 +494,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - `report --scan-id SCAN_ID --list-attempts` lists attempt state, timestamps, and whether its report is current, archived, or missing. The attempt list and snapshot locations come from a single read-only SQLite transaction. The CLI renders Markdown or JSON.
 - Fixtures verify archived and missing entries while a later attempt runs, its current snapshot after completion, and current-report discovery before migration 8. This adds archive navigation from the CLI. Starting a linked pass and the full terminal workflow remain open.
+
+### 2026-12-29 — Blocks 1 and 5 dry-run authorization preview
+
+- JSON dry runs show validated scope grants separately from the tasks and targets selected for that run. Exact domains, wildcard grants, IPs, CIDRs, expiry, and the normalized scope reference are available for review. The starting plan records the configured budget and explicitly flags adaptive work that is absent from the preview.
+- The preview uses existing policy limits and task authorization outcomes. Its POST consent flag is consistent with the plan. The focused fixture covers distinct grants and selection, a denied port, lower requested limits, and the absence of adapter initialization. Acknowledgement requirements and authorization behavior remain in force.

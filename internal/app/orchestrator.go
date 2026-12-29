@@ -416,7 +416,7 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	applyRequestedTimeout(&plan, timeout)
 	applyRequestedLimits(&plan, threads, rate)
 	if dryRun {
-		return writeJSON(cmd.OutOrStdout(), plan)
+		return writeScanScopePreview(cmd.OutOrStdout(), plan, currentScope, safeScopeYAML, runBudget)
 	}
 	root, err := workspaceRoot()
 	if err != nil {
