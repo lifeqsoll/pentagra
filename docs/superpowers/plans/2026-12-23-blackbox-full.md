@@ -474,3 +474,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - The canonical report stores why a deadline paused the attempt, its remaining task count, the sum of known task timeouts, and gaps in the estimate. The localized and default Markdown exports read the same data. Earlier reports can omit the continuation field.
 - The configured run budget and the calling session's deadline are recorded as separate causes. A later completed attempt drops the continuation section. A SQLite fixture verifies the saved pause and reopen flow with synthetic adapters.
+
+### 2026-12-29 — Blocks 7 and 8 historical report export
+
+- SQLite migration 8 adds one archived report per numbered attempt. The transition to a new attempt preserves the preceding report in the same transaction. A numbered write from an older attempt is rejected.
+- `report --scan-id SCAN_ID --attempt N` reads the exact snapshot through the existing read-only export path. The latest report remains the default for `--scan-id` alone. Existing report formats and `--input` remain supported. Earlier snapshots unavailable at migration time and old reports without an explicit attempt number are not reconstructed.

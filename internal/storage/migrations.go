@@ -373,6 +373,17 @@ var schemaMigrations = []migration{{
 		`CREATE INDEX idx_finding_history_evidence_id ON finding_history_evidence(evidence_id)`,
 		`CREATE INDEX idx_finding_identity_evidence_evidence_id ON finding_identity_evidence(evidence_id)`,
 	},
+}, {
+	version: 8,
+	statements: []string{
+		`CREATE TABLE scan_attempt_reports (
+			scan_id TEXT NOT NULL,
+			attempt_number INTEGER NOT NULL,
+			report_json TEXT NOT NULL CHECK (json_valid(report_json)),
+			PRIMARY KEY(scan_id, attempt_number),
+			FOREIGN KEY(scan_id, attempt_number) REFERENCES scan_attempts(scan_id, attempt_number) ON DELETE CASCADE
+		)`,
+	},
 }}
 
 func applyMigrations(db *sql.DB, migrations []migration) error {

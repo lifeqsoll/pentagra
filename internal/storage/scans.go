@@ -219,6 +219,9 @@ func (store *Store) BeginScanAttempt(ctx context.Context, scanID, scopeReference
 	if scanStatus != previousStatus || !validTerminalScanStatus(scanStatus) {
 		return 0, fmt.Errorf("%w: %s -> running", ErrInvalidScanTransition, scanStatus)
 	}
+	if err := archiveCurrentAttemptReport(ctx, tx, scanID, previousNumber); err != nil {
+		return 0, fmt.Errorf("archive the previous attempt report: %w", err)
+	}
 	attemptNumber := previousNumber + 1
 	startedAt := time.Now().UTC()
 	ownershipProtocol := ""
@@ -655,6 +658,12 @@ func (store *Store) PersistScanReport(ctx context.Context, scanID, engagementID 
 	var actualEngagement string
 	if err := tx.QueryRowContext(ctx, `SELECT engagement_id FROM scans WHERE id=?`, scanID).Scan(&actualEngagement); err != nil || actualEngagement != engagementID {
 		return fmt.Errorf("scan engagement does not match report engagement")
+	}
+	if attempt := clean.Reproducibility.AttemptNumber; attempt > 0 {
+		var latest int
+		if err := tx.QueryRowContext(ctx, `SELECT MAX(attempt_number) FROM scan_attempts WHERE scan_id=?`, scanID).Scan(&latest); err != nil || latest != attempt {
+			return fmt.Errorf("report attempt does not match the latest scan attempt")
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM graph_nodes WHERE scan_id=?`, scanID); err != nil {
 		return fmt.Errorf("replace prior scan graph nodes: %w", err)

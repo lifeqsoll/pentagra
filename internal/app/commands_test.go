@@ -634,6 +634,60 @@ policy:
 	}
 }
 
+func TestReportCommandExportsArchivedAuditAttempt(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("PENTA_ROOT", root)
+	ctx := context.Background()
+	db, err := storage.Open(filepath.Join(root, ".local", "share", "penta", "penta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	scan := storage.ScanRecord{ID: "scan-history-fixture", EngagementID: "eng-history", EngagementName: "History fixture", ProfileID: "linux-vps", ScopeYAML: "fixture", Status: "paused", StartedAt: time.Now().UTC()}
+	if err := db.CreateScan(ctx, scan); err != nil {
+		t.Fatal(err)
+	}
+	first := report.Report{
+		ID: scan.ID, GeneratedAt: scan.StartedAt, Title: "Paused snapshot", ExecutionStatus: report.ExecutionPartial,
+		Reproducibility: report.Reproducibility{AttemptNumber: 1},
+		Continuation:    &report.AuditContinuation{Reason: report.ContinuationParentDeadline, RemainingTasks: 2},
+	}
+	if err := db.PersistScanReport(ctx, scan.ID, scan.EngagementID, first); err != nil {
+		t.Fatal(err)
+	}
+	if attempt, err := db.BeginScanAttempt(ctx, scan.ID, "scope-fixture", "config-fixture", report.ReportSchemaVersion); err != nil || attempt != 2 {
+		t.Fatalf("begin next audit attempt = %d, %v", attempt, err)
+	}
+	second := report.Report{ID: scan.ID, GeneratedAt: time.Now().UTC(), Title: "Completed snapshot", ExecutionStatus: report.ExecutionCompleted, Reproducibility: report.Reproducibility{AttemptNumber: 2}}
+	if err := db.PersistScanReport(ctx, scan.ID, scan.EngagementID, second); err != nil {
+		t.Fatal(err)
+	}
+	first.Title = "Stale write"
+	if err := db.PersistScanReport(ctx, scan.ID, scan.EngagementID, first); err == nil {
+		t.Fatal("an older attempt replaced the current report")
+	}
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{[]string{"--attempt", "1", "--variant", "technical", "--language", "all"}, []string{"Paused snapshot", "Audit Continuation", "Продолжение аудита"}},
+		{[]string{"--format", "json"}, []string{"Completed snapshot", `"attempt_number": 2`}},
+	} {
+		out, err := runCommand(t, append([]string{"report", "--scan-id", scan.ID}, tc.args...)...)
+		if err != nil {
+			t.Fatalf("export saved audit: %v", err)
+		}
+		for _, want := range tc.want {
+			if !strings.Contains(out, want) {
+				t.Errorf("%v omitted %q", tc.args, want)
+			}
+		}
+	}
+	if _, err := runCommand(t, "report", "--scan-id", scan.ID, "--attempt", "3"); err == nil || !strings.Contains(err.Error(), "no saved report for attempt 3") {
+		t.Fatalf("missing attempt error = %v", err)
+	}
+}
+
 func TestReportCommandRequiresInputAndExportsRealReport(t *testing.T) {
 	if output, err := runCommand(t, "report"); err == nil || !strings.Contains(err.Error(), "--input") {
 		t.Fatalf("report without input should explain --input, output=%q err=%v", output, err)

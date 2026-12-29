@@ -37,6 +37,7 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 	}
 	required := []string{
 		"projects", "engagements", "scopes", "targets", "hosts", "services", "profiles", "modules", "scans", "tasks", "findings", "evidence", "tools", "tool_versions", "sessions", "reports", "audit_logs", "graph_nodes", "graph_edges", "notes", "note_links", "note_tags", "note_versions", "note_attachments", "relationships", "graph_snapshots", "scan_reports", "scan_attempts", "scan_attempt_tasks", "finding_identities", "finding_history", "finding_history_evidence", "finding_identity_evidence",
+		"scan_attempt_reports",
 	}
 	for _, name := range required {
 		if !got[name] {
@@ -47,8 +48,8 @@ func TestOpenCreatesRequiredSchema(t *testing.T) {
 	if err := store.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
 	}
 }
 
@@ -70,8 +71,8 @@ func TestOpenIsIdempotent(t *testing.T) {
 	if err := second.db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil {
 		t.Fatalf("read schema version: %v", err)
 	}
-	if version != 7 {
-		t.Fatalf("schema version = %d, want 7", version)
+	if version != 8 {
+		t.Fatalf("schema version = %d, want 8", version)
 	}
 }
 
@@ -116,8 +117,8 @@ func TestConcurrentOpenAppliesMigrationsOnce(t *testing.T) {
 	if err := opened[0].db.QueryRow(`SELECT MAX(version), COUNT(*) FROM schema_migrations`).Scan(&version, &migrations); err != nil {
 		t.Fatalf("read concurrently migrated schema: %v", err)
 	}
-	if version != 7 || migrations != 7 {
-		t.Fatalf("schema after concurrent open = version %d with %d migrations, want v7 with seven migrations", version, migrations)
+	if version != 8 || migrations != 8 {
+		t.Fatalf("schema after concurrent open = version %d with %d migrations, want v8 with eight migrations", version, migrations)
 	}
 }
 
@@ -192,8 +193,8 @@ func TestMigration7FailureRollsBackIdentitySchema(t *testing.T) {
 	if err := applyMigrations(db, schemaMigrations); err != nil {
 		t.Fatalf("retry valid migration after rollback: %v", err)
 	}
-	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 7 {
-		t.Fatalf("recovered migration schema version=%d err=%v, want 7", version, err)
+	if err := db.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
+		t.Fatalf("recovered migration schema version=%d err=%v, want 8", version, err)
 	}
 	for _, table := range []string{"finding_identities", "finding_history"} {
 		var count int

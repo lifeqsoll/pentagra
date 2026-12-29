@@ -2,6 +2,8 @@ package app
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -536,33 +538,29 @@ func newAuthProfileCommand() *cobra.Command {
 }
 
 func newReportCommand() *cobra.Command {
-	var input, outputPath, format, variant, language string
+	var input, scanID, outputPath, format, variant, language string
+	var attempt int
 	command := &cobra.Command{
 		Use:   "report",
-		Short: "Validate and export an existing JSON report",
+		Short: "Export a saved audit or validate and export a JSON report",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			if input == "" {
-				return errors.New("report requires --input with an existing JSON report")
+			if (input == "") == (scanID == "") {
+				return errors.New("report requires exactly one of --input or --scan-id")
 			}
-			data, err := readBoundedFile(input, maxInputSize)
-			if err != nil {
-				return fmt.Errorf("read report input: %w", err)
+			if cmd.Flags().Changed("attempt") && (scanID == "" || attempt < 1) {
+				return errors.New("--attempt requires --scan-id and a positive attempt number")
 			}
-			decoder := json.NewDecoder(strings.NewReader(string(data)))
-			decoder.DisallowUnknownFields()
 			var auditReport report.Report
-			if err := decoder.Decode(&auditReport); err != nil {
-				return fmt.Errorf("decode report: %w", err)
+			var err error
+			if scanID == "" {
+				auditReport, err = readImportedReport(input)
+			} else {
+				auditReport, err = readReportFromArchive(cmd.Context(), scanID, attempt)
 			}
-			var extra any
-			if err := decoder.Decode(&extra); err != io.EOF {
-				if err == nil {
-					return errors.New("report input must contain exactly one JSON document")
-				}
-				return fmt.Errorf("decode report trailing data: %w", err)
+			if err != nil {
+				return err
 			}
-			auditReport = report.MarkImported(auditReport)
 			var writer io.Writer = cmd.OutOrStdout()
 			var file *os.File
 			if outputPath != "" {
@@ -611,11 +609,54 @@ func newReportCommand() *cobra.Command {
 		},
 	}
 	command.Flags().StringVar(&input, "input", "", "Path to the existing JSON report")
+	command.Flags().StringVar(&scanID, "scan-id", "", "Read a saved report by scan ID")
+	command.Flags().IntVar(&attempt, "attempt", 0, "Attempt number to export (default: latest saved report)")
 	command.Flags().StringVarP(&outputPath, "output", "o", "", "Output path; existing files are never overwritten")
 	command.Flags().StringVar(&format, "format", "markdown", "Output format: markdown or json")
 	command.Flags().StringVar(&variant, "variant", "", "Markdown report variant: client, technical, or both")
 	command.Flags().StringVar(&language, "language", "", "Markdown report language: ru, en, or all")
 	return command
+}
+
+func readImportedReport(input string) (report.Report, error) {
+	data, err := readBoundedFile(input, maxInputSize)
+	if err != nil {
+		return report.Report{}, fmt.Errorf("read report input: %w", err)
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	var doc report.Report
+	if err := decoder.Decode(&doc); err != nil {
+		return report.Report{}, fmt.Errorf("decode report: %w", err)
+	}
+	var extra any
+	if err := decoder.Decode(&extra); err != io.EOF {
+		if err == nil {
+			return report.Report{}, errors.New("report input must contain exactly one JSON document")
+		}
+		return report.Report{}, fmt.Errorf("decode report trailing data: %w", err)
+	}
+	return report.MarkImported(doc), nil
+}
+
+func readReportFromArchive(ctx context.Context, scanID string, attempt int) (report.Report, error) {
+	store, err := openSavedDatabase(storage.OpenReadOnly)
+	if err != nil {
+		return report.Report{}, err
+	}
+	defer store.Close()
+	if attempt == 0 {
+		doc, err := store.GetScanReportWithFreshness(ctx, scanID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return report.Report{}, errors.New("no saved report for that scan")
+		}
+		return doc, err
+	}
+	doc, err := store.GetScanAttemptReport(ctx, scanID, attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return report.Report{}, fmt.Errorf("no saved report for attempt %d", attempt)
+	}
+	return doc, err
 }
 
 func readBoundedFile(path string, limit int64) ([]byte, error) {
