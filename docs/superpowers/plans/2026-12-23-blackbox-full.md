@@ -457,3 +457,15 @@ Append one dated entry per completed block with changed files, commit, checks ru
 - Persisted route provenance (`openapi` or `safe-crawler`) in adaptive probes and comparison evidence. Runtime rejects unknown provenance before sending a request; route, scope, pinned address, shared request-gate, response-size and canonical JSON controls remain in force.
 - A denied-role observation of 401/403/404 is now scheduled for an independent bounded recheck after an allowed-role success. The explicit denial is recorded as a completed outcome and never creates a finding; equal canonical JSON from a denied role remains only an unverified candidate.
 - RED→GREEN fixtures cover safe-crawler and OpenAPI provenance, unknown provenance rejection, same-origin-link inventory, role-attributed 403 scheduling and runtime recheck, plus Russian/English/all warning text. Documentation and `REMAINING.md` now describe these exact conditions. Block 6 remains partial for operator-supplied policy, missing TUI preview/mapping, ownership semantics, unsupported auth and non-GET/business-logic coverage.
+
+### 2026-12-29 — Block 7 report acceptance audit
+
+- Verified the existing canonical report path meets Block 7 acceptance: client/technical/both Markdown variants, ru/en/all output, bilingual English/Russian sections, structured Markdown tables, stable finding IDs, safe sensitive-evidence summaries, and explicit partial/unknown coverage.
+- Added a schema v2 fixture that renders the client and technical sections in both languages and preserves the report ID, summary, and unknown coverage.
+- Verification: focused report acceptance tests and `GOTOOLCHAIN=local GOPROXY=off go test ./internal/report -count=1` pass. Legacy finding normalization, JSON round-trip, redaction and validation coverage remain covered by existing tests.
+- Historical SQLite/files/backups are not rewritten by report export, and arbitrary free-form text without recognizable secret markers cannot be guaranteed clean; these remain explicit limits. Block 7 acceptance is verified; Block 9 integration/release acceptance remains open.
+
+### 2026-12-29 — Blocks 5 and 7 checkpoint coverage
+
+- Reports include planned tasks with no recorded outcome. Runnable tasks appear as pending and known planning denials retain their status and reason. Rows have no fabricated timestamps, and the scheduler and stored task checkpoints still use actual outcomes.
+- A synthetic regression combines a completed task, a pending task and a scope denial. The original report showed full coverage. The corrected JSON export reports partial coverage and bilingual Markdown preserves the budget expiry notice and pending state.

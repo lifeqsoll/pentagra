@@ -421,6 +421,8 @@ func finalizeTaskChecks(task Task, status report.ExecutionStatus, reason string,
 		check.EvidenceIDs = nil
 		check.ErrorCode, check.ErrorMessage, check.SkipReason = "", "", ""
 		switch status {
+		case report.ExecutionPending:
+			check.Status = report.CheckPending
 		case report.ExecutionCompleted:
 			check.Status = report.CheckCompleted
 		case report.ExecutionFailedTimeout:

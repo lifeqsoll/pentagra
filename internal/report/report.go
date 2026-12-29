@@ -299,6 +299,8 @@ type Relation struct {
 type ExecutionStatus string
 
 const (
+	// ExecutionPending is a report entry for a planned module without an outcome.
+	ExecutionPending               ExecutionStatus = "pending"
 	ExecutionRunning               ExecutionStatus = "running"
 	ExecutionCompleted             ExecutionStatus = "completed"
 	ExecutionPartial               ExecutionStatus = "partial"
@@ -634,7 +636,7 @@ func (r Report) validate() error {
 			return fmt.Errorf("module_executions[%d].id is duplicated", i)
 		}
 		executionIDs[execution.ID] = struct{}{}
-		if !validExecutionStatus(execution.Status) {
+		if execution.Status != ExecutionPending && !validExecutionStatus(execution.Status) {
 			return fmt.Errorf("module_executions[%d].status is invalid", i)
 		}
 		if execution.Status != ExecutionCompleted && execution.Status != ExecutionRunning && strings.TrimSpace(execution.Reason) == "" {

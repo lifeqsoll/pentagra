@@ -2453,6 +2453,28 @@ func buildScanReport(scanID, profileID string, plan scanner.Plan, results map[st
 			}
 		}
 	}
+	for _, task := range plan.Tasks {
+		if _, recorded := results[task.ID]; recorded {
+			continue
+		}
+		status, reason := task.InitialStatus, task.InitialReason
+		if status == "" {
+			status, reason = report.ExecutionPending, "No outcome recorded yet."
+		} else if reason == "" {
+			reason = "execution prerequisite was unavailable"
+		}
+		checks := scanner.EnsureTaskChecks(task, scanner.TaskResult{ModuleID: task.ModuleID, Status: status, Reason: reason}).Checks
+		coverage := report.SummarizeCoverage(checks)
+		result.ModuleExecutions = append(result.ModuleExecutions, report.ModuleExecution{
+			ID: task.ID, ModuleID: task.ModuleID, ModuleVersion: taskVersionOrUnknown(task.ModuleVersion),
+			Status: status, Reason: reason, Checks: checks, Coverage: &coverage,
+		})
+	}
+	if len(result.ModuleExecutions) > len(resultList) {
+		sort.Slice(result.ModuleExecutions, func(i, j int) bool {
+			return result.ModuleExecutions[i].ID < result.ModuleExecutions[j].ID
+		})
+	}
 	result.Coverage = report.AggregateCoverage(result.ModuleExecutions)
 	return result
 }

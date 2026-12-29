@@ -99,6 +99,27 @@ func TestMarkdownReportVariantsAndLanguages(t *testing.T) {
 	}
 }
 
+func TestMarkdownReportVariantsPreserveOlderSchemaInput(t *testing.T) {
+	var legacy Report
+	legacyJSON := []byte(`{"schema_version":"2","id":"legacy-report","generated_at":"2026-12-01T00:00:00Z","summary":"Legacy report summary","tool_versions":{"penta":"1.0.0"}}`)
+	if err := json.Unmarshal(legacyJSON, &legacy); err != nil {
+		t.Fatalf("decode legacy report: %v", err)
+	}
+	canonical := CanonicalizeReport(legacy)
+	if canonical.SchemaVersion != ReportSchemaVersion || canonical.ID != "legacy-report" || canonical.Summary != "Legacy report summary" || canonical.Coverage == nil || canonical.Coverage.State != CoverageUnknown {
+		t.Fatalf("legacy report canonicalization changed existing fields or lost unknown coverage: %#v", canonical)
+	}
+	var output bytes.Buffer
+	if err := WriteMarkdownWithOptions(&output, legacy, MarkdownOptions{Variant: ReportVariantBoth, Language: ReportLanguageAll}); err != nil {
+		t.Fatalf("WriteMarkdownWithOptions(legacy): %v", err)
+	}
+	for _, expected := range []string{"# Client and Technical Report", "# Клиентский и технический отчёт", "Legacy report summary", "Per-check coverage is unknown", "Покрытие проверок неизвестно", "legacy-report"} {
+		if !markdownReportContains(output.String(), expected) {
+			t.Errorf("legacy schema report omitted %q: %s", expected, output.String())
+		}
+	}
+}
+
 func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testing.T) {
 	input := sampleReport()
 	input.Findings = []Finding{{

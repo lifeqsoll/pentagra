@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -168,6 +169,68 @@ func TestBuildScanReportPreservesTypedTaskFailure(t *testing.T) {
 	})
 	if len(result.ModuleExecutions) != 1 || result.ModuleExecutions[0].Failure == nil || result.ModuleExecutions[0].Failure.Code != report.ErrorDeadlineExceeded || !result.ModuleExecutions[0].Failure.Retryable {
 		t.Fatalf("scan report lost typed task failure: %#v", result.ModuleExecutions)
+	}
+}
+
+func TestBuildScanReportIncludesUnfinishedPlanInCoverage(t *testing.T) {
+	plan := scanner.Plan{Tasks: []scanner.Task{
+		{ID: "dns-done", ModuleID: "dns-inventory"},
+		{ID: "tls-next", ModuleID: "tls-audit", Timeout: time.Second},
+		{ID: "http-denied", ModuleID: "http-analysis", InitialStatus: report.ExecutionDeniedScope, InitialReason: "outside authorized scope"},
+	}}
+	results := map[string]scanner.TaskResult{"dns-done": {TaskID: "dns-done", ModuleID: "dns-inventory", Status: report.ExecutionCompleted}}
+	checkpoint := buildScanReport("scan-queue-fixture", "web", plan, results)
+	if checkpoint.ExecutionStatus != report.ExecutionRunning {
+		t.Fatalf("checkpoint status = %q, want running", checkpoint.ExecutionStatus)
+	}
+	markRunBudgetExpired(&checkpoint, 1)
+	ctx := context.Background()
+	store, err := storage.Open(filepath.Join(t.TempDir(), "checkpoint.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.CreateScan(ctx, storage.ScanRecord{
+		ID: checkpoint.ID, EngagementID: "eng-queue", EngagementName: "Queue fixture", ProfileID: "web",
+		Status: "paused", ScopeYAML: "fixture", StartedAt: checkpoint.GeneratedAt,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.PersistScanReport(ctx, checkpoint.ID, "eng-queue", checkpoint); err != nil {
+		t.Fatal(err)
+	}
+	archived, err := store.GetScanReport(ctx, checkpoint.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if records, err := store.GetScanTasks(ctx, checkpoint.ID); err != nil || len(records) != 0 {
+		t.Fatalf("report persistence wrote task checkpoint records: %v, %v", records, err)
+	}
+	var output bytes.Buffer
+	if err := report.WriteJSON(&output, archived); err != nil {
+		t.Fatal(err)
+	}
+	var saved report.Report
+	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
+		t.Fatal(err)
+	}
+	if got := saved.Coverage; got == nil || got.State != report.CoveragePartial || got.RequiredChecks != 3 || got.CompletedRequiredChecks != 1 || got.PendingChecks != 1 || got.SkippedChecks != 1 {
+		t.Fatalf("saved coverage = %#v, want complete, pending, and skipped checks", got)
+	}
+	if len(saved.ModuleExecutions) != 3 || saved.ModuleExecutions[1].Status != report.ExecutionDeniedScope || saved.ModuleExecutions[2].Status != "pending" || !saved.ModuleExecutions[2].StartedAt.IsZero() || !saved.ModuleExecutions[2].CompletedAt.IsZero() {
+		t.Fatalf("saved executions = %#v, want ordered outcomes without a fabricated start or finish", saved.ModuleExecutions)
+	}
+	if len(results) != 1 || plan.Tasks[1].Checks != nil {
+		t.Fatal("building the report changed recorded results or the plan")
+	}
+	output.Reset()
+	if err := report.WriteMarkdownWithOptions(&output, saved, report.MarkdownOptions{Variant: report.ReportVariantTechnical, Language: report.ReportLanguageAll}); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"No outcome recorded yet", "Результат пока не сохранён", "Общий лимит времени истёк"} {
+		if !strings.Contains(output.String(), want) {
+			t.Errorf("saved Markdown is missing %q", want)
+		}
 	}
 }
 
