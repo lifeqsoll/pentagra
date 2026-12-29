@@ -100,10 +100,16 @@ type AuthFunctionExpectation struct {
 	DenyRoles  []string `json:"deny_roles"`
 }
 
+const (
+	AuthFunctionRouteSourceOpenAPI     = "openapi"
+	AuthFunctionRouteSourceSafeCrawler = "safe-crawler"
+)
+
 // AuthFunctionProbe binds a function expectation to actor-attributed route
 // observations before a bounded, in-memory response comparison.
 type AuthFunctionProbe struct {
 	Path                  string `json:"path"`
+	RouteEvidenceSource   string `json:"route_evidence_source"`
 	AllowedActorID        string `json:"allowed_actor_id"`
 	DeniedActorID         string `json:"denied_actor_id"`
 	AllowedRole           string `json:"allowed_role"`

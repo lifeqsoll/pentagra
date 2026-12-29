@@ -1962,7 +1962,7 @@ func applyProfileCoverageNotes(plan *scanner.Plan) {
 		return
 	}
 	plan.Warnings = appendUniqueStrings(plan.Warnings,
-		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred. BFLA comparisons require explicit function_access rules and exact observed OpenAPI GET routes; other functions remain not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.")
+		"This profile runs scoped DNS/TLS/HTTP checks, adaptive GET route discovery, and read-only SQLi/XSS checks; approved POST markers require separate scope and resume consent. When --auth-profile provides at least two supported same-role actors and discovery finds a supported OpenAPI GET collection/detail pair, PENTAGRA performs bounded cross-actor comparisons and reports only unverified BOLA candidates when an object absent from a peer collection returns the same identifier and canonical response. Ownership policy cannot be inferred. BFLA comparisons require explicit function_access rules and exact GET routes backed by scoped OpenAPI or safe same-origin crawler evidence; allowed-role success and denied-role success or explicit denial are rechecked; other functions remain not tested. Active ZAP rules and non-web protocol-specific audits remain not tested.")
 }
 
 func buildAdaptiveWebRouteStage(plan scanner.Plan, results map[string]scanner.TaskResult) ([]scanner.Task, []string) {
@@ -2264,6 +2264,21 @@ func sameAdaptiveTaskRequestPlan(stored, rebuilt scanner.Task) bool {
 	rebuilt.PostConsent = false
 	rebuilt.InitialStatus = ""
 	rebuilt.InitialReason = ""
+	if stored.ModuleID == "authenticated-function-access" && stored.ModuleVersion == "0.1.0" && rebuilt.ModuleVersion == "0.2.0" && len(stored.AuthFunctionProbes) == len(rebuilt.AuthFunctionProbes) {
+		legacyProbeShape := true
+		for index := range stored.AuthFunctionProbes {
+			if stored.AuthFunctionProbes[index].RouteEvidenceSource != "" || rebuilt.AuthFunctionProbes[index].RouteEvidenceSource == "" {
+				legacyProbeShape = false
+				break
+			}
+		}
+		if legacyProbeShape {
+			stored.ModuleVersion = rebuilt.ModuleVersion
+			for index := range stored.AuthFunctionProbes {
+				stored.AuthFunctionProbes[index].RouteEvidenceSource = rebuilt.AuthFunctionProbes[index].RouteEvidenceSource
+			}
+		}
+	}
 	storedJSON, storedErr := json.Marshal(stored)
 	rebuiltJSON, rebuiltErr := json.Marshal(rebuilt)
 	return storedErr == nil && rebuiltErr == nil && string(storedJSON) == string(rebuiltJSON)

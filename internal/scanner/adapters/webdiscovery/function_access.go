@@ -19,6 +19,7 @@ const maxAuthenticatedFunctionProbes = 32
 
 type functionAccessOutcome struct {
 	Path                  string `json:"path"`
+	RouteEvidenceSource   string `json:"route_evidence_source"`
 	AllowedActor          string `json:"allowed_actor"`
 	AllowedRole           string `json:"allowed_role"`
 	DeniedActor           string `json:"denied_actor"`
@@ -96,7 +97,7 @@ func (adapter Adapter) runAuthenticatedFunctionAccess(ctx context.Context, task 
 		}
 
 		outcome := functionAccessOutcome{
-			Path: probe.Path, AllowedActor: allowedActor.ID, AllowedRole: allowedActor.Role,
+			Path: probe.Path, RouteEvidenceSource: probe.RouteEvidenceSource, AllowedActor: allowedActor.ID, AllowedRole: allowedActor.Role,
 			DeniedActor: deniedActor.ID, DeniedRole: deniedActor.Role,
 			AllowedStatus: allowedPage.status, DeniedStatus: deniedPage.status,
 			AllowedObservedStatus: probe.AllowedObservedStatus, DeniedObservedStatus: probe.DeniedObservedStatus,
@@ -133,12 +134,20 @@ func taskForAuthActor(task scanner.Task, actor authprofile.Actor) scanner.Task {
 }
 
 func validAuthenticatedFunctionProbe(probe scanner.AuthFunctionProbe, profile authprofile.Profile) bool {
-	if !validAuthenticatedFunctionPath(probe.Path) || strings.ContainsAny(probe.Path, "{}") || probe.AllowedRole == "" || probe.DeniedRole == "" || probe.AllowedRole == probe.DeniedRole || probe.AllowedObservedStatus < 200 || probe.AllowedObservedStatus >= 300 || probe.DeniedObservedStatus < 200 || probe.DeniedObservedStatus >= 300 || !profileExpectsFunctionAccess(profile, probe) {
+	if !validAuthenticatedFunctionPath(probe.Path) || strings.ContainsAny(probe.Path, "{}") || (probe.RouteEvidenceSource != scanner.AuthFunctionRouteSourceOpenAPI && probe.RouteEvidenceSource != scanner.AuthFunctionRouteSourceSafeCrawler) || probe.AllowedRole == "" || probe.DeniedRole == "" || probe.AllowedRole == probe.DeniedRole || !successfulHTTPStatus(probe.AllowedObservedStatus) || (!successfulHTTPStatus(probe.DeniedObservedStatus) && !explicitFunctionDenialStatus(probe.DeniedObservedStatus)) || !profileExpectsFunctionAccess(profile, probe) {
 		return false
 	}
 	allowed := authActorByID(profile, probe.AllowedActorID)
 	denied := authActorByID(profile, probe.DeniedActorID)
 	return allowed.ID != "" && denied.ID != "" && allowed.ID != denied.ID && allowed.Role == probe.AllowedRole && denied.Role == probe.DeniedRole && supportedAuthActor(allowed) && supportedAuthActor(denied)
+}
+
+func successfulHTTPStatus(status int) bool {
+	return status >= 200 && status < 300
+}
+
+func explicitFunctionDenialStatus(status int) bool {
+	return status == 401 || status == 403 || status == 404
 }
 
 func validAuthenticatedFunctionPath(path string) bool {

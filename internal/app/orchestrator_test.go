@@ -900,8 +900,19 @@ func TestBuildAdaptiveFunctionAccessTasksRequiresExactObservedOpenAPIRoute(t *te
 		t.Fatalf("function-access task not bound to route target: %#v", tasks[0])
 	}
 	probe := tasks[0].AuthFunctionProbes[0]
-	if probe.Path != "/api/admin/reports" || probe.AllowedActorID != "admin_a" || probe.DeniedActorID != "user_a" || probe.AllowedObservedStatus != 200 || probe.DeniedObservedStatus != 200 {
+	if probe.Path != "/api/admin/reports" || probe.RouteEvidenceSource != "openapi" || probe.AllowedActorID != "admin_a" || probe.DeniedActorID != "user_a" || probe.AllowedObservedStatus != 200 || probe.DeniedObservedStatus != 200 {
 		t.Fatalf("function-access probe = %#v; want exact OpenAPI route and role observations", probe)
+	}
+	deniedResult := results[deniedObservation.ID]
+	deniedResult.Assets = []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": "user_a", "status": 403}}}
+	deniedResults := make(map[string]scanner.TaskResult, len(results))
+	for key, value := range results {
+		deniedResults[key] = value
+	}
+	deniedResults[deniedObservation.ID] = deniedResult
+	deniedTasks, deniedWarnings := buildAdaptiveFunctionAccessTasks(plan, deniedResults)
+	if len(deniedTasks) != 1 || len(deniedWarnings) != 0 || deniedTasks[0].AuthFunctionProbes[0].DeniedObservedStatus != 403 {
+		t.Fatalf("explicit denied-role observation was not scheduled for verification: tasks=%#v warnings=%#v", deniedTasks, deniedWarnings)
 	}
 
 	for _, mutate := range []func(map[string]scanner.TaskResult){
@@ -957,6 +968,71 @@ func TestBuildAdaptiveFunctionAccessTasksRequiresExactObservedOpenAPIRoute(t *te
 	rootTasks, rootWarnings := buildAdaptiveFunctionAccessTasks(rootPlan, rootResults)
 	if len(rootTasks) != 1 || len(rootWarnings) != 0 || rootTasks[0].AuthFunctionProbes[0].Path != "/" {
 		t.Fatalf("root GET function-access tasks=%#v warnings=%#v; explicit safe root expectation should be schedulable", rootTasks, rootWarnings)
+	}
+}
+
+func TestBuildAdaptiveFunctionAccessTasksAcceptsExactSafeCrawlerRoute(t *testing.T) {
+	parsed, err := target.Parse("https://app.example.test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorized := scope.Scope{
+		Engagement: scope.Engagement{Name: "function access crawler fixture", Authorized: true},
+		Targets:    scope.Targets{Domains: []string{"app.example.test"}},
+		Policy: scope.Policy{ActiveScanning: true, AuthenticatedAudit: true, MaxRate: 4, MaxConcurrency: 2, MaxHosts: 1,
+			AllowedPorts: []int{443}, AllowedMethods: []string{"GET", "HEAD"}, AllowedCategories: []string{"http"}},
+	}
+	routeTask := scanner.Task{ID: "function-crawler-route", ModuleID: "web-route-discovery", ProfileID: "blackbox-full", Target: parsed[0], Port: 443,
+		Action: scope.ActionActive, Method: "GET", Category: "http", Rate: 2, Concurrency: 1, HostsRequested: 1, Timeout: time.Minute, AuthorizedScope: authorized}
+	allowedObservation := scanner.Task{ID: "function-admin-observation", ModuleID: "authenticated-web-observation", Target: parsed[0], Port: 443, AuthActorID: "admin_a", AuthActorRole: "admin"}
+	deniedObservation := scanner.Task{ID: "function-user-observation", ModuleID: "authenticated-web-observation", Target: parsed[0], Port: 443, AuthActorID: "user_a", AuthActorRole: "user"}
+	plan := scanner.Plan{
+		ProfileID: "blackbox-full", AuthProfileID: "fixture-profile",
+		AuthActors:         []scanner.AuthActor{{ID: "admin_a", Role: "admin", Type: "bearer-env"}, {ID: "user_a", Role: "user", Type: "bearer-env"}},
+		AuthFunctionAccess: []scanner.AuthFunctionExpectation{{Path: "/api/admin/reports", Method: "GET", AllowRoles: []string{"admin"}, DenyRoles: []string{"user"}}},
+		Tasks:              []scanner.Task{routeTask, allowedObservation, deniedObservation},
+	}
+	results := map[string]scanner.TaskResult{
+		routeTask.ID: {TaskID: routeTask.ID, ModuleID: routeTask.ModuleID, Target: routeTask.Target.Host, Port: routeTask.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "source": "bounded-get-crawl", "status": 200}}}},
+		allowedObservation.ID: {TaskID: allowedObservation.ID, ModuleID: allowedObservation.ModuleID, Target: allowedObservation.Target.Host, Port: allowedObservation.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": "admin_a", "status": 200}}}},
+		deniedObservation.ID: {TaskID: deniedObservation.ID, ModuleID: deniedObservation.ModuleID, Target: deniedObservation.Target.Host, Port: deniedObservation.Port, Status: report.ExecutionCompleted,
+			Assets: []report.Asset{{Type: "web_endpoint", Metadata: map[string]any{"method": "GET", "path": "/api/admin/reports", "actor_id": "user_a", "status": 200}}}},
+	}
+
+	tasks, warnings := buildAdaptiveFunctionAccessTasks(plan, results)
+	if len(tasks) != 1 || len(warnings) != 0 {
+		t.Fatalf("function-access tasks=%#v warnings=%#v; want one comparison for an exact safe crawler route", tasks, warnings)
+	}
+	if got := tasks[0].AuthFunctionProbes[0].Path; got != "/api/admin/reports" {
+		t.Fatalf("function-access path = %q; want exact crawler path", got)
+	}
+	if got := tasks[0].AuthFunctionProbes[0].RouteEvidenceSource; got != "safe-crawler" {
+		t.Fatalf("route evidence source = %q; want safe-crawler", got)
+	}
+	linkResults := make(map[string]scanner.TaskResult, len(results))
+	for key, value := range results {
+		linkResults[key] = value
+	}
+	routeLinkResult := linkResults[routeTask.ID]
+	routeLinkResult.Assets = append([]report.Asset(nil), routeLinkResult.Assets...)
+	routeLinkResult.Assets[0].Metadata = map[string]any{"method": "GET", "path": "/api/admin/reports", "source": "same-origin-link"}
+	linkResults[routeTask.ID] = routeLinkResult
+	if got, gotWarnings := buildAdaptiveFunctionAccessTasks(plan, linkResults); len(got) != 1 || len(gotWarnings) != 0 || got[0].AuthFunctionProbes[0].RouteEvidenceSource != "safe-crawler" {
+		t.Fatalf("exact same-origin crawler link was not accepted with actor fetch evidence: tasks=%#v warnings=%#v", got, gotWarnings)
+	}
+
+	unknownSourceResults := make(map[string]scanner.TaskResult, len(results))
+	for key, value := range results {
+		unknownSourceResults[key] = value
+	}
+	routeResult := unknownSourceResults[routeTask.ID]
+	routeResult.Assets = append([]report.Asset(nil), routeResult.Assets...)
+	routeResult.Assets[0].Metadata = map[string]any{"method": "GET", "path": "/api/admin/reports", "source": "external-tool", "status": 200}
+	unknownSourceResults[routeTask.ID] = routeResult
+	if got, gotWarnings := buildAdaptiveFunctionAccessTasks(plan, unknownSourceResults); len(got) != 0 || len(gotWarnings) == 0 {
+		t.Fatalf("unknown route provenance scheduled a function comparison: tasks=%#v warnings=%#v", got, gotWarnings)
 	}
 }
 

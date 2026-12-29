@@ -362,7 +362,7 @@ func TestAuthenticatedFunctionAccessCandidateRequiresMatchingRoleResponses(t *te
 	task.ModuleID = "authenticated-function-access"
 	task.AuthActorRole = "admin"
 	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
-		Path: "/api/admin/reports", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+		Path: "/api/admin/reports", RouteEvidenceSource: "safe-crawler", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
 	}}
 	gate := &countingGate{}
 	ctx := requestgate.With(context.Background(), gate)
@@ -394,6 +394,9 @@ func TestAuthenticatedFunctionAccessCandidateRequiresMatchingRoleResponses(t *te
 	if !strings.Contains(encoded, "/api/admin/reports") || !strings.Contains(encoded, "admin") || !strings.Contains(encoded, "user") {
 		t.Fatalf("function-access evidence lacks route or explicit role mapping: %s", encoded)
 	}
+	if !strings.Contains(encoded, "route_evidence_source") || !strings.Contains(encoded, "safe-crawler") {
+		t.Fatalf("function-access evidence lacks route inventory provenance: %s", encoded)
+	}
 }
 
 func TestAuthenticatedFunctionAccessDoesNotTreatStatusOrDifferentJSONAsCandidate(t *testing.T) {
@@ -423,8 +426,12 @@ func TestAuthenticatedFunctionAccessDoesNotTreatStatusOrDifferentJSONAsCandidate
 			task := objectAccessFixtureTask(t, server.URL, profile)
 			task.ModuleID = "authenticated-function-access"
 			task.AuthActorRole = "admin"
+			deniedObservedStatus := 200
+			if test.userStatus == http.StatusForbidden {
+				deniedObservedStatus = http.StatusForbidden
+			}
 			task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
-				Path: "/api/admin/reports", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+				Path: "/api/admin/reports", RouteEvidenceSource: "openapi", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: deniedObservedStatus,
 			}}
 			result := (Adapter{AuthProfile: &profile, CredentialLookup: func(name string) (string, bool) {
 				if name == "PENTA_USER_A_TOKEN" {
@@ -451,11 +458,17 @@ func TestAuthenticatedFunctionAccessRejectsUnsafePathBeforeNetwork(t *testing.T)
 	task.ModuleID = "authenticated-function-access"
 	task.AuthActorRole = "admin"
 	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{
-		Path: "/api/admin/reports?user=1", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
+		Path: "/api/admin/reports?user=1", RouteEvidenceSource: "openapi", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200,
 	}}
 	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
 	if result.Status != report.ExecutionDeniedScope || requests != 0 {
 		t.Fatalf("unsafe function-access probe = status:%s requests:%d; want denial before network", result.Status, requests)
+	}
+	task.AuthFunctionProbes[0].Path = "/api/admin/reports"
+	task.AuthFunctionProbes[0].RouteEvidenceSource = "external-tool"
+	result = (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
+	if result.Status != report.ExecutionDeniedScope || requests != 0 {
+		t.Fatalf("unknown route provenance = status:%s requests:%d; want denial before network", result.Status, requests)
 	}
 }
 
@@ -475,7 +488,7 @@ func TestAuthenticatedFunctionAccessAllowsExplicitRootGETRoute(t *testing.T) {
 	task := objectAccessFixtureTask(t, server.URL, profile)
 	task.ModuleID = "authenticated-function-access"
 	task.AuthActorRole = "admin"
-	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{Path: "/", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200}}
+	task.AuthFunctionProbes = []scanner.AuthFunctionProbe{{Path: "/", RouteEvidenceSource: "openapi", AllowedActorID: "user_a", DeniedActorID: "user_b", AllowedRole: "admin", DeniedRole: "user", AllowedObservedStatus: 200, DeniedObservedStatus: 200}}
 	result := (Adapter{AuthProfile: &profile, CredentialLookup: func(string) (string, bool) { return "fixture-token", true }}).Run(context.Background(), task)
 	if result.Status != report.ExecutionCompleted || len(result.Findings) != 1 {
 		t.Fatalf("root function-access result = status:%s findings:%#v reason:%q; want one unverified candidate", result.Status, result.Findings, result.Reason)

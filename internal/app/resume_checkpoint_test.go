@@ -410,7 +410,7 @@ func TestRestoreAdaptiveWebTasksRebuildsFunctionAccessFromExactRoleEvidence(t *t
 	storedPlan.Tasks = append(append([]scanner.Task(nil), savedAuthorizationPlan.Tasks...), routeTasks...)
 	storedPlan.Tasks = append(storedPlan.Tasks, authTasks...)
 	storedPlan.Tasks = append(storedPlan.Tasks, functionTasks...)
-	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0", "authenticated-function-access": "0.1.0"}
+	storedPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0", "authenticated-function-access": "0.2.0"}
 	encodeStored := func(result scanner.TaskResult) storage.StoredScanTask {
 		encoded, marshalErr := json.Marshal(result)
 		if marshalErr != nil {
@@ -421,6 +421,29 @@ func TestRestoreAdaptiveWebTasksRebuildsFunctionAccessFromExactRoleEvidence(t *t
 	storedResults := []storage.StoredScanTask{encodeStored(httpResult), encodeStored(routeResult)}
 	for _, task := range authTasks {
 		storedResults = append(storedResults, encodeStored(results[task.ID]))
+	}
+	legacyStoredPlan := storedPlan
+	legacyStoredPlan.Tasks = append([]scanner.Task(nil), storedPlan.Tasks...)
+	legacyStoredPlan.ModuleVersions = map[string]string{"web-route-discovery": "0.1.0", "authenticated-web-observation": "0.1.0", "authenticated-function-access": "0.1.0"}
+	for index := range legacyStoredPlan.Tasks {
+		if legacyStoredPlan.Tasks[index].ModuleID == "authenticated-function-access" {
+			legacyStoredPlan.Tasks[index].ModuleVersion = "0.1.0"
+			legacyStoredPlan.Tasks[index].AuthFunctionProbes[0].RouteEvidenceSource = ""
+		}
+	}
+	legacyRestored, _, legacyErr := restoreAdaptiveWebTasks(savedAuthorizationPlan, legacyStoredPlan, storedResults, savedScope)
+	if legacyErr != nil {
+		t.Fatalf("restoreAdaptiveWebTasks() legacy function task: %v", legacyErr)
+	}
+	foundLegacyFunction := false
+	for _, task := range legacyRestored {
+		if task.ModuleID == "authenticated-function-access" && task.AuthFunctionProbes[0].RouteEvidenceSource == "openapi" {
+			foundLegacyFunction = true
+			break
+		}
+	}
+	if !foundLegacyFunction {
+		t.Fatalf("legacy BFLA task did not recover route evidence source: %#v", legacyRestored)
 	}
 	currentScope := savedScope
 	currentScope.Policy.AuthenticatedAudit = false

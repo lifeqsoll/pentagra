@@ -44,7 +44,7 @@ func buildAdaptiveFunctionAccessTasks(plan scanner.Plan, results map[string]scan
 		routeTasks = append(routeTasks, task)
 	}
 	if len(routeTasks) == 0 {
-		return nil, []string{"No completed scoped OpenAPI route inventory was available; expected function-access rules were not tested."}
+		return nil, []string{"No completed scoped web route inventory was available; expected function-access rules were not tested."}
 	}
 
 	tasks := make([]scanner.Task, 0)
@@ -57,8 +57,9 @@ func buildAdaptiveFunctionAccessTasks(plan scanner.Plan, results map[string]scan
 				warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for %s was not tested because it is not a safe exact GET route.", path))
 				continue
 			}
-			if !hasOpenAPIGetRoute(routeResult.Assets, path) {
-				warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for GET %s was not tested because discovery did not find that exact OpenAPI operation.", path))
+			routeEvidenceSource := functionRouteEvidenceSource(routeResult.Assets, path)
+			if routeEvidenceSource == "" {
+				warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for GET %s was not tested because discovery did not find that exact OpenAPI operation or safe crawler route.", path))
 				continue
 			}
 			for _, allowedRole := range expectation.AllowRoles {
@@ -73,10 +74,12 @@ func buildAdaptiveFunctionAccessTasks(plan scanner.Plan, results map[string]scan
 					deniedObservation, deniedFound := firstSuccessfulFunctionObservation(denied)
 					if !deniedFound {
 						if actor, status, observed := firstExplicitFunctionDenial(denied); observed {
-							warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for GET %s observed %s returning HTTP %d; this was not independently rechecked.", path, actor.ID, status))
-						} else {
-							warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for GET %s was not tested because no denied-role actor fetched that exact route successfully or with an authorization denial.", path))
+							deniedObservation = functionRoleObservation{actor: actor, status: status}
+							deniedFound = true
 						}
+					}
+					if !deniedFound {
+						warnings = append(warnings, fmt.Sprintf("Expected function-access mapping for GET %s was not tested because no denied-role actor fetched that exact route successfully or with an authorization denial.", path))
 						continue
 					}
 					if len(tasks) >= maxAdaptiveFunctionAccessTasks {
@@ -84,13 +87,13 @@ func buildAdaptiveFunctionAccessTasks(plan scanner.Plan, results map[string]scan
 						return tasks, appendUniqueStrings(nil, warnings...)
 					}
 					probe := scanner.AuthFunctionProbe{
-						Path: path, AllowedActorID: allowedObservation.actor.ID, DeniedActorID: deniedObservation.actor.ID,
+						Path: path, RouteEvidenceSource: routeEvidenceSource, AllowedActorID: allowedObservation.actor.ID, DeniedActorID: deniedObservation.actor.ID,
 						AllowedRole: allowedRole, DeniedRole: deniedRole,
 						AllowedObservedStatus: allowedObservation.status, DeniedObservedStatus: deniedObservation.status,
 					}
 					task := scanner.Task{
 						ID:       adaptiveTaskID("authenticated-function-access", source.ID, plan.AuthProfileID, path, allowedObservation.actor.ID, deniedObservation.actor.ID),
-						ModuleID: "authenticated-function-access", ModuleVersion: "0.1.0", ProfileID: plan.ProfileID,
+						ModuleID: "authenticated-function-access", ModuleVersion: "0.2.0", ProfileID: plan.ProfileID,
 						Target: source.Target, Port: source.Port, Action: scope.ActionAuthenticated, Method: "GET", Category: "http",
 						Rate: source.Rate, Concurrency: source.Concurrency, HostsRequested: source.HostsRequested,
 						MaxDiscoveredHosts: source.MaxDiscoveredHosts, MaxResolvedAddresses: source.MaxResolvedAddresses,
@@ -177,14 +180,23 @@ func functionMetadataStatus(value any) (int, bool) {
 	return 0, false
 }
 
-func hasOpenAPIGetRoute(assets []report.Asset, path string) bool {
+func functionRouteEvidenceSource(assets []report.Asset, path string) string {
 	for _, asset := range assets {
 		if asset.Type != "api_operation" || functionMetadataString(asset.Metadata["source"]) != "openapi" || functionMetadataString(asset.Metadata["method"]) != "GET" {
 			continue
 		}
 		if functionMetadataString(asset.Metadata["path"]) == path {
-			return true
+			return scanner.AuthFunctionRouteSourceOpenAPI
 		}
 	}
-	return false
+	for _, asset := range assets {
+		if asset.Type != "web_endpoint" || functionMetadataString(asset.Metadata["method"]) != "GET" || functionMetadataString(asset.Metadata["path"]) != path {
+			continue
+		}
+		source := functionMetadataString(asset.Metadata["source"])
+		if source == "bounded-get-crawl" || source == "same-origin-link" {
+			return scanner.AuthFunctionRouteSourceSafeCrawler
+		}
+	}
+	return ""
 }
