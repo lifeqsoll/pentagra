@@ -469,3 +469,8 @@ Append one dated entry per completed block with changed files, commit, checks ru
 
 - Reports include planned tasks with no recorded outcome. Runnable tasks appear as pending and known planning denials retain their status and reason. Rows have no fabricated timestamps, and the scheduler and stored task checkpoints still use actual outcomes.
 - A synthetic regression combines a completed task, a pending task and a scope denial. The original report showed full coverage. The corrected JSON export reports partial coverage and bilingual Markdown preserves the budget expiry notice and pending state.
+
+### 2026-12-29 — Blocks 5 and 7 continuation in saved reports
+
+- The canonical report stores why a deadline paused the attempt, its remaining task count, the sum of known task timeouts, and gaps in the estimate. The localized and default Markdown exports read the same data. Earlier reports can omit the continuation field.
+- The configured run budget and the calling session's deadline are recorded as separate causes. A later completed attempt drops the continuation section. A SQLite fixture verifies the saved pause and reopen flow with synthetic adapters.

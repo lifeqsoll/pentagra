@@ -120,6 +120,42 @@ func TestMarkdownReportVariantsPreserveOlderSchemaInput(t *testing.T) {
 	}
 }
 
+func TestMarkdownReportsRenderSavedContinuation(t *testing.T) {
+	input := Report{
+		GeneratedAt: testTime(), ExecutionStatus: ExecutionPartial,
+		Continuation: &AuditContinuation{
+			Reason: ContinuationParentDeadline, RemainingTasks: 3, TaskTimeoutSum: 2 * time.Minute,
+			TasksWithoutTimeout: 1, AdapterRequestVolumeUnknown: true, AdditionalWorkUnknown: true,
+		},
+	}
+	var legacy bytes.Buffer
+	if err := WriteMarkdown(&legacy, input); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(legacy.String(), "| Tasks remaining | 3 |") {
+		t.Fatal("default Markdown omitted the saved continuation")
+	}
+	for _, variant := range []ReportVariant{ReportVariantClient, ReportVariantTechnical, ReportVariantBoth} {
+		var output bytes.Buffer
+		if err := WriteMarkdownWithOptions(&output, input, MarkdownOptions{Variant: variant, Language: ReportLanguageAll}); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{
+			"| Tasks remaining | 3 |", "| Задач к продолжению | 3 |",
+			"| Tasks without a timeout | 1 |", "| Задач без тайм-аута | 1 |",
+			"Число запросов внутри адаптеров неизвестно", "Additional tasks that may be added during continuation are unknown",
+		} {
+			if !markdownReportContains(output.String(), want) {
+				t.Errorf("%s report omitted %q", variant, want)
+			}
+		}
+	}
+	input.ExecutionStatus = ExecutionCompleted
+	if err := input.Validate(); err == nil {
+		t.Fatal("completed report accepted a stale continuation")
+	}
+}
+
 func TestAuthenticatedObjectAccessCandidateUsesSelectedMarkdownLanguage(t *testing.T) {
 	input := sampleReport()
 	input.Findings = []Finding{{

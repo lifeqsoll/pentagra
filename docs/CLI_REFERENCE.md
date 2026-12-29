@@ -258,6 +258,8 @@ Open **Saved Audits** in `penta tui` to read local history. Each page holds up t
 
 Bilingual mode uses English controls. Task counts cover recorded checkpoints only. Failed and cancelled tasks appear separately. Coverage stays unknown when a report is missing or belongs to a different attempt. **Archive 1/2** means the saved report comes from attempt 1 and the latest attempt is 2. The preview reads both numbers together when it opens. Reopen the report to check for updates.
 
+A report saved at a deadline includes the reason for the pause, remaining task count, and sum of configured task timeouts. JSON exports include these values under `continuation`. Markdown shows the same values in an **Audit Continuation** section. The estimate describes the queue at the time of the saved attempt. Actual duration can differ.
+
 Resume requires pending, running, failed, cancelled, or otherwise incomplete work. A completed audit without outstanding tasks cannot be resumed. This action only resumes the selected scan. Starting an independent audit and adding a linked pass are not available from the archive yet.
 
 See the synthetic [client report](examples/blackbox-client-report.ru.md) and [technical report](examples/blackbox-technical-report.ru.md) in Russian.

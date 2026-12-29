@@ -50,6 +50,7 @@ func WriteMarkdown(w io.Writer, report Report) error {
 			writeListOrEmpty(&out, safe.Methodology, "No methodology recorded.")
 		case "Execution Overview":
 			writeExecutionOverview(&out, safe)
+			writeAuditContinuation(&out, safe.Continuation, labelsFor(ReportLanguageEnglish), "###")
 		case "Coverage and Limitations":
 			writeCoverageAndLimitations(&out, safe)
 		case "Asset Inventory":
@@ -836,6 +837,10 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 		return markdownDictionary{
 			"client_report": "Клиентский отчёт", "technical_report": "Технический отчёт", "both_report": "Клиентский и технический отчёт",
 			"latest_attempt": "Последняя записанная попытка", "earlier_snapshot": "Этот отчёт был сохранён до последней записанной попытки.",
+			"continuation": "Продолжение аудита", "run_budget_expired": "Истёк лимит времени запуска", "parent_deadline": "Истёк срок вызывающего сеанса",
+			"run_budget": "Лимит времени запуска", "remaining_tasks": "Задач к продолжению", "timeout_sum": "Сумма заданных тайм-аутов задач", "tasks_without_timeout": "Задач без тайм-аута",
+			"timeout_sum_notice":     "Сумма тайм-аутов показывает настроенные лимиты. Фактическая длительность неизвестна.",
+			"adapter_volume_unknown": "Число запросов внутри адаптеров неизвестно.", "additional_work_unknown": "Дополнительные задачи, которые могут появиться при продолжении, неизвестны.",
 			"generated": "Создано", "report_id": "ID отчёта", "executive_summary": "Резюме", "scope": "Объём и разрешение",
 			"targets": "Указанная цель", "exclusions": "Исключения",
 			"exclusion": "Исключение", "reason": "Причина", "restrictions": "Ограничение", "value": "Значение",
@@ -885,6 +890,10 @@ func labelsFor(language ReportLanguage) markdownDictionary {
 	return markdownDictionary{
 		"client_report": "Client Report", "technical_report": "Technical Report", "both_report": "Client and Technical Report",
 		"latest_attempt": "Latest recorded attempt", "earlier_snapshot": "This snapshot predates the latest recorded attempt.",
+		"continuation": "Audit Continuation", "run_budget_expired": "Run budget expired", "parent_deadline": "Calling session reached its deadline",
+		"run_budget": "Run budget", "remaining_tasks": "Tasks remaining", "timeout_sum": "Sum of configured task timeouts", "tasks_without_timeout": "Tasks without a timeout",
+		"timeout_sum_notice":     "The sum describes configured limits. Actual elapsed time is unknown.",
+		"adapter_volume_unknown": "Adapter request counts are unknown.", "additional_work_unknown": "Additional tasks that may be added during continuation are unknown.",
 		"generated": "Generated", "report_id": "Report ID", "executive_summary": "Executive Summary", "scope": "Scope and Authorization",
 		"targets": "Listed target", "exclusions": "Exclusions",
 		"exclusion": "Exclusion", "reason": "Reason", "restrictions": "Restriction", "value": "Value", "methodology": "Methodology",
@@ -952,11 +961,34 @@ func writeLocalizedReport(out *strings.Builder, report Report, variant ReportVar
 	if report.Title != "" {
 		fmt.Fprintf(out, "%s: %s\n\n", text["title"], escapeMarkdown(report.Title))
 	}
+	writeAuditContinuation(out, report.Continuation, text, "##")
 	if variant == ReportVariantClient || variant == ReportVariantBoth {
 		writeClientReport(out, report, text, language)
 	}
 	if variant == ReportVariantTechnical || variant == ReportVariantBoth {
 		writeTechnicalReport(out, report, text, language)
+	}
+}
+
+func writeAuditContinuation(out *strings.Builder, next *AuditContinuation, text markdownDictionary, heading string) {
+	if next == nil {
+		return
+	}
+	fmt.Fprintf(out, "%s %s\n\n| %s | %s |\n|---|---|\n", heading, text["continuation"], text["details"], text["value"])
+	fmt.Fprintf(out, "| %s | %s |\n", text["reason"], text[string(next.Reason)])
+	if next.RunBudget > 0 {
+		fmt.Fprintf(out, "| %s | %s |\n", text["run_budget"], next.RunBudget)
+	}
+	fmt.Fprintf(out, "| %s | %d |\n| %s | %s |\n", text["remaining_tasks"], next.RemainingTasks, text["timeout_sum"], next.TaskTimeoutSum)
+	if next.TasksWithoutTimeout > 0 {
+		fmt.Fprintf(out, "| %s | %d |\n", text["tasks_without_timeout"], next.TasksWithoutTimeout)
+	}
+	fmt.Fprintf(out, "\n%s\n\n", text["timeout_sum_notice"])
+	if next.AdapterRequestVolumeUnknown {
+		fmt.Fprintf(out, "%s\n\n", text["adapter_volume_unknown"])
+	}
+	if next.AdditionalWorkUnknown {
+		fmt.Fprintf(out, "%s\n\n", text["additional_work_unknown"])
 	}
 }
 
@@ -1519,8 +1551,9 @@ func localizedGeneratedText(value string, language ReportLanguage) string {
 	}
 	translations := map[string]string{
 		CoverageLimitation(CoverageFull): labelsFor(ReportLanguageRussian)["full_notice"],
-		"Coverage is partial; absence of findings does not establish that no issues exist.": "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
-		"Overall run budget expired; incomplete tasks were preserved for resume.":           "Общий лимит времени истёк; незавершённые задачи сохранены для продолжения аудита.",
+		"Coverage is partial; absence of findings does not establish that no issues exist.":     "Покрытие неполное; отсутствие находок не доказывает отсутствие проблем.",
+		"Overall run budget expired; incomplete tasks were preserved for resume.":               "Общий лимит времени истёк; незавершённые задачи сохранены для продолжения аудита.",
+		"The calling session reached its deadline; incomplete tasks were preserved for resume.": "Истёк срок вызывающего сеанса. Незавершённые задачи сохранены для продолжения аудита.",
 		"No outcome recorded yet.": "Результат пока не сохранён.",
 		"No required checks completed; absence of findings does not establish that no issues exist.":  "Обязательные проверки не завершены; отсутствие находок не доказывает отсутствие проблем.",
 		"Per-check coverage is unknown; absence of findings does not establish that no issues exist.": "Покрытие отдельных проверок неизвестно; отсутствие находок не доказывает отсутствие проблем.",

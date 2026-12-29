@@ -183,7 +183,10 @@ func TestBuildScanReportIncludesUnfinishedPlanInCoverage(t *testing.T) {
 	if checkpoint.ExecutionStatus != report.ExecutionRunning {
 		t.Fatalf("checkpoint status = %q, want running", checkpoint.ExecutionStatus)
 	}
-	markRunBudgetExpired(&checkpoint, 1)
+	deadline, cancel := scanRunContext(context.Background(), time.Nanosecond)
+	defer cancel()
+	<-deadline.Done()
+	recordDeadlineContinuation(&checkpoint, context.Cause(deadline), 90*time.Minute, estimateResumeWork(plan, results))
 	ctx := context.Background()
 	store, err := storage.Open(filepath.Join(t.TempDir(), "checkpoint.db"))
 	if err != nil {
@@ -214,6 +217,9 @@ func TestBuildScanReportIncludesUnfinishedPlanInCoverage(t *testing.T) {
 	if err := json.Unmarshal(output.Bytes(), &saved); err != nil {
 		t.Fatal(err)
 	}
+	if next := saved.Continuation; next == nil || next.Reason != report.ContinuationRunBudgetExpired || next.RunBudget != 90*time.Minute || next.TaskTimeoutSum != time.Second || next.RemainingTasks != 1 {
+		t.Fatalf("saved continuation = %#v, want the expired budget and the known queue", next)
+	}
 	if got := saved.Coverage; got == nil || got.State != report.CoveragePartial || got.RequiredChecks != 3 || got.CompletedRequiredChecks != 1 || got.PendingChecks != 1 || got.SkippedChecks != 1 {
 		t.Fatalf("saved coverage = %#v, want complete, pending, and skipped checks", got)
 	}
@@ -227,7 +233,7 @@ func TestBuildScanReportIncludesUnfinishedPlanInCoverage(t *testing.T) {
 	if err := report.WriteMarkdownWithOptions(&output, saved, report.MarkdownOptions{Variant: report.ReportVariantTechnical, Language: report.ReportLanguageAll}); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"No outcome recorded yet", "Результат пока не сохранён", "Общий лимит времени истёк"} {
+	for _, want := range []string{"No outcome recorded yet", "Результат пока не сохранён", "Общий лимит времени истёк", "| Tasks remaining | 1 |", "| Задач к продолжению | 1 |", "| Сумма заданных тайм-аутов задач | 1s |"} {
 		if !strings.Contains(output.String(), want) {
 			t.Errorf("saved Markdown is missing %q", want)
 		}
@@ -1603,9 +1609,18 @@ func TestBlackboxRunBudgetPausesAndPreservesWorkForResume(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load saved partial report: %v", err)
 	}
+	encoded, err := json.Marshal(firstReport)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"continuation":`, `"reason":"parent_deadline"`, `"remaining_tasks":1`} {
+		if !bytes.Contains(encoded, []byte(want)) {
+			t.Fatalf("saved report JSON omitted %s", want)
+		}
+	}
 	warningFound := false
 	for _, warning := range firstReport.Warnings {
-		warningFound = warningFound || warning == runBudgetExpiredWarning
+		warningFound = warningFound || warning == parentDeadlineWarning
 	}
 	if firstReport.ExecutionStatus != report.ExecutionPartial || !warningFound {
 		t.Fatalf("saved partial report = %#v", firstReport)
@@ -1627,7 +1642,7 @@ func TestBlackboxRunBudgetPausesAndPreservesWorkForResume(t *testing.T) {
 	if err := json.Unmarshal([]byte(resumeOutput.String()), &resumed); err != nil {
 		t.Fatalf("decode resumed report: %v", err)
 	}
-	if resumed.ID != saved.ID || resumed.ExecutionStatus != report.ExecutionCompleted {
+	if resumed.ID != saved.ID || resumed.ExecutionStatus != report.ExecutionCompleted || resumed.Continuation != nil {
 		t.Fatalf("resumed report = %#v, want completed report for selected scan %q", resumed, saved.ID)
 	}
 	if httpCalls != 2 || routeCalls != 1 || validationCalls != 1 {

@@ -50,6 +50,10 @@ func sanitize(report Report) Report {
 	report.SchemaVersion = ReportSchemaVersion
 	report.Evidence, report.Assets, report.Findings, report.Relations = ApplyConfidencePolicy(report.Evidence, report.Assets, report.Findings, report.Relations)
 	report.Coverage = AggregateCoverage(report.ModuleExecutions)
+	if report.Continuation != nil {
+		continuation := *report.Continuation
+		report.Continuation = &continuation
+	}
 	limitations := redactStrings(report.Limitations)
 	report.Limitations = limitations[:0]
 	for _, limitation := range limitations {

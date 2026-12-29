@@ -55,7 +55,10 @@ const (
 	defaultBlackboxRunBudget = 90 * time.Minute
 	maxBlackboxRunBudget     = 180 * time.Minute
 	runBudgetExpiredWarning  = "Overall run budget expired; incomplete tasks were preserved for resume."
+	parentDeadlineWarning    = "The calling session reached its deadline; incomplete tasks were preserved for resume."
 )
+
+var errRunBudgetExpired = errors.New("overall run budget expired")
 
 func resolveBlackboxRunBudget(profileID string, requested time.Duration, changed bool) (time.Duration, error) {
 	if profileID != "blackbox-full" {
@@ -77,7 +80,7 @@ func scanRunContext(parent context.Context, budget time.Duration) (context.Conte
 	if budget <= 0 {
 		return parent, func() {}
 	}
-	return context.WithTimeout(parent, budget)
+	return context.WithTimeoutCause(parent, budget, errRunBudgetExpired)
 }
 
 func durationMilliseconds(duration time.Duration) int64 {
@@ -137,12 +140,24 @@ func statusAfterRunBudgetExpiry(plan scanner.Plan, results map[string]scanner.Ta
 	return "partial"
 }
 
-func markRunBudgetExpired(finalReport *report.Report, resumableTasks int) {
-	if finalReport == nil || resumableTasks <= 0 {
+func recordDeadlineContinuation(finalReport *report.Report, cause error, runBudget time.Duration, estimate scanner.PlanWorkEstimate) {
+	if estimate.RunnableTasks <= 0 {
 		return
 	}
+	continuation := &report.AuditContinuation{
+		Reason: report.ContinuationParentDeadline, RemainingTasks: estimate.RunnableTasks,
+		TaskTimeoutSum: estimate.TaskTimeoutEnvelope, TasksWithoutTimeout: estimate.UnbudgetedTasks,
+		AdapterRequestVolumeUnknown: estimate.AdapterRequestVolumeUnknown, AdditionalWorkUnknown: estimate.DynamicTasksUnknown,
+	}
+	warning := parentDeadlineWarning
+	if errors.Is(cause, errRunBudgetExpired) {
+		continuation.Reason = report.ContinuationRunBudgetExpired
+		continuation.RunBudget = runBudget
+		warning = runBudgetExpiredWarning
+	}
 	finalReport.ExecutionStatus = report.ExecutionPartial
-	finalReport.Warnings = appendUniqueStrings(finalReport.Warnings, runBudgetExpiredWarning)
+	finalReport.Continuation = continuation
+	finalReport.Warnings = appendUniqueStrings(finalReport.Warnings, warning)
 }
 
 type scanDependencies struct {
@@ -470,8 +485,8 @@ func runOrchestratedScan(cmd *cobra.Command, dependencies scanDependencies, prof
 	finalReport := buildScanReport(scanID, profileID, plan, results, dependencies.AppVersion)
 	var continuationEstimate *scanner.PlanWorkEstimate
 	if status == "paused" {
-		markRunBudgetExpired(&finalReport, resumableTasks)
 		estimate := estimateResumeWork(plan, results)
+		recordDeadlineContinuation(&finalReport, context.Cause(runCtx), runBudget, estimate)
 		continuationEstimate = &estimate
 	}
 	summary := scanSummary{Status: status, TaskCount: len(plan.Tasks), ResultCount: len(results), IncompleteTaskCount: incompleteTasks, ResumeEligibleTaskCount: resumableTasks, RunBudgetMS: durationMilliseconds(runBudget), ContinuationEstimate: continuationEstimate}
@@ -891,8 +906,8 @@ func resumeScan(cmd *cobra.Command, dependencies scanDependencies, scanID, scope
 	finalReport := buildScanReport(scanID, saved.ProfileID, fullPlan, results, dependencies.AppVersion)
 	var continuationEstimate *scanner.PlanWorkEstimate
 	if status == "paused" {
-		markRunBudgetExpired(&finalReport, resumableTasks)
 		estimate := estimateResumeWork(fullPlan, results)
+		recordDeadlineContinuation(&finalReport, context.Cause(runCtx), runBudget, estimate)
 		continuationEstimate = &estimate
 	}
 	summary := scanSummary{Status: status, TaskCount: len(fullPlan.Tasks), ResultCount: len(results), IncompleteTaskCount: incompleteTasks, ResumeEligibleTaskCount: resumableTasks, RunBudgetMS: durationMilliseconds(runBudget), ContinuationEstimate: continuationEstimate}

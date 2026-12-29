@@ -25,6 +25,7 @@ type Report struct {
 	Relations          []Relation                 `json:"relations,omitempty"`
 	ModuleExecutions   []ModuleExecution          `json:"module_executions,omitempty"`
 	ExecutionStatus    ExecutionStatus            `json:"execution_status,omitempty"`
+	Continuation       *AuditContinuation         `json:"continuation,omitempty"`
 	Coverage           *CoverageSummary           `json:"coverage,omitempty"`
 	Limitations        []string                   `json:"limitations,omitempty"`
 	Warnings           []string                   `json:"warnings,omitempty"`
@@ -38,6 +39,23 @@ type Report struct {
 }
 
 const ReportSchemaVersion = "3"
+
+type ContinuationReason string
+
+const (
+	ContinuationRunBudgetExpired ContinuationReason = "run_budget_expired"
+	ContinuationParentDeadline   ContinuationReason = "parent_deadline"
+)
+
+type AuditContinuation struct {
+	Reason                      ContinuationReason `json:"reason"`
+	RunBudget                   time.Duration      `json:"run_budget_ns,omitempty"`
+	RemainingTasks              int                `json:"remaining_tasks"`
+	TaskTimeoutSum              time.Duration      `json:"task_timeout_sum_ns"`
+	TasksWithoutTimeout         int                `json:"tasks_without_timeout,omitempty"`
+	AdapterRequestVolumeUnknown bool               `json:"adapter_request_volume_unknown,omitempty"`
+	AdditionalWorkUnknown       bool               `json:"additional_work_unknown,omitempty"`
+}
 
 const (
 	VersionDetectionDetected    = "detected"
@@ -425,6 +443,23 @@ func (r Report) validate() error {
 	}
 	if r.ExecutionStatus != "" && !validExecutionStatus(r.ExecutionStatus) {
 		return fmt.Errorf("execution_status is invalid")
+	}
+	if next := r.Continuation; next != nil {
+		if r.ExecutionStatus != ExecutionPartial || next.RemainingTasks <= 0 || next.TaskTimeoutSum < 0 || next.TasksWithoutTimeout < 0 || next.TasksWithoutTimeout > next.RemainingTasks {
+			return fmt.Errorf("continuation requires a partial report and valid remaining work")
+		}
+		switch next.Reason {
+		case ContinuationRunBudgetExpired:
+			if next.RunBudget <= 0 {
+				return fmt.Errorf("continuation.run_budget_ns is required when the run budget expired")
+			}
+		case ContinuationParentDeadline:
+			if next.RunBudget != 0 {
+				return fmt.Errorf("continuation.run_budget_ns must be omitted for a parent deadline")
+			}
+		default:
+			return fmt.Errorf("continuation.reason is invalid")
+		}
 	}
 	for i, warning := range r.Warnings {
 		if strings.TrimSpace(warning) == "" {
